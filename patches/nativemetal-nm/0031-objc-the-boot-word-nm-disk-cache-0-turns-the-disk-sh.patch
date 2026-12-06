@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 21:04:39 +0200
+Subject: [PATCH] objc: the boot word nm-disk-cache=0 turns the disk shader
+ caches off in every process
+
+Every-process NativeMetal boots (fpsxall) start with a warm on-disk AIR
+cache written by earlier builds. The cache key's revision changes only
+with the Mesa pin, so compiler patches since then never invalidated it.
+To test the cache alone, the cache has to be off in every process, and
+an environment word reaches only one program.
+
+With the word nm-disk-cache=0 on the boot line, NativeMetal behaves in
+every process as with NATIVE_METAL_DISABLE_DISK_CACHE=1: no writable
+air-v3 / per-user cache dir, no read-only system cache view, no bundle
+seed dir, no seed pack. The word is read once from kern.bootargs (a named
+sysctl), whole-word, as patch 0029's nm-bo-trim=0; a process that may
+not read the sysctl keeps the built-in answer (cache on). The in-memory
+caches are unchanged. When the word is seen, the nmv2-air-cache line
+(first query, then every 32nd) ends with " diskoff=1". Without the word
+the line and the behaviour are those of patch 0030.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../NativeAdrenoMetalV2.mm                    | 53 +++++++++++++++----
+ 1 file changed, 44 insertions(+), 9 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index e155c1b..92de6c6 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -400,13 +400,41 @@ static inline uint64_t nm_v2_fence_wait_timeout_ns(void) {
+ #endif
+ 
+ #if NM_V2_HAS_AIR_CACHE
++// iceland NOCACHE: the word nm-disk-cache=0 on the boot line turns every NativeMetal disk shader cache off in every
++// process (the writable per-user / WindowServer air-v3 dir, the read-only system view, the bundle seed dir and seed
++// pack), as NATIVE_METAL_DISABLE_DISK_CACHE=1 does for one process. Read once from kern.bootargs (a named sysctl;
++// whole-word match, as nm_v2_bo_trim_enabled); a process that may not read it keeps the built-in answer (cache on).
++// The in-memory caches are not touched.
++static bool nm_v2_disk_cache_off_by_boot_word(void) {
++    static const bool off = []() -> bool {
++        char args[2048];
++        size_t len = sizeof(args) - 1;
++        if (sysctlbyname("kern.bootargs", args, &len, nullptr, 0) != 0) return false;
++        args[(len < sizeof(args)) ? len : (sizeof(args) - 1)] = '\0';
++        static const char kOffWord[] = "nm-disk-cache=0";
++        const size_t wordLen = sizeof(kOffWord) - 1;
++        for (const char *w = strstr(args, kOffWord); w; w = strstr(w + 1, kOffWord)) {
++            const bool startsWord = (w == args) || (w[-1] == ' ');
++            const char after = w[wordLen];
++            if (startsWord && (after == '\0' || after == ' ')) return true;
++        }
++        return false;
++    }();
++    return off;
++}
++
++static bool nm_v2_disk_cache_disabled(void) {
++    const char *disableEnv = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
++    if (disableEnv && disableEnv[0] == '1') return true;
++    return nm_v2_disk_cache_off_by_boot_word();
++}
++
+ static const char *nm_v2_air_cache_dir(void) {
+     static char sCacheDir[1024] = {0};
+     static BOOL sCacheEnabled = NO;
+     static dispatch_once_t once;
+     dispatch_once(&once, ^{
+-        const char *disableEnv = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
+-        if (disableEnv && disableEnv[0] == '1') {
++        if (nm_v2_disk_cache_disabled()) {
+             return;
+         }
+         NSFileManager *fm = [NSFileManager defaultManager];
+@@ -536,8 +564,7 @@ static const char *nm_v2_system_air_cache_dir(void) {
+     const int cur = sState.load(std::memory_order_acquire);
+     if (cur == 1) return "/Library/GPUBundles/NMAdrenoMetal.cache/air-v3";
+     if (cur == -1) return nullptr;
+-    const char *disableEnv = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
+-    if (disableEnv && disableEnv[0] == '1') {
++    if (nm_v2_disk_cache_disabled()) {
+         sState.store(-1, std::memory_order_release);
+         return nullptr;
+     }
+@@ -14844,8 +14871,7 @@ static const char *nm_v2_bundle_air_seed_cache_dir(void) {
+     static BOOL sSeedEnabled = NO;
+     static dispatch_once_t once;
+     dispatch_once(&once, ^{
+-        const char *disableEnv = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
+-        if (disableEnv && disableEnv[0] == '1') {
++        if (nm_v2_disk_cache_disabled()) {
+             return;
+         }
+         NSString *dir = nil;
+@@ -14883,8 +14909,7 @@ static const char *nm_v2_bundle_air_seed_pack_path(BOOL *outAllowMmap) {
+     static BOOL sPackAllowMmap = NO;
+     static dispatch_once_t once;
+     dispatch_once(&once, ^{
+-        const char *disableEnv = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
+-        if (disableEnv && disableEnv[0] == '1') {
++        if (nm_v2_disk_cache_disabled()) {
+             return;
+         }
+         NSString *path = nil;
+@@ -15349,7 +15374,17 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         }
+         {
+             const uint32_t q = sAirCacheTotalQueries.fetch_add(1u, std::memory_order_relaxed) + 1u;
+-            if (q == 1u || (q & 31u) == 0u) {
++            if ((q == 1u || (q & 31u) == 0u) && nm_v2_disk_cache_off_by_boot_word()) {
++                // iceland NOCACHE: the boot word nm-disk-cache=0 is seen (the run's proof, every process that compiles)
++                os_log(nm_v2_os_log(),
++                       "nmv2-air-cache q=%u writable=%u sys=%u pack=%u seed=%u cold=%u diskoff=1",
++                       q,
++                       sAirCacheWritableHits.load(std::memory_order_relaxed),
++                       sAirCacheSysHits.load(std::memory_order_relaxed),
++                       sAirCachePackHits.load(std::memory_order_relaxed),
++                       sAirCacheSeedHits.load(std::memory_order_relaxed),
++                       sAirCacheColdMisses.load(std::memory_order_relaxed));
++            } else if (q == 1u || (q & 31u) == 0u) {
+                 os_log(nm_v2_os_log(),
+                        "nmv2-air-cache q=%u writable=%u sys=%u pack=%u seed=%u cold=%u",
+                        q,
+-- 
+2.43.0
+
