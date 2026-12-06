@@ -93,7 +93,7 @@ jobs:
           set -euo pipefail
           git init -q nm && git -C nm fetch -q --depth 1 "$NM_REPO" "$NM_COMMIT" && git -C nm checkout -q FETCH_HEAD
           git -C nm -c user.name=ci -c user.email=ci@invalid am -q "$GITHUB_WORKSPACE"/patches/nativemetal-nm/*.patch
-          git -C nm log --oneline -27
+          git -C nm log --oneline -29
           ux=$(python3 -c "import json;print(json.load(open('pins/inputs.json'))['unixnu']['commit'])")
           git init -q ux && git -C ux fetch -q --depth 1 https://github.com/UniXNU/UniXNU "$ux" \
             && git -C ux checkout -q FETCH_HEAD -- scripts/rust-pac-rewrite.py
@@ -445,6 +445,17 @@ jobs:
         env:
           NM_V2_MOCK_DEVICE: a840
         run: bash scripts/nm-objc-tests.sh run a840
+
+      - name: ObjC host runtime tests, the memory-pressure trim switched off
+        # Patch 0029: with NATIVE_METAL_DISABLE_BO_TRIM=1 a memory-pressure event leaves the idle BO pools alone and
+        # counts nothing. Only that test runs (the two runs above have it with the built-in default: the pools are
+        # given back and counted).
+        if: ${{ !cancelled() && steps.objc-build.outcome == 'success' }}
+        timeout-minutes: 5
+        env:
+          NATIVE_METAL_DISABLE_BO_TRIM: 1
+          NMV2_OBJC_TEST_FILTER: test_gbo_memory_pressure
+        run: bash scripts/nm-objc-tests.sh run bo-trim-off
 
       - name: Upload the bundle and the link record
         if: always()

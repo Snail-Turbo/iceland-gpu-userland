@@ -1,0 +1,534 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 17:48:11 +0200
+Subject: [PATCH] objc: count the idle BO pools given back on memory pressure,
+ with an off switch
+
+NativeMetal already listens for memory pressure: the device state's
+maintenance queue has a DISPATCH_SOURCE_TYPE_MEMORYPRESSURE source
+(warning, critical and the process-limit warnings) whose handler empties
+volatile resources, the idle IOSurface mappings, the transient BO pool,
+the idle small-buffer slabs, the owned buffer / texture pools and the
+back end's IB pool, drops the pipeline caches and asks malloc for
+relief. Its pools also empty themselves when idle (1.5 s timers). That
+is upstream's code (f884d7e) and stays as it is. What it lacked for the
+tablet: a way to see that it ran, and a way to turn it off.
+
+- The handler's body is now -[NMV2DeviceState _respondToMemoryPressure]
+  (same steps, same order).
+- The three pool purges answer the bytes they took out of their pool
+  (pooled and pending transient BOs, idle small-buffer slabs, idle and
+  pending owned BOs); their other callers ignore the answer.
+  nm_v2_device_pooled_ib_bytes (FFI, new) reads the back end's pooled IB
+  bytes before nm_v2_device_purge_pools gives them back.
+- Counters, at the end of the nmv2-pass-emit line after a840_lrz=:
+  bo_trim_n=  memory-pressure events this device answered by a trim;
+  bo_trim_b=  bytes of owned BOs those trims took out of the pools
+              (an idle IOSurface mapping owns no memory: not counted).
+  Each event also logs one line: nmv2-bo-trim n= bytes= total=.
+- Built in and on. Off for one process: NATIVE_METAL_DISABLE_BO_TRIM=1.
+  Off for every process: the boot-line word nm-bo-trim=0 (read once from
+  kern.bootargs; a process that may not read it keeps the built-in
+  answer). Off leaves the BO pools alone on pressure; volatile
+  resources, the pipeline caches and malloc relief are answered as
+  before, and the idle timers still empty the pools.
+Every chip (the pools are not chip code); no PM4 changes.
+
+Source of the method: UniXNU/UniXNU commits caffd5d "feat(turnip):
+release cached BOs on OS memory pressure" and b624df5 "fix(turnip): free
+cached BOs not reused within a second" by bluseliu50
+(patches/mesa/turnip-darwin-kmd.patch, the file
+src/freedreno/vulkan/tu_knl_darwin.cc, SPDX MIT; repository
+BSD-2-Clause-Patent). Turnip's darwin back end gives its BO cache back
+on the same libdispatch source and frees entries idle for a second.
+NativeMetal's own pools already do both, so no text of those commits is
+carried; this commit adds the counter and the switch around
+NativeMetal's handler.
+
+Host tests: test_gbo_memory_pressure_trims_idle_bo_pools (ObjC runtime
+test: two staging BOs in the owned pool, a pressure event through
+nm_v2_host_test_memory_pressure, one event and at least their bytes
+counted, the pool empty, the device still works and pools again; with
+NATIVE_METAL_DISABLE_BO_TRIM=1 nothing is counted and the pool keeps
+its BOs); the FFI test of the pooled-IB byte count. The ObjC parts were
+not compiled on the project PC (no macOS SDK there): the CI job does.
+Not run on a GPU.
+
+ALL1 (6 Dec): this is GBO's commit 8c61d1d placed after the LRZ commit
+(patch 0028): the two lanes both append to the nmv2-pass-emit line, so
+the line now ends "a840_comp= a840_lrz= bo_trim_n= bo_trim_b=". Nothing
+else differs from GBO's commit.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index fb18db3..e155c1b 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2229,6 +2229,9 @@ static inline BOOL nm_v2_gpu_timestamps_enabled(void) {
+     std::atomic<uint64_t> _diagOwnedPoolHits;
+     std::atomic<uint64_t> _diagOwnedPoolMisses;
+     std::atomic<uint64_t> _diagStagingBoAllocs;
++    // iceland GBO: memory-pressure trims of the idle BO pools, and the bytes they took out of the pools.
++    std::atomic<uint64_t> _diagBoTrimEvents;
++    std::atomic<uint64_t> _diagBoTrimBytes;
+     NSMutableArray<NMV2IoSurfaceRoot *> *_idleIoSurfaceLru;
+     NSMutableArray<NMV2IoSurfaceRoot *> *_pendingDestroyIoSurfaceRoots;
+     uint64_t _idleIoSurfaceBytes;
+@@ -2315,7 +2318,7 @@ static inline BOOL nm_v2_gpu_timestamps_enabled(void) {
+                                            outOffset:(uint64_t *)outOffset;
+ - (BOOL)_tryRecycleSharedTransientBoResource:(NmV2ResourceInfo)res epoch:(uint64_t)epoch;
+ - (void)_reapPendingSharedTransientBos;
+-- (void)_purgeTransientBoPool;
++- (uint64_t)_purgeTransientBoPool;
+ - (void)_scheduleIoSurfaceSweepForDeadlineNs:(uint64_t)deadlineNs;
+ - (void)_destroyMarkedIoSurfaceRoots:(NSArray<NMV2IoSurfaceRoot *> *)roots;
+ - (void)_reapPendingDestroyIoSurfaceRoots;
+@@ -2349,7 +2352,7 @@ static inline BOOL nm_v2_gpu_timestamps_enabled(void) {
+                                   offset:(uint64_t)offset
+                                     size:(uint64_t)size;
+ - (void)_reapPendingSmallBufSlices;
+-- (void)_purgeSmallBufferSlabsForFault:(BOOL)faulted;
++- (uint64_t)_purgeSmallBufferSlabsForFault:(BOOL)faulted;
+ - (void)_releaseIdleShaderAndSdsSlabs;
+ - (BOOL)_allocShaderBinaryBytes:(uint64_t)codeBytes
+                           bytes:(const void *)srcBytes
+@@ -2374,7 +2377,8 @@ static inline BOOL nm_v2_gpu_timestamps_enabled(void) {
+ - (uint64_t)_currentOwnedBoPoolEpoch;
+ - (BOOL)_tryRecycleOwnedBo:(const NMV2PooledOwnedBo &)entry;
+ - (uint64_t)_trimExpiredOwnedTexBosAtNs:(uint64_t)nowNs;
+-- (void)_purgeOwnedBoPoolForFault:(BOOL)faulted;
++- (uint64_t)_purgeOwnedBoPoolForFault:(BOOL)faulted;
++- (void)_respondToMemoryPressure;
+ - (void)_reclaimGpuMemoryForAllocFailure;
+ - (void)_trackVolatileResource:(id)res;
+ - (void)_untrackVolatileResource:(id)res;
+@@ -2463,6 +2467,28 @@ static inline BOOL nm_v2_gpu_timestamps_enabled(void) {
+ // submit (`_diagSubmitCount`), pipeline-cache lookup and pooled transient-BO allocation also takes.
+ #define NMV2_AIR_COMPILER_LOCK(st) NMV2_LOCK_RAW((st)->_airCompilerLock)
+ 
++// iceland GBO: the release of the idle BO pools on memory pressure is built in. Off for one process with
++// NATIVE_METAL_DISABLE_BO_TRIM=1 in its environment, off for every process with the word nm-bo-trim=0 on the boot
++// line (read once from kern.bootargs, a named sysctl; a process that may not read it keeps the built-in answer).
++static bool nm_v2_bo_trim_enabled(void) {
++    static const bool enabled = []() -> bool {
++        const char *e = getenv("NATIVE_METAL_DISABLE_BO_TRIM");
++        if (e && e[0] == '1') return false;
++        char args[2048];
++        size_t len = sizeof(args) - 1;
++        if (sysctlbyname("kern.bootargs", args, &len, nullptr, 0) != 0) return true;
++        args[(len < sizeof(args)) ? len : (sizeof(args) - 1)] = '\0';
++        static const char kOffWord[] = "nm-bo-trim=0";
++        const size_t wordLen = sizeof(kOffWord) - 1;
++        for (const char *w = strstr(args, kOffWord); w; w = strstr(w + 1, kOffWord)) {
++            const bool startsWord = (w == args) || (w[-1] == ' ');
++            const char after = w[wordLen];
++            if (startsWord && (after == '\0' || after == ' ')) return false;
++        }
++        return true;
++    }();
++    return enabled;
++}
+ static constexpr uint64_t kNMV2TransientPoolMaxBoBytes = 4ULL * 1024ULL * 1024ULL;
+ static constexpr NSUInteger kNMV2TransientPoolMaxCount = 256u;
+ static constexpr size_t kNMV2PendingSharedTransientMax = 64u;
+@@ -2630,6 +2656,8 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
+     _diagTransientPoolMisses.store(0ULL, std::memory_order_relaxed);
+     _diagOwnedPoolHits.store(0ULL, std::memory_order_relaxed);
+     _diagOwnedPoolMisses.store(0ULL, std::memory_order_relaxed);
++    _diagBoTrimEvents.store(0ULL, std::memory_order_relaxed);
++    _diagBoTrimBytes.store(0ULL, std::memory_order_relaxed);
+     _idleIoSurfaceLru = [[NSMutableArray alloc] init];
+     _idleIoSurfaceBytes = 0ULL;
+     _pendingDestroyIoSurfaceRoots = [[NSMutableArray alloc] init];
+@@ -2693,30 +2721,7 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
+             dispatch_source_set_event_handler(_ioSurfaceMemPressureSource, ^{
+                 NMV2DeviceState *strongSelf = weakSelf;
+                 if (strongSelf) {
+-                    const uint64_t nowNs = nm_v2_uptime_ns();
+-                    (void)[strongSelf _purgeVolatileResourcesForce:YES atNs:nowNs];
+-                    [strongSelf _purgeIdleIoSurfaceRootsForFault:NO bumpEpoch:NO];
+-                    [strongSelf _purgeTransientBoPool];
+-                    [strongSelf _purgeSmallBufferSlabsForFault:NO];
+-                    [strongSelf _purgeOwnedBoPoolForFault:NO];
+-                    __attribute__((objc_precise_lifetime)) NSMutableDictionary *dropPipelines = nil;
+-                    __attribute__((objc_precise_lifetime)) NSMutableDictionary *dropStitched = nil;
+-                    NMV2_LOCK(strongSelf) {
+-                        if (strongSelf->_pipelineCache.count > 64u) {
+-                            dropPipelines = strongSelf->_pipelineCache;
+-                            strongSelf->_pipelineCache = [[NSMutableDictionary alloc] init];
+-                        }
+-                        if (strongSelf->_stitchedLibCache.count > 0u) {
+-                            dropStitched = strongSelf->_stitchedLibCache;
+-                            strongSelf->_stitchedLibCache = [[NSMutableDictionary alloc] init];
+-                        }
+-                    }
+-                    dropPipelines = nil;
+-                    dropStitched = nil;
+-                    if (strongSelf->_dev) {
+-                        nm_v2_device_purge_pools(strongSelf->_dev);
+-                    }
+-                    [strongSelf _scheduleDebouncedMallocRelief];
++                    [strongSelf _respondToMemoryPressure];
+                 }
+             });
+             dispatch_resume(_ioSurfaceMemPressureSource);
+@@ -2726,6 +2731,59 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
+     return self;
+ }
+ 
++// The answer to a memory-pressure event (warning, critical or a process-limit warning; the maintenance queue's
++// DISPATCH_SOURCE_TYPE_MEMORYPRESSURE source above, which libdispatch feeds from the kernel's memorystatus levels).
++// Volatile resources are emptied, the idle BO pools give everything back (idle IOSurface mappings, transient BOs,
++// idle small-buffer slabs, the owned buffer and texture pools, the back end's IB pool), the pipeline caches are
++// dropped and malloc is asked for relief.
++// iceland GBO: the BO pool part is counted (events, and the bytes of owned BOs that left the pools: transient,
++// small-buffer slab, owned buffer / texture and IB pool; an IOSurface mapping owns no memory and is not counted)
++// and reported as bo_trim_n= / bo_trim_b= in the nmv2-pass-emit line and in an nmv2-bo-trim line per event.
++// NATIVE_METAL_DISABLE_BO_TRIM=1 (one process) or the boot word nm-bo-trim=0 (every process) leaves the pools
++// alone on pressure (their idle timers still empty them).
++// The idea of emptying the driver's BO cache on DISPATCH_SOURCE_TYPE_MEMORYPRESSURE is also Turnip's darwin back
++// end's: UniXNU/UniXNU caffd5d and b624df5 (patches/mesa/turnip-darwin-kmd.patch, tu_knl_darwin.cc, SPDX MIT).
++- (void)_respondToMemoryPressure {
++    const bool boTrim = nm_v2_bo_trim_enabled();
++    const uint64_t nowNs = nm_v2_uptime_ns();
++    uint64_t trimmedBytes = 0ULL;
++    (void)[self _purgeVolatileResourcesForce:YES atNs:nowNs];
++    if (boTrim) {
++        [self _purgeIdleIoSurfaceRootsForFault:NO bumpEpoch:NO];
++        trimmedBytes += [self _purgeTransientBoPool];
++        trimmedBytes += [self _purgeSmallBufferSlabsForFault:NO];
++        trimmedBytes += [self _purgeOwnedBoPoolForFault:NO];
++    }
++    __attribute__((objc_precise_lifetime)) NSMutableDictionary *dropPipelines = nil;
++    __attribute__((objc_precise_lifetime)) NSMutableDictionary *dropStitched = nil;
++    NMV2_LOCK(self) {
++        if (_pipelineCache.count > 64u) {
++            dropPipelines = _pipelineCache;
++            _pipelineCache = [[NSMutableDictionary alloc] init];
++        }
++        if (_stitchedLibCache.count > 0u) {
++            dropStitched = _stitchedLibCache;
++            _stitchedLibCache = [[NSMutableDictionary alloc] init];
++        }
++    }
++    dropPipelines = nil;
++    dropStitched = nil;
++    if (boTrim && _dev) {
++        uint64_t ibBytes = 0ULL;
++        if (nm_v2_device_pooled_ib_bytes(_dev, &ibBytes) == NM_V2_OK) {
++            trimmedBytes += ibBytes;
++        }
++        nm_v2_device_purge_pools(_dev);
++    }
++    if (boTrim) {
++        const uint64_t events = _diagBoTrimEvents.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
++        const uint64_t total = _diagBoTrimBytes.fetch_add(trimmedBytes, std::memory_order_relaxed) + trimmedBytes;
++        os_log(nm_v2_os_log(), "nmv2-bo-trim n=%llu bytes=%llu total=%llu",
++               (unsigned long long)events, (unsigned long long)trimmedBytes, (unsigned long long)total);
++    }
++    [self _scheduleDebouncedMallocRelief];
++}
++
+ - (NMV2TransientBO *)_popTransientBOForKind:(uint16_t)kind alignedBytes:(uint64_t)alignedBytes {
+     if (alignedBytes == 0ULL || alignedBytes > kNMV2TransientPoolMaxBoBytes) return nil;
+     if (_hasPendingSharedTransientBos.load(std::memory_order_acquire)) {
+@@ -3027,7 +3085,8 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
+     }
+ }
+ 
+-- (void)_purgeTransientBoPool {
++- (uint64_t)_purgeTransientBoPool {
++    uint64_t droppedBytes = 0ULL;
+     __attribute__((objc_precise_lifetime)) NSArray<NMV2TransientBO *> *evicted = nil;
+     __attribute__((objc_precise_lifetime)) NMV2TransientBO *dropDesc = nil;
+     __attribute__((objc_precise_lifetime)) NMV2TransientBO *dropData = nil;
+@@ -3046,12 +3105,14 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
+             evicted = [_transientBoPool copy];
+             [_transientBoPool removeAllObjects];
+         }
++        droppedBytes += _transientBoPoolBytes;
+         _transientBoPoolBytes = 0ULL;
+         dropPending.swap(_pendingSharedTransientBos);
+         _hasPendingSharedTransientBos.store(false, std::memory_order_release);
+     }
+     for (const auto &it : dropPending) {
+         if (_dev && it.first.token_id != 0) {
++            droppedBytes += it.first.size_bytes;
+             nm_v2_resource_destroy(_dev, it.first.token_id, it.first.token_generation,
+                                    it.first.token_kind, it.first.token_flags);
+         }
+@@ -3060,6 +3121,7 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
+     dropDesc = nil;
+     dropData = nil;
+     evicted = nil;
++    return droppedBytes;
+ }
+ 
+ - (uint64_t)_trimExpiredTransientBosAtNs:(uint64_t)nowNs {
+@@ -4173,7 +4235,8 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
+     _diagSmallBufDeferredFrees.fetch_add(1ULL, std::memory_order_relaxed);
+ }
+ 
+-- (void)_purgeSmallBufferSlabsForFault:(BOOL)faulted {
++- (uint64_t)_purgeSmallBufferSlabsForFault:(BOOL)faulted {
++    uint64_t droppedBytes = 0ULL;
+     __attribute__((objc_precise_lifetime)) NSArray<NMV2SmallBufferSlab *> *evicted = nil;
+     __attribute__((objc_precise_lifetime)) NMV2ShaderBinarySlab *oldShaderSlab = nil;
+     __attribute__((objc_precise_lifetime)) NMV2StateSegmentSlab *oldSdsSlab = nil;
+@@ -4189,6 +4252,11 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
+             oldSdsDedup.swap(_sdsDedup);
+         }
+         if (_idleSmallBufSlabs.count > 0) {
++            for (NMV2SmallBufferSlab *slab in _idleSmallBufSlabs) {
++                if (slab && slab->_res.token_id != 0) {
++                    droppedBytes += slab->_res.size_bytes;
++                }
++            }
+             evicted = [_idleSmallBufSlabs copy];
+             [_idleSmallBufSlabs removeAllObjects];
+         }
+@@ -4197,6 +4265,7 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
+     oldSdsSlab = nil;
+     evicted = nil;
+     oldShaderSlab = nil;
++    return droppedBytes;
+ }
+ 
+ - (void)_releaseIdleShaderAndSdsSlabs {
+@@ -4831,7 +4900,8 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
+     return accepted;
+ }
+ 
+-- (void)_purgeOwnedBoPoolForFault:(BOOL)faulted {
++- (uint64_t)_purgeOwnedBoPoolForFault:(BOOL)faulted {
++    uint64_t droppedBytes = 0ULL;
+     std::deque<NMV2PooledOwnedBo> idleDrop;
+     std::deque<NMV2PooledOwnedBo> idleTexDrop;
+     std::vector<NMV2PooledOwnedBo> pendingDrop;
+@@ -4867,6 +4937,10 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
+             }
+         }
+     }
++    for (const NMV2PooledOwnedBo &e : idleDrop) droppedBytes += e.allocBytes;
++    for (const NMV2PooledOwnedBo &e : idleTexDrop) droppedBytes += e.allocBytes;
++    for (const NMV2PooledOwnedBo &e : pendingDrop) droppedBytes += e.allocBytes;
++    return droppedBytes;
+ }
+ 
+ - (void)_trackVolatileResource:(id)res {
+@@ -6722,6 +6796,8 @@ nmv2_ios_root_unlocked:
+             const uint64_t a840Ubwc = statsGen8 ? nm_pm4_a8xx_get_a840_ubwc_passes() : 0ULL;
+             const uint64_t a840Comp = statsGen8 ? nm_pm4_a8xx_get_a840_compositor_sysmem() : 0ULL;
+             const uint64_t a840Lrz = statsGen8 ? nm_pm4_a8xx_get_a840_lrz_passes() : 0ULL;
++            const uint64_t boTrimN = self->_diagBoTrimEvents.load(std::memory_order_relaxed);
++            const uint64_t boTrimB = self->_diagBoTrimBytes.load(std::memory_order_relaxed);
+             const uint64_t poolH = self->_diagOwnedPoolHits.load(std::memory_order_relaxed);
+             const uint64_t poolM = self->_diagOwnedPoolMisses.load(std::memory_order_relaxed);
+             const uint64_t stageA = self->_diagStagingBoAllocs.load(std::memory_order_relaxed);
+@@ -6748,7 +6824,7 @@ nmv2_ios_root_unlocked:
+                    "nmv2-pass-emit submits=%u gmem=%llu sysmem=%llu a740_demote=%llu msaa_gmem=%llu "
+                    "fb_gmem=%llu fb_sysmem=%llu pool_h=%llu pool_m=%llu stage_a=%llu "
+                    "ios_h=%llu ios_ah=%llu ios_m=%llu ios_e=%llu ios_rej=%llu/%llu/%llu/%llu nc_h=%llu nc_m=%llu th=%llu tm=%llu sa=%llu "
+-                   "a840_small=%llu a840_fsync=%llu a840_ubwc=%llu a840_comp=%llu a840_lrz=%llu",
++                   "a840_small=%llu a840_fsync=%llu a840_ubwc=%llu a840_comp=%llu a840_lrz=%llu bo_trim_n=%llu bo_trim_b=%llu",
+                    n,
+                    (unsigned long long)ps.gmem_emitted,
+                    (unsigned long long)ps.sysmem_emitted,
+@@ -6776,7 +6852,9 @@ nmv2_ios_root_unlocked:
+                    (unsigned long long)a840Fsync,
+                    (unsigned long long)a840Ubwc,
+                    (unsigned long long)a840Comp,
+-                   (unsigned long long)a840Lrz);
++                   (unsigned long long)a840Lrz,
++                   (unsigned long long)boTrimN,
++                   (unsigned long long)boTrimB);
+         }
+     };
+     if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
+@@ -35155,6 +35233,18 @@ extern "C" void nm_v2_host_test_force_purge_volatile(id<MTLDevice> device) {
+     }
+ }
+ 
++// iceland GBO: runs the memory-pressure answer (fire != NO) and reads the BO trim counters.
++extern "C" void nm_v2_host_test_memory_pressure(id<MTLDevice> device, BOOL fire,
++                                                uint64_t *outEvents, uint64_t *outBytes) {
++    NMV2DeviceState *st = nm_v2_state(device);
++    if (!st) return;
++    if (fire) {
++        [st _respondToMemoryPressure];
++    }
++    if (outEvents) *outEvents = st->_diagBoTrimEvents.load(std::memory_order_relaxed);
++    if (outBytes) *outBytes = st->_diagBoTrimBytes.load(std::memory_order_relaxed);
++}
++
+ extern "C" BOOL nm_v2_host_test_is_raw_llvm_bitcode(const uint8_t *bytes, size_t len) {
+     return nm_v2_is_raw_llvm_bitcode(bytes, len);
+ }
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index b8b0d92..401940b 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -97,6 +97,8 @@ int32_t nm_v2_device_reset_telemetry(NmV2Device *dev);
+ int32_t nm_v2_device_wait_idle(NmV2Device *dev, uint64_t timeout_ns);
+ int32_t nm_v2_device_set_priority(NmV2Device *dev, uint32_t foreground, uint32_t background);
+ int32_t nm_v2_device_purge_pools(NmV2Device *dev);
++/* iceland GBO: bytes of the idle IB BOs the back end holds for reuse (what nm_v2_device_purge_pools gives back). */
++int32_t nm_v2_device_pooled_ib_bytes(NmV2Device *dev, uint64_t *out_bytes);
+ int32_t nm_v2_device_sweep_idle_pools(NmV2Device *dev, uint64_t max_idle_ms, uint64_t *out_next_retry_ms);
+ int32_t nm_v2_device_trim_on_pressure(NmV2Device *dev, uint32_t *out_under_pressure);
+ 
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index dfc34f0..19a2e06 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -64,6 +64,7 @@ static const char *nmv2_expected_family_name(void) {
+ extern "C" id<MTLDevice> nm_v2_create_host_test_device(void);
+ extern "C" NSString *nm_v2_host_test_msl_compile_args(MTLCompileOptions *options, NSString *__autoreleasing *outCacheKeyArgs);
+ extern "C" void nm_v2_host_test_force_purge_volatile(id<MTLDevice> device);
++extern "C" void nm_v2_host_test_memory_pressure(id<MTLDevice> device, BOOL fire, uint64_t *outEvents, uint64_t *outBytes);
+ extern "C" BOOL nm_v2_host_test_is_raw_llvm_bitcode(const uint8_t *bytes, size_t len);
+ extern "C" uint16_t nm_v2_host_test_texture_layout(id<MTLTexture> tex);
+ extern "C" BOOL nm_v2_host_test_msl_options_supported_inprocess(MTLCompileOptions *options);
+@@ -3239,6 +3240,86 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
+     printf("PASS: test_r7_single_sample_and_staging_pool\n");
+ }
+ 
++// iceland GBO: on a memory-pressure event the idle BO pools are given back and counted (bo_trim_n= / bo_trim_b= of
++// the nmv2-pass-emit line); NATIVE_METAL_DISABLE_BO_TRIM=1 leaves the pools alone. The pressure event is the
++// front end's own answer, called through nm_v2_host_test_memory_pressure (the host has no real pressure to wait for).
++// The idle pool is filled the way test_r7 does it: an unaligned upload into a tiled / UBWC texture and a sub-rect
++// copy each take a staging BO, which goes to the owned-BO pool when the command buffer has drained.
++static void test_gbo_memory_pressure_trims_idle_bo_pools(id<MTLDevice> dev) {
++    const char *offEnv = getenv("NATIVE_METAL_DISABLE_BO_TRIM");
++    const bool trimOff = (offEnv != nullptr && offEnv[0] == '1');
++    id<MTLCommandQueue> q = [dev newCommandQueue];
++    assert(q != nil);
++    MTLTextureDescriptor *ubwcTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++                                                                                      width:256
++                                                                                     height:256
++                                                                                  mipmapped:NO];
++    ubwcTd.storageMode = MTLStorageModePrivate;
++    ubwcTd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
++    id<MTLTexture> srcTex = [dev newTextureWithDescriptor:ubwcTd];
++    id<MTLTexture> dstTex = [dev newTextureWithDescriptor:ubwcTd];
++    assert(srcTex != nil && dstTex != nil);
++    const NSUInteger unalignedBpr = 256 * 4 + 4;
++    id<MTLBuffer> uploadBuf = [dev newBufferWithLength:(unalignedBpr * 256) options:MTLResourceStorageModeShared];
++    assert(uploadBuf != nil);
++    auto stagedCopies = [&]() {
++        @autoreleasepool {
++            id<MTLCommandBuffer> cb = [q commandBuffer];
++            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
++            [blit copyFromBuffer:uploadBuf sourceOffset:0 sourceBytesPerRow:unalignedBpr sourceBytesPerImage:0
++                      sourceSize:MTLSizeMake(256, 256, 1) toTexture:srcTex destinationSlice:0 destinationLevel:0
++               destinationOrigin:MTLOriginMake(0, 0, 0)];
++            [blit copyFromTexture:srcTex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(16, 16, 0)
++                       sourceSize:MTLSizeMake(128, 128, 1) toTexture:dstTex destinationSlice:0 destinationLevel:0
++                destinationOrigin:MTLOriginMake(0, 0, 0)];
++            [blit endEncoding];
++            [cb commit];
++            [cb waitUntilCompleted];
++            assert(cb.error == nil);
++        }
++    };
++    auto idleOwnedBufs = [&]() -> uint64_t {
++        uint64_t hits = 0, misses = 0, stage = 0, idle = 0;
++        nm_v2_host_test_owned_pool_stats(dev, &hits, &misses, &stage, &idle);
++        return idle;
++    };
++
++    stagedCopies();
++    const uint64_t idle0 = idleOwnedBufs();
++    assert(idle0 >= 2);
++    uint64_t ev0 = 0, by0 = 0;
++    nm_v2_host_test_memory_pressure(dev, NO, &ev0, &by0);
++
++    // The pressure event.
++    uint64_t ev1 = 0, by1 = 0;
++    nm_v2_host_test_memory_pressure(dev, YES, &ev1, &by1);
++    const uint64_t idle1 = idleOwnedBufs();
++    if (trimOff) {
++        // Switched off: nothing counted, the pool keeps its BOs.
++        assert(ev1 == ev0 && by1 == by0);
++        assert(idle1 >= 2);
++    } else {
++        // One event; the two staging BOs (pool entries are at least 16 KiB each) left the pool and were counted.
++        assert(ev1 == ev0 + 1);
++        assert(by1 >= by0 + 2ULL * 16ULL * 1024ULL);
++        assert(idle1 == 0);
++        // A second event right after it finds the owned-BO pool empty: counted as an event, never as fewer bytes.
++        uint64_t ev2 = 0, by2 = 0;
++        nm_v2_host_test_memory_pressure(dev, YES, &ev2, &by2);
++        assert(ev2 == ev1 + 1);
++        assert(by2 >= by1);
++    }
++
++    // The device still works after the trim, and the pool fills again.
++    stagedCopies();
++    assert(idleOwnedBufs() >= 2);
++    uint64_t ev3 = 0, by3 = 0;
++    nm_v2_host_test_memory_pressure(dev, NO, &ev3, &by3);
++    printf("PASS: test_gbo_memory_pressure_trims_idle_bo_pools (%s: events %llu, bytes %llu)\n",
++           trimOff ? "NATIVE_METAL_DISABLE_BO_TRIM=1" : "built-in", (unsigned long long)(ev3 - ev0),
++           (unsigned long long)(by3 - by0));
++}
++
+ #if !defined(NM_V2_NO_AIR_COMPILER)
+ static void test_r9_air_compiler_idle_teardown(void) {
+     const char *origEnv = getenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS");
+@@ -4704,6 +4785,7 @@ int main() {
+         NMV2_RUN_TEST(test_r4_purgeable_memory_chrome_and_gl_apis, dev);
+         NMV2_RUN_TEST(test_r5_unload_shader_caches_and_iosurface_lru, dev);
+         NMV2_RUN_TEST(test_r7_single_sample_and_staging_pool, dev);
++        NMV2_RUN_TEST(test_gbo_memory_pressure_trims_idle_bo_pools, dev);
+ #if !defined(NM_V2_NO_AIR_COMPILER)
+         NMV2_RUN_TEST(test_r9_air_compiler_idle_teardown);
+ #endif
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 405e153..3181547 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -1437,6 +1437,23 @@ pub extern "C" fn nm_v2_device_purge_pools(dev: *mut NmV2Device) -> i32 {
+     })
+ }
+ 
++/// iceland GBO: bytes of the idle IB BOs the backend holds for reuse, i.e. what
++/// `nm_v2_device_purge_pools` gives back; the front end counts them in its memory-pressure trim.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_device_pooled_ib_bytes(dev: *mut NmV2Device, out_bytes: *mut u64) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() || out_bytes.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let d = unsafe { &*dev };
++        let Ok(g) = d.inner.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        unsafe { *out_bytes = g.backend.pooled_ib_bytes() };
++        NM_V2_OK
++    })
++}
++
+ /// Idle pool sweep called by the ObjC++ maintenance timer (non-blocking when `max_idle_ms > 0`,
+ /// blocking immediate purge when `max_idle_ms == 0`). Writes milliseconds until the next required
+ /// retry into `out_next_retry_ms` (0 if all idle pools are empty).
+@@ -13410,6 +13427,18 @@ mod tests {
+             assert!(!g.backend.pm4_ring_active());
+             assert_eq!(g.backend.pooled_ib_count(), 0);
+         }
++        // iceland GBO: the pooled-IB byte count follows the pool, and is 0 once it was given back.
++        let mut pooled = 99u64;
++        assert_eq!(nm_v2_device_pooled_ib_bytes(dev, &mut pooled), NM_V2_OK);
++        assert_eq!(pooled, 0);
++        assert_eq!(
++            nm_v2_device_pooled_ib_bytes(dev, core::ptr::null_mut()),
++            NM_V2_ERR_INVALID_ARG
++        );
++        assert_eq!(
++            nm_v2_device_pooled_ib_bytes(core::ptr::null_mut(), &mut pooled),
++            NM_V2_ERR_INVALID_ARG
++        );
+         assert_eq!(nm_v2_device_purge_pools(dev), NM_V2_OK);
+ 
+         nm_v2_batch_destroy(batch);

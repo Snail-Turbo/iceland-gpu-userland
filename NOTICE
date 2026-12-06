@@ -96,7 +96,16 @@ LICENSE-BASIS.md.
    - UniXNU-caihong (item 7) was read as a second example of LRZ on this route, on an Adreno 750.
      Nothing of it is carried.
 
-Changes in patches/nativemetal-nm/0001-0028 are by the iceland project, except patch 0013, which is
+9. Patch 0029 (the idle BO pools given back on memory pressure are counted and can be switched off)
+   carries no third-party text. NativeMetal (item 1) already empties its pools on libdispatch's
+   memory-pressure source; the patch adds a counter and an off switch around that handler. The same
+   method in Mesa's Turnip driver for Darwin is UniXNU/UniXNU (https://github.com/UniXNU/UniXNU,
+   BSD-2-Clause-Patent) commits caffd5d and b624df5 by bluseliu50, in
+   patches/mesa/turnip-darwin-kmd.patch (the file src/freedreno/vulkan/tu_knl_darwin.cc, which carries
+   "SPDX-License-Identifier: MIT"): they were read as the reference for the behaviour and are named in
+   the patch message and in the code. Nothing of them is carried.
+
+Changes in patches/nativemetal-nm/0001-0029 are by the iceland project, except patch 0013, which is
 item 5's commit by its own author (patch 0001 imports item 2; patch 0025 ports item 6), and are offered
 under the same MIT terms.
 
