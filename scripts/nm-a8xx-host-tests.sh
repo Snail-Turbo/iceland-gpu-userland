@@ -11,6 +11,8 @@
 #                         with the built-in defaults, with the five off switches set, with only the UBWC-pass
 #                         rule off, with only LRZ off and with only the clear extent off; the A830 and the A740
 #                         are unchanged
+#   air_tag_a / _b        patch 0032: the build tag in the AIR disk cache's key and file header (two tags, real
+#                         air_cache.cpp: different keys, MISMATCH across tags, HIT within one; no tag = no compile)
 # Nothing runs on a GPU. Inputs: ./nm (NativeMetal with the patch series), $RUST, $SDK_PATH. Logs: artifacts/nm.
 set -euo pipefail
 
@@ -46,6 +48,29 @@ NATIVE_METAL_A840_SMALL_PASS_PIXELS=0 NATIVE_METAL_DISABLE_FAST_SYNC=1 NATIVE_ME
 NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM=1 "$W/a8xx_perf_rules_test" comp-off 2>&1 | tee -a "$log"
 NATIVE_METAL_DISABLE_LRZ=1 "$W/a8xx_perf_rules_test" lrz-off 2>&1 | tee -a "$log"
 NATIVE_METAL_DISABLE_A840_SYSMEM_CLEAR_AREA=1 "$W/a8xx_perf_rules_test" clear-off 2>&1 | tee -a "$log"
+
+# Patch 0032: the build tag in the AIR compiler revision (the disk shader cache's key and file header). air-to-nir's
+# real air_cache.cpp, built twice with two tags: the keys differ, a file written under tag A is refused (MISMATCH)
+# under tag B, tag A reads its own file back; without a tag (or with a malformed one) the revision header does not compile.
+air=(xcrun clang++ -std=c++20 -isysroot "$SDK_PATH" -O1 -Wall -Wextra -Wno-missing-field-initializers -Werror
+     -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined
+     -I"$N/cpp/air-to-nir/include" -I"$N/cpp/air-to-nir/src")
+airsrc=("$N/cpp/air-to-nir/src/air_cache.cpp" "$N/cpp/air-to-nir/src/mtlb_parser.cpp" "$N/cpp/air-to-nir/tests/test_air_cache_tag.cpp")
+"${air[@]}" -DNM_ICELAND_BUILD_TAG='"aaaaaaaaaaaa"' "${airsrc[@]}" -o "$W/air_tag_a" 2>&1 | tee -a "$log"
+"${air[@]}" -DNM_ICELAND_BUILD_TAG='"bbbbbbbbbbbb"' "${airsrc[@]}" -o "$W/air_tag_b" 2>&1 | tee -a "$log"
+if "${air[@]}" -c "$N/cpp/air-to-nir/tests/test_air_cache_tag.cpp" -o "$W/air_tag_none.o" > "$W/air_tag_none.log" 2>&1; then
+    echo "FAIL: air-to-nir compiled without NM_ICELAND_BUILD_TAG" | tee -a "$log"; exit 1
+fi
+grep -q 'NM_ICELAND_BUILD_TAG is not defined' "$W/air_tag_none.log"
+if "${air[@]}" -DNM_ICELAND_BUILD_TAG='"ABC"' -c "$N/cpp/air-to-nir/tests/test_air_cache_tag.cpp" -o "$W/air_tag_bad.o" > "$W/air_tag_bad.log" 2>&1; then
+    echo "FAIL: air-to-nir compiled with a malformed NM_ICELAND_BUILD_TAG" | tee -a "$log"; exit 1
+fi
+echo "PASS: air-to-nir refuses to compile without a 12-hex build tag" | tee -a "$log"
+mkdir -p "$W/air-tag-cache"
+key=$("$W/air_tag_a" write "$W/air-tag-cache" | tee -a "$log" | sed -n 's/^KEY //p')
+[ -n "$key" ]
+"$W/air_tag_b" check "$W/air-tag-cache" "$key" 2>&1 | tee -a "$log"
+"$W/air_tag_a" same "$W/air-tag-cache" "$key" 2>&1 | tee -a "$log"
 
 # metal-plan's example batches (the same examples the host chain uses), planned for each chip.
 export CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-host"

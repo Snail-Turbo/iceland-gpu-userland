@@ -116,7 +116,10 @@ LICENSE-BASIS.md.
     carries no third-party text. It reads the boot line as patch 0029 does and switches NativeMetal's
     own disk-cache off path (item 1) for every process.
 
-Changes in patches/nativemetal-nm/0001-0031 are by the iceland project, except patch 0013, which is
+12. Patch 0032 (the build tag ends the AIR compiler revision) and scripts/nm-build-tag.py carry no
+    third-party text. They extend NativeMetal's own revision string (item 1).
+
+Changes in patches/nativemetal-nm/0001-0032 are by the iceland project, except patch 0013, which is
 item 5's commit by its own author (patch 0001 imports item 2; patch 0025 ports item 6), and are offered
 under the same MIT terms.
 

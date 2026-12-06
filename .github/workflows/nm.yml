@@ -93,7 +93,7 @@ jobs:
           set -euo pipefail
           git init -q nm && git -C nm fetch -q --depth 1 "$NM_REPO" "$NM_COMMIT" && git -C nm checkout -q FETCH_HEAD
           git -C nm -c user.name=ci -c user.email=ci@invalid am -q "$GITHUB_WORKSPACE"/patches/nativemetal-nm/*.patch
-          git -C nm log --oneline -31
+          git -C nm log --oneline -32
           ux=$(python3 -c "import json;print(json.load(open('pins/inputs.json'))['unixnu']['commit'])")
           git init -q ux && git -C ux fetch -q --depth 1 https://github.com/UniXNU/UniXNU "$ux" \
             && git -C ux checkout -q FETCH_HEAD -- scripts/rust-pac-rewrite.py
@@ -114,6 +114,14 @@ jobs:
           echo "Mesa: $mesa_base + $(git -C mesa rev-list --count "$mesa_base"..HEAD) patches = tree $got"
           echo "MESA_COMMIT=$mesa_tree" >> "$GITHUB_ENV"
           for p in nm/patches/000*.patch; do echo "mesa: $p"; patch -s -d mesa -p1 < "$p"; done
+          # Patch 0032: the build tag, sha256-12 over NM_COMMIT, the Mesa pin and both patch series. It ends the AIR
+          # compiler revision (the disk shader cache's key and file header), so a new series never reads cache entries
+          # compiled by an older one. air-to-nir does not compile without it.
+          tag=$(python3 scripts/nm-build-tag.py "$NM_COMMIT")
+          [[ "$tag" =~ ^[0-9a-f]{12}$ ]] || { echo "::error::build tag '$tag'"; exit 1; }
+          echo "NM_BUILD_TAG=$tag" >> "$GITHUB_ENV"
+          mkdir -p artifacts/nm && echo "$tag" > artifacts/nm/build-tag.txt
+          echo "NativeMetal build tag: $tag"
 
       - name: Mesa cache key
         id: mesa-key
@@ -238,7 +246,9 @@ jobs:
           # gen8 sampler / UBO / SSBO descriptors (descriptors_a8xx.cpp uses Elden's MIT pm4-a830 packers)
           $cxx $inc -c $N/cpp/pm4-a830/src/descriptors_a830.cpp -o $o/pm4a8_descriptors_a830.o
           $cxx $inc -I$N/cpp/compiler-shim/include -c $N/cpp/compiler-shim/src/compiler_shim.cpp -o $o/shim_compiler_shim.o
-          air="-DHAVE_FUNC_ATTRIBUTE_PACKED=1 -DNM_AIR_HAS_MESA=1 -DUTIL_ARCH_LITTLE_ENDIAN=1 -DUTIL_ARCH_BIG_ENDIAN=0 -DHAVE_PTHREAD=1
+          # NM_BUILD_TAG: set by the fetch step (patch 0032); set -u stops here if it is missing, the compiler at its #error
+          air="-DNM_ICELAND_BUILD_TAG=\"$NM_BUILD_TAG\"
+               -DHAVE_FUNC_ATTRIBUTE_PACKED=1 -DNM_AIR_HAS_MESA=1 -DUTIL_ARCH_LITTLE_ENDIAN=1 -DUTIL_ARCH_BIG_ENDIAN=0 -DHAVE_PTHREAD=1
                -DHAVE_TIMESPEC_GET=1 -DHAVE_STRUCT_TIMESPEC=1
                -I$N/cpp/air-to-nir/include -I$N/cpp/air-to-nir/src -isystem $M/include -isystem $M/src -isystem $M/src/compiler
                -isystem $M/src/compiler/nir -isystem $M/src/freedreno -isystem $M/src/freedreno/common -isystem $M/src/freedreno/ir3

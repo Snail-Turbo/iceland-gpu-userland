@@ -1,0 +1,306 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 21:47:18 +0200
+Subject: [PATCH] air-to-nir: the build tag ends the compiler revision, so the
+ disk cache follows the series
+
+Tablet runs fpsxall and nocache1 (6 Dec): with every process on
+NativeMetal and a warm disk shader cache the desktop showed dark areas
+and glitches; the same build with the cache off (nm-disk-cache=0) was
+clean. The AIR cache key and every cache file's header carry the
+compiler revision kRevision, which changed only with the Mesa pin, so
+entries compiled before later compiler patches were still loaded.
+
+The revision is now NM_AIR_COMPILER_REVISION
+(air_to_nir/compiler_revision.h): the old string + "+iceland-" +
+NM_ICELAND_BUILD_TAG, a sha256-12 the build passes in over the whole
+patch series. A new series gives a new key and a header the load
+refuses (NM_AIR_CACHE_ERR_MISMATCH): old entries miss and are compiled
+again; nothing is deleted. Without the define, or with anything but 12
+lower-case hex digits, the header does not compile.
+
+nm_air_compiler_revision() stays the one revision: the key
+(air_cache.cpp) and the file check (decode_cache_blob, also for the
+seed pack) both call it; the in-memory pipeline cache keys use it too.
+The nmv2-air-cache line ends " rev=<tag>". Host test
+test_air_cache_tag.cpp: two tags give two keys; a file written under
+tag A is refused under tag B and read back under tag A.
+test_air_v6_unit's revision check follows the new string.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../include/air_to_nir/compiler_revision.h    |  33 +++++
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp        |   4 +-
+ cpp/air-to-nir/tests/test_air_cache_tag.cpp   | 132 ++++++++++++++++++
+ cpp/air-to-nir/tests/test_air_v6_unit.cpp     |   7 +-
+ .../NativeAdrenoMetalV2.mm                    |  13 +-
+ 5 files changed, 182 insertions(+), 7 deletions(-)
+ create mode 100644 cpp/air-to-nir/include/air_to_nir/compiler_revision.h
+ create mode 100644 cpp/air-to-nir/tests/test_air_cache_tag.cpp
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/compiler_revision.h b/cpp/air-to-nir/include/air_to_nir/compiler_revision.h
+new file mode 100644
+index 0000000..0b383fb
+--- /dev/null
++++ b/cpp/air-to-nir/include/air_to_nir/compiler_revision.h
+@@ -0,0 +1,33 @@
++// SPDX-License-Identifier: MIT
++// iceland CACHEKEY: the AIR compiler revision, the one string in the disk cache's key (air_cache.cpp, the key) and in
++// every cache file's header (the load refuses another revision: NM_AIR_CACHE_ERR_MISMATCH). Upstream and every fork bump
++// a hand-written revision when the compiler changes; ours names the Mesa pin and, since patch 0032, the build tag
++// NM_ICELAND_BUILD_TAG: sha256-12 over the whole patch series that can change compiled output (gpu-userland
++// scripts/nm-build-tag.py: patches/nativemetal-nm/*.patch, patches/mesa-iceland-nm/*.patch, the Mesa pin and the
++// NativeMetal base commit). A new series therefore gives a new revision, old cache entries miss and are compiled again;
++// nothing is deleted. A build without the tag does not compile: no silent default.
++#ifndef AIR_TO_NIR_COMPILER_REVISION_H
++#define AIR_TO_NIR_COMPILER_REVISION_H
++
++#ifndef NM_ICELAND_BUILD_TAG
++#error "NM_ICELAND_BUILD_TAG is not defined: pass -DNM_ICELAND_BUILD_TAG=\"<12 hex>\" (gpu-userland scripts/nm-build-tag.py)"
++#endif
++
++#define NM_AIR_COMPILER_REVISION_BASE "air-to-nir-v25-a740a750r3+mesa-8f28923772f1f1909f2c84eb42feb0889d95392d"
++#define NM_AIR_COMPILER_REVISION NM_AIR_COMPILER_REVISION_BASE "+iceland-" NM_ICELAND_BUILD_TAG
++
++#ifdef __cplusplus
++namespace nm_air_build_tag_check {
++constexpr bool lower_hex12(const char *s) {
++    int n = 0;
++    for (; s[n] != '\0'; ++n) {
++        const char c = s[n];
++        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
++    }
++    return n == 12;
++}
++static_assert(lower_hex12(NM_ICELAND_BUILD_TAG), "NM_ICELAND_BUILD_TAG must be 12 lower-case hex digits (sha256-12)");
++} // namespace nm_air_build_tag_check
++#endif
++
++#endif
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index be35a9b..4a407d7 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -2,6 +2,7 @@
+ #include "air_to_nir/air_to_nir_cabi.h"
+ #include "air_to_nir/air_to_nir.hpp"
+ #include "air_to_nir/bitcode_reader.hpp"
++#include "air_to_nir/compiler_revision.h"
+ #include "air_to_nir/mtlb_parser.hpp"
+ #include "air_to_nir_internal.hpp"
+ 
+@@ -19,7 +20,8 @@
+ 
+ namespace {
+ 
+-constexpr const char *kRevision = "air-to-nir-v25-a740a750r3+mesa-8f28923772f1f1909f2c84eb42feb0889d95392d";
++// iceland CACHEKEY (patch 0032): + "+iceland-<build tag>", see air_to_nir/compiler_revision.h
++constexpr const char *kRevision = NM_AIR_COMPILER_REVISION;
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+diff --git a/cpp/air-to-nir/tests/test_air_cache_tag.cpp b/cpp/air-to-nir/tests/test_air_cache_tag.cpp
+new file mode 100644
+index 0000000..32b8645
+--- /dev/null
++++ b/cpp/air-to-nir/tests/test_air_cache_tag.cpp
+@@ -0,0 +1,132 @@
++// SPDX-License-Identifier: MIT
++// iceland CACHEKEY (patch 0032): the build tag is part of the AIR compiler revision, so of the disk cache's key and of
++// every cache file's header. Built twice with different -DNM_ICELAND_BUILD_TAG values, against the real air_cache.cpp
++// and mtlb_parser.cpp (no Mesa: nm_air_compiler_revision() returns the real NM_AIR_COMPILER_REVISION, as
++// air_to_nir_cabi.cpp does; nm_air_shader_free is that file's; nm_air_compile is never reached).
++//   test_air_cache_tag write DIR            store one shader under this build's key; print "KEY <hex>"
++//   test_air_cache_tag check DIR KEYHEX     the other build: its key differs; the file written under KEYHEX is refused
++//                                           (NM_AIR_CACHE_ERR_MISMATCH), its own key misses (NM_AIR_CACHE_MISS)
++//   test_air_cache_tag same DIR KEYHEX      the same build again: its key is KEYHEX and the file is a HIT, bytes equal
++#include "air_to_nir/air_cache_cabi.h"
++#include "air_to_nir/air_to_nir_cabi.h"
++#include "air_to_nir/compiler_revision.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <string>
++
++extern "C" const char *nm_air_compiler_revision(void) { return NM_AIR_COMPILER_REVISION; }
++
++extern "C" void nm_air_shader_free(NmAirCompiledShader *shader) {   // = air_to_nir_cabi.cpp's
++    if (!shader) return;
++    std::free(shader->ir3_bytes);
++    std::free(shader->disasm_utf8);
++    std::free(shader->nir_utf8);
++    std::free(shader->error_detail_utf8);
++    std::free(shader->reflection.bindings);
++    std::free(shader->reflection.inputs);
++    std::free(shader->reflection.outputs);
++    std::free(shader->reflection.func_constants);
++    std::free(shader->reflection.ubo_ranges);
++    std::free(shader->reflection.inline_samplers);
++    std::free(shader->reflection.imm_words);
++    std::memset(shader, 0, sizeof(*shader));
++}
++
++extern "C" NmAirStatus nm_air_compile(NmAirCompiler *, const NmAirCompileRequest *, NmAirCompiledShader *) {
++    std::fprintf(stderr, "FAIL: nm_air_compile reached\n");
++    std::exit(1);
++}
++
++extern "C" uint32_t nm_air_compiler_chip_id(const NmAirCompiler *) {   // nm_air_compile_cached only, never reached
++    std::fprintf(stderr, "FAIL: nm_air_compiler_chip_id reached\n");
++    std::exit(1);
++}
++
++namespace {
++constexpr uint32_t kChip = 0x44050a31u;   // Adreno 840
++const uint8_t kBitcode[] = {'B', 'C', 0xc0, 0xde, 'n', 'm', '-', 't', 'a', 'g', '-', 't', 'e', 's', 't'};
++uint8_t gIr3[64];
++
++bool key_for(NmAirCacheKey &k) {
++    NmAirCompileRequest r{};
++    r.bitcode_bytes = kBitcode;
++    r.bitcode_size = sizeof(kBitcode);
++    r.function_name = "tag_fs";
++    return nm_air_cache_compute_key(kChip, &r, &k) == NM_AIR_OK;
++}
++bool hex_key(const char *hex, NmAirCacheKey &k) {
++    if (std::strlen(hex) != 64) return false;
++    std::memset(&k, 0, sizeof(k));
++    for (int i = 0; i < 32; ++i) {
++        unsigned v = 0;
++        if (std::sscanf(hex + 2 * i, "%2x", &v) != 1) return false;
++        k.bytes[i] = static_cast<uint8_t>(v);
++    }
++    std::memcpy(k.hex, hex, 64);
++    k.hex[64] = '\0';
++    return true;
++}
++const char *st(NmAirCacheStatus s) {
++    switch (s) {
++    case NM_AIR_CACHE_HIT: return "HIT";
++    case NM_AIR_CACHE_MISS: return "MISS";
++    case NM_AIR_CACHE_ERR_MISMATCH: return "MISMATCH";
++    case NM_AIR_CACHE_ERR_CORRUPT: return "CORRUPT";
++    default: return "OTHER";
++    }
++}
++} // namespace
++
++int main(int argc, char **argv) {
++    for (int i = 0; i < 64; ++i) gIr3[i] = static_cast<uint8_t>(i * 7 + 1);
++    const std::string mode = argc > 1 ? argv[1] : "";
++    if (argc < 3) { std::fprintf(stderr, "usage: write DIR | check DIR KEYHEX | same DIR KEYHEX\n"); return 2; }
++    NmAirCacheKey mine{};
++    if (!key_for(mine)) { std::fprintf(stderr, "FAIL: compute_key\n"); return 1; }
++    std::printf("rev %s\n", nm_air_compiler_revision());
++    if (mode == "write") {
++        NmAirCompiledShader sh{};
++        sh.ir3_bytes = gIr3;
++        sh.ir3_byte_count = sizeof(gIr3);
++        sh.reflection.chip_id = kChip;
++        sh.reflection.binary_bytes = sizeof(gIr3);
++        const NmAirCacheStatus s = nm_air_cache_store(argv[2], &mine, &sh);
++        if (s != NM_AIR_CACHE_STORED) { std::fprintf(stderr, "FAIL: store %d\n", (int)s); return 1; }
++        NmAirCompiledShader back{};
++        const NmAirCacheStatus l = nm_air_cache_load(argv[2], kChip, &mine, &back);
++        const bool ok = l == NM_AIR_CACHE_HIT && back.ir3_byte_count == sizeof(gIr3) && std::memcmp(back.ir3_bytes, gIr3, sizeof(gIr3)) == 0;
++        nm_air_shader_free(&back);
++        if (!ok) { std::fprintf(stderr, "FAIL: read back under the writer's own tag: %s\n", st(l)); return 1; }
++        std::printf("KEY %s\n", mine.hex);
++        return 0;
++    }
++    if (argc < 4) return 2;
++    NmAirCacheKey theirs{};
++    if (!hex_key(argv[3], theirs)) { std::fprintf(stderr, "FAIL: bad key hex\n"); return 1; }
++    NmAirCompiledShader out{};
++    if (mode == "check") {
++        const bool differ = std::memcmp(mine.bytes, theirs.bytes, 32) != 0;
++        const NmAirCacheStatus a = nm_air_cache_load(argv[2], kChip, &theirs, &out);
++        nm_air_shader_free(&out);
++        const NmAirCacheStatus b = nm_air_cache_load(argv[2], kChip, &mine, &out);
++        nm_air_shader_free(&out);
++        std::printf("check: keys %s; the other tag's file under its key: %s; this tag's key: %s\n",
++                    differ ? "differ" : "EQUAL", st(a), st(b));
++        if (!differ || a != NM_AIR_CACHE_ERR_MISMATCH || b != NM_AIR_CACHE_MISS) { std::printf("FAIL\n"); return 1; }
++        std::printf("PASS: another build tag gives another key, and a file written under tag A is refused under tag B\n");
++        return 0;
++    }
++    if (mode == "same") {
++        const bool equal = std::memcmp(mine.bytes, theirs.bytes, 32) == 0;
++        const NmAirCacheStatus a = nm_air_cache_load(argv[2], kChip, &mine, &out);
++        const bool bytes = a == NM_AIR_CACHE_HIT && out.ir3_byte_count == sizeof(gIr3) && std::memcmp(out.ir3_bytes, gIr3, sizeof(gIr3)) == 0;
++        nm_air_shader_free(&out);
++        std::printf("same: keys %s; load %s; bytes %s\n", equal ? "equal" : "DIFFER", st(a), bytes ? "equal" : "DIFFER");
++        if (!equal || !bytes) { std::printf("FAIL\n"); return 1; }
++        std::printf("PASS: the same build tag reads its own entry back\n");
++        return 0;
++    }
++    return 2;
++}
+diff --git a/cpp/air-to-nir/tests/test_air_v6_unit.cpp b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+index 472e942..7274f09 100644
+--- a/cpp/air-to-nir/tests/test_air_v6_unit.cpp
++++ b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+@@ -4,6 +4,7 @@
+ #include "air_to_nir/air_to_nir.hpp"
+ #include "air_to_nir/air_to_nir_cabi.h"
+ #include "air_to_nir/bitcode_reader.hpp"
++#include "air_to_nir/compiler_revision.h"
+ #include "air_to_nir/mtlb_parser.hpp"
+ #include "cleanroom_sibling_mtlb_fixture.hpp"
+ 
+@@ -1638,8 +1639,10 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
+         }
+     }
+ 
+-    if (std::strcmp(nm_air_compiler_revision(),
+-                    "air-to-nir-v25-a740a750r3+mesa-8f28923772f1f1909f2c84eb42feb0889d95392d") != 0) {
++    // iceland CACHEKEY: the revision now ends "+iceland-<build tag>" (air_to_nir/compiler_revision.h)
++    if (std::strcmp(nm_air_compiler_revision(), NM_AIR_COMPILER_REVISION) != 0 ||
++        std::strncmp(nm_air_compiler_revision(), "air-to-nir-v25-a740a750r3+mesa-8f28923772f1f1909f2c84eb42feb0889d95392d+iceland-",
++                     sizeof("air-to-nir-v25-a740a750r3+mesa-8f28923772f1f1909f2c84eb42feb0889d95392d+iceland-") - 1) != 0) {
+         std::fprintf(stderr, "[FAIL] v10 const-buf expected v25-a740a750r3 compiler revision for cache invalidation, got '%s'\n",
+                      nm_air_compiler_revision());
+         return false;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 92de6c6..c9e65fc 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -15374,25 +15374,30 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         }
+         {
+             const uint32_t q = sAirCacheTotalQueries.fetch_add(1u, std::memory_order_relaxed) + 1u;
++            // iceland CACHEKEY (patch 0032): the build tag in the compiler revision (the cache key and every cache
++            // file's header), so a run shows which build compiled and which cache entries it can read
++            const char *airRev = nm_air_compiler_revision();
++            const char *airTag = airRev ? strstr(airRev, "+iceland-") : nullptr;
++            airTag = airTag ? airTag + 9 : "none";
+             if ((q == 1u || (q & 31u) == 0u) && nm_v2_disk_cache_off_by_boot_word()) {
+                 // iceland NOCACHE: the boot word nm-disk-cache=0 is seen (the run's proof, every process that compiles)
+                 os_log(nm_v2_os_log(),
+-                       "nmv2-air-cache q=%u writable=%u sys=%u pack=%u seed=%u cold=%u diskoff=1",
++                       "nmv2-air-cache q=%u writable=%u sys=%u pack=%u seed=%u cold=%u diskoff=1 rev=%{public}s",
+                        q,
+                        sAirCacheWritableHits.load(std::memory_order_relaxed),
+                        sAirCacheSysHits.load(std::memory_order_relaxed),
+                        sAirCachePackHits.load(std::memory_order_relaxed),
+                        sAirCacheSeedHits.load(std::memory_order_relaxed),
+-                       sAirCacheColdMisses.load(std::memory_order_relaxed));
++                       sAirCacheColdMisses.load(std::memory_order_relaxed), airTag);
+             } else if (q == 1u || (q & 31u) == 0u) {
+                 os_log(nm_v2_os_log(),
+-                       "nmv2-air-cache q=%u writable=%u sys=%u pack=%u seed=%u cold=%u",
++                       "nmv2-air-cache q=%u writable=%u sys=%u pack=%u seed=%u cold=%u rev=%{public}s",
+                        q,
+                        sAirCacheWritableHits.load(std::memory_order_relaxed),
+                        sAirCacheSysHits.load(std::memory_order_relaxed),
+                        sAirCachePackHits.load(std::memory_order_relaxed),
+                        sAirCacheSeedHits.load(std::memory_order_relaxed),
+-                       sAirCacheColdMisses.load(std::memory_order_relaxed));
++                       sAirCacheColdMisses.load(std::memory_order_relaxed), airTag);
+             }
+         }
+         if (!cacheHit) {
+-- 
+2.43.0
+
