@@ -1,0 +1,454 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 19:23:10 +0200
+Subject: [PATCH] pm4-a8xx: sysmem clears cover the render area on the Adreno
+ 840
+
+nm-gpubench's pass_fusion_matrix failed on the tablet (case ubpx1, 6 Dec)
+with the UBWC switch on and off alike: "wrong 24576 px over 8 combos (halo
+clear-colour px 1000), max_err 60", while the same add-on with every pass
+kept in GMEM passed. The scenario renders a 31 x 29 area
+(renderTargetWidth/Height, viewport and scissor) of 64 x 64 targets, pass 1
+Clear + Store and pass 2 Load + Store, over a sentinel. 24576 = 8 x 3072 is
+every pixel of a 64 x 64 target beyond the 32 x 32 halo, 1000 = 8 x 125 is
+every halo pixel, and 60 is the alpha distance between the clear colour and
+the sentinel: the whole target was cleared.
+
+Cause: emit_sysmem_render_pass_begin_mrt (sysmem_3d.cpp) sets the A2D clear
+rectangle (GRAS_A2D_DEST_BR, GRAS_A2D_SCISSOR_BR) of a Clear load action to
+the attachment's width and height, for colour, depth and stencil alike, while
+the draws of the pass are held to the render area by
+GRAS_SC_WINDOW_SCISSOR and the GMEM path clears and stores only the render
+area. Upstream's sysmem rules keep passes that set a viewport or scissor in
+GMEM (!has_scissor_cmd), so a partial render area rarely reached the sysmem
+clear there. The A840 small-pass rule (0024) and compositor rule (0027) take
+such passes, and both did here (a840_small=10 with UBWC off, a840_comp=105
+with it on).
+
+Fix, on the Adreno 840 only: the sysmem clears cover the render area clipped
+to the attachment (min(attachment, render_width) x min(attachment,
+render_height), from the origin; Metal has no render-area offset). The
+emitter passes the new clear_render_area argument (default false) to the
+sysmem pass begin; the A830 on the same instance and the A7XX instance get
+the stream they had.
+
+Method from Mesa's Turnip (MIT), no code copied: tu_clear_blit.cc
+clear_sysmem_attachment calls ops->coords with the render area
+(cmd->state.render_areas[0].offset / .extent) for colour, depth and stencil
+clears (Mesa 85fda3b, src/freedreno/vulkan/tu_clear_blit.cc:5325-5327).
+Sheng's NativeMetal (UniXNU/NativeMetal f884d7e and main,
+cpp/pm4-a740/src/sysmem_3d.cpp:935) and UniXNU-caihong (5052611,
+drivers/PadNativeMetal/cpp/pm4-a740/src/sysmem_3d.cpp:877) clear the whole
+attachment and keep scissored passes out of sysmem instead; the A840 rules
+need the Turnip extent.
+
+Off switch: NATIVE_METAL_DISABLE_A840_SYSMEM_CLEAR_AREA=1 (the upstream
+whole-attachment clear).
+
+Host test (a8xx_perf_rules_test, new mode clear-off): 31 x 29 passes into
+64 x 64 linear and UBWC targets, with and without a depth target, asked in
+GMEM (taken by the rules) and in sysmem, read the clear rectangles and the
+draw window out of the stream and count the pixels the way
+pass_fusion_matrix does: on the A840 the clears end at (30,28) and the model
+gives 0 wrong and 0 halo pixels; with the switch set it gives 3072 and 125
+per combo, the tablet's numbers; the A830 and the A740 keep the whole-target
+clear; a 64 x 64 pass is unchanged. Not run on a GPU.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ cpp/pm4-a740/include/pm4_a740/ib_writer.hpp |   6 +-
+ cpp/pm4-a740/src/emitter.cpp                |  26 +++-
+ cpp/pm4-a740/src/sysmem_3d.cpp              |  27 +++-
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp | 160 ++++++++++++++++++--
+ 4 files changed, 193 insertions(+), 26 deletions(-)
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index 44e899a..72db12d 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -407,10 +407,14 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
+ // raster_order_feedback: fragment shaders of this pass read the pass's own attachments (Metal framebuffer fetch /
+ // programmable blending). GRAS_SC_CNTL then serializes overlapping primitives so each fragment sees the previous
+ // primitive's write (FLUSH_PER_OVERLAP_AND_OVERWRITE, Mesa turnip's sysmem feedback-loop setting).
++// clear_render_area: the A2D clears of the load action Clear cover the render area (render_width x render_height,
++// from the origin) instead of the whole attachment, as Mesa turnip's clear_sysmem_attachment does (its coords are
++// the render area). The emitter sets it on the Adreno 840 only (iceland 0030).
+ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderPassBeginPayload &pl,
+                                                const NmRenderPassAttachmentDesc *resolve_colors,
+                                                uint32_t resolve_mask,
+-                                               bool raster_order_feedback = false);
++                                               bool raster_order_feedback = false,
++                                               bool clear_render_area = false);
+ NmEmitStatus emit_sysmem_render_pass_end(IbWriter &writer);
+ NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
+                                       const NmRenderPassAttachmentDesc &src_msaa,
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index a3860bf..1329814 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -82,6 +82,16 @@ bool a840_compositor_sysmem_enabled() {
+     }();
+     return on;
+ }
++
++// Adreno 840: the A2D clears of a sysmem pass cover its render area, not the whole attachment (iceland 0030).
++// NATIVE_METAL_DISABLE_A840_SYSMEM_CLEAR_AREA=1 turns this off (the upstream whole-attachment clear).
++bool a840_sysmem_clear_area_enabled() {
++    static const bool on = []() {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_A840_SYSMEM_CLEAR_AREA");
++        return !(e && e[0] == '1');
++    }();
++    return on;
++}
+ #endif
+ // NM0: RD_CHIP_ID of the A8XX instantiation = chip of the last emit_batch (A830 or A840).
+ std::atomic<uint32_t> g_rd_chip_id{NM_ADRENO840_CHIP_ID};
+@@ -2237,7 +2247,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 // into a linear target (an imported IOSurface) or with a depth attachment keeps
+                                 // its mode. In sysmem such a pass has no tile load and no resolve. Unlike the
+                                 // A750 rule it also takes a pass that sets a viewport or scissor, as the small-pass
+-                                // rule above does: a sysmem pass writes only the pixels its draws cover.
++                                // rule above does: a sysmem pass writes only the pixels its draws cover, and on the
++                                // A840 its Clear covers only the render area (iceland 0030, see the sysmem begin).
+                                 bool a840_compositor_pass =
+                                     limits.chip_id == NM_ADRENO840_CHIP_ID && a840_compositor_sysmem_enabled() &&
+                                     !has_transient_color && !rp.has_depth_stencil && any_persistent_color;
+@@ -3905,7 +3916,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             }
+                         }
+                     }
+-                    st = emit_sysmem_render_pass_begin_mrt(writer, rp, resolve_colors, resolve_mask, sys_fb_raster_order);
++#if NM_PM4_GEN8
++                    // Adreno 840 (iceland 0030): a Clear load action clears the render area only, as in GMEM. The
++                    // small-pass and compositor rules move passes with a render area smaller than the target
++                    // (Metal renderTargetWidth/Height) to sysmem; the upstream sysmem clear covered the whole
++                    // attachment there and overwrote the pixels outside the render area.
++                    const bool sys_clear_render_area =
++                        limits.chip_id == NM_ADRENO840_CHIP_ID && a840_sysmem_clear_area_enabled();
++#else
++                    const bool sys_clear_render_area = false;
++#endif
++                    st = emit_sysmem_render_pass_begin_mrt(writer, rp, resolve_colors, resolve_mask, sys_fb_raster_order,
++                                                           sys_clear_render_area);
+                     if (st != NM_EMIT_OK) return st;
+                     if (!cur_pass_oq.slots.empty()) {
+                         st = emit_oq_init(writer, limits.oq_scratch_va,
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index d9fcbec..c13f772 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -641,7 +641,8 @@ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassB
+ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderPassBeginPayload &pl,
+                                                const NmRenderPassAttachmentDesc *resolve_colors,
+                                                uint32_t resolve_mask,
+-                                               bool raster_order_feedback) {
++                                               bool raster_order_feedback,
++                                               bool clear_render_area) {
+     // Phase 3 Layer 1/5/7: Sysmem direct rendering (Multi-MRT 1..8, MSAA 2x/4x + post-pass A2D resolve).
+     if (pl.render_mode != NM_RENDER_MODE_SYSMEM || pl.color_count > 8u) {
+         return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+@@ -853,6 +854,17 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+     NmEmitStatus init_st = writer.ensure_a740_3d_static_init();
+     if (init_st != NM_EMIT_OK) return init_st;
+ 
++    // Extent of the A2D clears: the whole attachment, or with clear_render_area the render area clipped to the
++    // attachment (Metal renderTargetWidth/Height; Mesa tu_clear_blit.cc clear_sysmem_attachment passes the render
++    // area to ops->coords). The draws of the pass are held to the render area by GRAS_SC_WINDOW_SCISSOR below, and
++    // the GMEM path loads, clears and stores only the render area, so pixels outside it keep their contents.
++    auto clear_w = [&](uint32_t att_w) -> uint32_t {
++        return clear_render_area ? std::min(att_w, pl.render_width) : att_w;
++    };
++    auto clear_h = [&](uint32_t att_h) -> uint32_t {
++        return clear_render_area ? std::min(att_h, pl.render_height) : att_h;
++    };
++
+     // 1. Emit A2D clear for any color attachment with NM_LOAD_ACTION_CLEAR before RM6_DIRECT_RENDER
+     //    (exact pattern from golden 07_api_boundary__pid2909__sub1.txt:775-890 & 07_api_boundary__pid2909__sub9.txt:1958-2026).
+     bool emitted_clear = false;
+@@ -932,8 +944,9 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         st = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flag_regs, 3);
+         if (st != NM_EMIT_OK) return st;
+ 
++        const uint32_t c_w = clear_w(att.width), c_h = clear_h(att.height);
+         const auto tl = GRAS_A2D_DEST_TL(NM_PM4_CHIP, .x = 0, .y = 0);
+-        const auto br = GRAS_A2D_DEST_BR(NM_PM4_CHIP, .x = att.width - 1, .y = att.height - 1);
++        const auto br = GRAS_A2D_DEST_BR(NM_PM4_CHIP, .x = c_w - 1, .y = c_h - 1);
+         const uint32_t rect[2] = {static_cast<uint32_t>(tl.value), static_cast<uint32_t>(br.value)};
+         st = writer.emit_pkt4(tl.reg, rect, 2);
+         if (st != NM_EMIT_OK) return st;
+@@ -952,7 +965,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         if (st != NM_EMIT_OK) return st;
+ 
+         const auto sc_tl = GRAS_A2D_SCISSOR_TL(NM_PM4_CHIP, .x = 0, .y = 0);
+-        const auto sc_br = GRAS_A2D_SCISSOR_BR(NM_PM4_CHIP, .x = att.width - 1, .y = att.height - 1);
++        const auto sc_br = GRAS_A2D_SCISSOR_BR(NM_PM4_CHIP, .x = c_w - 1, .y = c_h - 1);
+         const uint32_t scissor[2] = {static_cast<uint32_t>(sc_tl.value), static_cast<uint32_t>(sc_br.value)};
+         st = writer.emit_pkt4(sc_tl.reg, scissor, 2);
+         if (st != NM_EMIT_OK) return st;
+@@ -968,8 +981,8 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         // A740 HW depth is always TILE6_3 (TILE6_LINEAR rejected above, #228.2).
+         const auto dtile = TILE6_3;
+         const uint64_t pixel_va = ubwc ? (ds.va + ds_ubwc.pixel_offset) : ds.va;
+-        const uint32_t d_w = ds.width ? ds.width : pl.render_width;
+-        const uint32_t d_h = ds.height ? ds.height : pl.render_height;
++        const uint32_t d_w = clear_w(ds.width ? ds.width : pl.render_width);
++        const uint32_t d_h = clear_h(ds.height ? ds.height : pl.render_height);
+         emitted_clear = true;
+         emitted_ds_clear = true;
+ 
+@@ -1048,8 +1061,8 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+     if (pl.has_depth_stencil && ds_has_stencil && ds_s_load == NM_LOAD_ACTION_CLEAR) {
+         // Mesa tu_clear_blit.cc:186,400,5384: Sysmem S8 clear uses A2D FMT6_8_UINT / R2D_INT8 / TILE6_3.
+         const auto &ds = pl.depth_stencil;
+-        const uint32_t d_w = ds.width ? ds.width : pl.render_width;
+-        const uint32_t d_h = ds.height ? ds.height : pl.render_height;
++        const uint32_t d_w = clear_w(ds.width ? ds.width : pl.render_width);
++        const uint32_t d_h = clear_h(ds.height ? ds.height : pl.render_height);
+         emitted_clear = true;
+         emitted_ds_clear = true;
+ 
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index 9ce4a5a..23f0ad7 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -28,15 +28,22 @@
+ // depth target whose LRZ image does not fit a tracker slot, a colour-only pass, and the A830 get the stream they
+ // get without the LRZ config. NATIVE_METAL_DISABLE_LRZ=1 (the upstream switch) gives every chip that stream.
+ //
+-// usage: a8xx_perf_rules_test on|off|comp-off|lrz-off [batch-dir]
++// Sysmem clear extent (iceland 0030): on the A840 the A2D clears of a sysmem pass cover its render area, not the
++// whole target, so a 31 x 29 pass into 64 x 64 targets (nm-gpubench pass_fusion_matrix) leaves the pixels outside
++// the render area alone; the pass_fusion_matrix count is modelled from the emitted clear rectangle and draw window.
++// The A830 and the A740 keep the whole-target clear. NATIVE_METAL_DISABLE_A840_SYSMEM_CLEAR_AREA=1 turns it off.
++//
++// usage: a8xx_perf_rules_test on|off|comp-off|lrz-off|clear-off [batch-dir]
+ //   batch-dir: the A840 UBWC cases' batches are also written there (<case>.batch), for pm4_batch_to_rd and cffdump
+ //   on        built-in defaults (no switch in the environment)
+ //   comp-off  the caller has set only NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM=1
+ //   lrz-off   the caller has set only NATIVE_METAL_DISABLE_LRZ=1
+-//   off  the caller has set the four off switches; every pass must keep GMEM, every barrier the two-wait sequence,
+-//        no pass has LRZ
++//   clear-off the caller has set only NATIVE_METAL_DISABLE_A840_SYSMEM_CLEAR_AREA=1
++//   off  the caller has set the five off switches; every pass must keep GMEM, every barrier the two-wait sequence,
++//        no pass has LRZ, a sysmem pass asked by the planner clears the whole target
+ // The switches are read once per process, so the states are separate runs.
+ 
++#include <algorithm>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -234,6 +241,7 @@ struct Pass {
+     bool ubwc = false; // the colour target is a UBWC surface (flag plane first)
+     bool depth = false;      // a stored Depth32Float target (TILED_6_3), cleared to 1.0; opaque draws test LESS and write
+     bool depth_load = false; // the depth target is loaded instead of cleared
++    uint32_t tw = 0, th = 0; // size of the targets when it differs from the render area w x h (0: w x h)
+ };
+ 
+ // BEGIN_PASS, BIND_RENDER_PIPELINE, SET_VIEWPORT_SCISSOR, with a depth target SET_DEPTH_STENCIL_STATE, `draws` x DRAW
+@@ -244,18 +252,19 @@ std::vector<uint8_t> make_batch(const Pass &k) {
+         p.pl.blend_enable = 0;
+         p.mrt.mrts[0].blend_enable = 0;
+     }
+-    uint32_t stride = k.w * 4u;
+-    uint64_t color_bytes = static_cast<uint64_t>(stride) * k.h;
++    const uint32_t tw = k.tw ? k.tw : k.w, th = k.th ? k.th : k.h;
++    uint32_t stride = tw * 4u;
++    uint64_t color_bytes = static_cast<uint64_t>(stride) * th;
+     uint64_t layer_bytes = color_bytes;
+     if (k.ubwc) {
+         NmA740Ubwc4Layout u{};
+-        CHECK(nm_a740_compute_ubwc4_layout(k.w, k.h, NM_FMT_BGRA8_UNORM, 1, 1, 1, &u) == NM_EMIT_OK, "UBWC layout");
++        CHECK(nm_a740_compute_ubwc4_layout(tw, th, NM_FMT_BGRA8_UNORM, 1, 1, 1, &u) == NM_EMIT_OK, "UBWC layout");
+         stride = u.pixel_pitch;
+         color_bytes = u.total_bo_bytes;
+         layer_bytes = u.pixel_layer_size;
+     }
+     std::vector<NmResourceDescriptor> ress = {
+-        make_res(1, NM_RES_TEXTURE_2D, kColorVa, color_bytes, NM_FMT_BGRA8_UNORM, k.w, k.h, stride),
++        make_res(1, NM_RES_TEXTURE_2D, kColorVa, color_bytes, NM_FMT_BGRA8_UNORM, tw, th, stride),
+     };
+     if (k.ubwc) {
+         ress[0].layout = NM_LAYOUT_UBWC_4;
+@@ -263,8 +272,8 @@ std::vector<uint8_t> make_batch(const Pass &k) {
+     }
+     NmA740Tiled63Layout dl{};
+     if (k.depth) {
+-        CHECK(nm_a740_compute_tiled63_layout(k.w, k.h, NM_FMT_DEPTH32_FLOAT, 1, 1, &dl) == NM_EMIT_OK, "depth layout");
+-        ress.push_back(make_res(4, NM_RES_TEXTURE_2D, kDepthVa, dl.total_bo_bytes, NM_FMT_DEPTH32_FLOAT, k.w, k.h,
++        CHECK(nm_a740_compute_tiled63_layout(tw, th, NM_FMT_DEPTH32_FLOAT, 1, 1, &dl) == NM_EMIT_OK, "depth layout");
++        ress.push_back(make_res(4, NM_RES_TEXTURE_2D, kDepthVa, dl.total_bo_bytes, NM_FMT_DEPTH32_FLOAT, tw, th,
+                                 dl.pixel_pitch));
+         ress.back().layout = NM_LAYOUT_TILED_6_3;
+     }
+@@ -286,8 +295,8 @@ std::vector<uint8_t> make_batch(const Pass &k) {
+     rp.render_height = k.h;
+     rp.colors[0].va = kColorVa;
+     rp.colors[0].size_bytes = ress[0].gpu_addr.size_bytes;
+-    rp.colors[0].width = k.w;
+-    rp.colors[0].height = k.h;
++    rp.colors[0].width = tw;
++    rp.colors[0].height = th;
+     rp.colors[0].stride_bytes = stride;
+     rp.colors[0].array_pitch_bytes = layer_bytes;
+     rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+@@ -298,8 +307,8 @@ std::vector<uint8_t> make_batch(const Pass &k) {
+         rp.has_depth_stencil = 1;
+         rp.depth_stencil.va = kDepthVa;
+         rp.depth_stencil.size_bytes = dl.total_bo_bytes;
+-        rp.depth_stencil.width = k.w;
+-        rp.depth_stencil.height = k.h;
++        rp.depth_stencil.width = tw;
++        rp.depth_stencil.height = th;
+         rp.depth_stencil.stride_bytes = dl.pixel_pitch;
+         rp.depth_stencil.array_pitch_bytes = dl.layer_size;
+         rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
+@@ -747,24 +756,143 @@ void test_lrz(bool lrz_on) {
+                 s.flushes, static_cast<unsigned long long>(nm_pm4_a8xx_get_a840_lrz_passes()));
+ }
+ 
++// Clear extent of a sysmem pass whose render area is smaller than its targets (iceland 0030). nm-gpubench's
++// pass_fusion_matrix renders a 31 x 29 area (renderTargetWidth/Height, viewport and scissor) of 64 x 64 targets:
++// pass 1 Clear + Store, pass 2 Load + Store, over a sentinel. Pixels outside the 32 x 32 tile "halo" must keep the
++// sentinel; halo pixels may hold the sentinel or the clear colour. The checks below read the A2D clear rectangles
++// (GRAS_A2D_DEST_BR) and the draw window (GRAS_SC_WINDOW_SCISSOR_BR) out of the emitted stream, mark the pixels of
++// the 64 x 64 target the pass writes, and count them the way the scenario does. On the tablet (case ubpx1,
++// 6 Dec) the A840 sysmem passes cleared the whole target: 3072 wrong pixels and 125 halo clear-colour pixels per
++// combo, 24576 and 1000 over the 8 combos.
++struct HaloCount {
++    unsigned far = 0, halo_clear = 0;
++};
++
++HaloCount model_halo(uint32_t clr_x1, uint32_t clr_y1, uint32_t win_x1, uint32_t win_y1) {
++    constexpr uint32_t S = 64, RW = 31, RH = 29, HALO = 32;
++    HaloCount c;
++    for (uint32_t y = 0; y < S; ++y) {
++        for (uint32_t x = 0; x < S; ++x) {
++            const bool cleared = x <= clr_x1 && y <= clr_y1;
++            const bool drawn = x <= win_x1 && y <= win_y1 && x < RW && y < RH; // full-screen draw, viewport/scissor RW x RH
++            if (x < RW && y < RH) continue;                                     // inside: the blend result
++            if (!(cleared || drawn)) continue;                                  // keeps the sentinel
++            if (x < HALO && y < HALO) ++c.halo_clear; else ++c.far;
++        }
++    }
++    return c;
++}
++
++// rules_on: the small-pass and compositor rules are on (a GMEM pass of this size goes to sysmem on the A840).
++// area_on: NATIVE_METAL_DISABLE_A840_SYSMEM_CLEAR_AREA is not set.
++void test_clear_area(bool rules_on, bool area_on) {
++    constexpr uint32_t kA840 = 0x44050a31u, kA830 = NM_ADRENO830_CHIP_ID, kA740 = 0x43050a01u;
++    constexpr uint32_t G = NM_RENDER_MODE_GMEM, Y = NM_RENDER_MODE_SYSMEM, C = NM_LOAD_ACTION_CLEAR;
++    struct {
++        const char *name;
++        uint32_t chip;
++        bool gen8;
++        Pass pass;
++    } const cases[] = {
++        {"A840 linear, GMEM asked", kA840, true, {G, 31, 29, 1, C, false, false, false, 64, 64}},
++        {"A840 UBWC, GMEM asked", kA840, true, {G, 31, 29, 1, C, true, false, false, 64, 64}},
++        {"A840 linear+depth, GMEM asked", kA840, true, {G, 31, 29, 1, C, false, true, false, 64, 64}},
++        {"A840 UBWC+depth, GMEM asked", kA840, true, {G, 31, 29, 1, C, true, true, false, 64, 64}},
++        {"A840 linear, sysmem asked", kA840, true, {Y, 31, 29, 1, C, false, false, false, 64, 64}},
++        {"A840 linear+depth, sysmem asked", kA840, true, {Y, 31, 29, 1, C, false, true, false, 64, 64}},
++        {"A840 64x64 full area", kA840, true, {Y, 64, 64, 1, C}},
++        {"A830 linear, sysmem asked", kA830, true, {Y, 31, 29, 1, C, false, false, false, 64, 64}},
++        {"A740 linear, sysmem asked", kA740, false, {Y, 31, 29, 1, C, false, false, false, 64, 64}},
++    };
++    for (const auto &k : cases) {
++        nm_pm4_a8xx_reset_pass_emit_stats();
++        nm_pm4_a740_reset_pass_emit_stats();
++        std::vector<uint32_t> words;
++        const NmEmitStatus st = emit(k.chip, k.gen8, make_batch(k.pass), &words);
++        CHECK(st == NM_EMIT_OK && !words.empty(), "%s: emit rc=%d [%s]", k.name, static_cast<int>(st),
++              k.gen8 ? nm_pm4_a8xx_last_error_detail() : nm_pm4_a740_last_error_detail());
++        NmPm4PassEmitStats ps{};
++        if (k.gen8) nm_pm4_a8xx_get_pass_emit_stats(&ps); else nm_pm4_a740_get_pass_emit_stats(&ps);
++        // The 31x29 depth pass with a UBWC colour target is not a compositor pass (it has depth); the small-pass
++        // rule takes it.
++        const bool sysmem = k.pass.mode == Y || (rules_on && k.chip == kA840);
++        CHECK(ps.sysmem_emitted == (sysmem ? 1u : 0u) && ps.gmem_emitted == (sysmem ? 0u : 1u),
++              "%s: gmem=%llu sysmem=%llu, want %s", k.name, static_cast<unsigned long long>(ps.gmem_emitted),
++              static_cast<unsigned long long>(ps.sysmem_emitted), sysmem ? "sysmem" : "GMEM");
++        if (!sysmem) {
++            std::printf("%-34s GMEM (the rules are off)\n", k.name);
++            continue;
++        }
++        // A8XX: GRAS_A2D_DEST_BR 0x8506, GRAS_SC_WINDOW_SCISSOR_BR 0x8236; A7XX: 0x8406, 0x80f1 (a6xx.xml).
++        const uint32_t reg_dest_br = k.gen8 ? 0x8506u : 0x8406u, reg_win_br = k.gen8 ? 0x8236u : 0x80f1u;
++        const auto regs = reg_writes(words);
++        std::vector<uint32_t> clears;
++        size_t last_clear = 0;
++        for (size_t i = 0; i < regs.size(); ++i) {
++            if (regs[i].first == reg_dest_br) {
++                clears.push_back(regs[i].second);
++                last_clear = i;
++            }
++        }
++        uint32_t win = ~0u;
++        for (size_t i = last_clear; i < regs.size() && win == ~0u; ++i) {
++            if (regs[i].first == reg_win_br) win = regs[i].second;
++        }
++        const uint32_t tw = k.pass.tw ? k.pass.tw : k.pass.w, th = k.pass.th ? k.pass.th : k.pass.h;
++        const bool clipped = area_on && k.chip == kA840;
++        const uint32_t want_x1 = (clipped ? std::min(k.pass.w, tw) : tw) - 1u;
++        const uint32_t want_y1 = (clipped ? std::min(k.pass.h, th) : th) - 1u;
++        const uint32_t want_br = want_x1 | (want_y1 << 16);
++        bool rects_ok = clears.size() == (k.pass.depth ? 2u : 1u);
++        for (uint32_t v : clears) rects_ok = rects_ok && v == want_br;
++        const uint32_t win_want = (k.pass.w - 1u) | ((k.pass.h - 1u) << 16);
++        CHECK(rects_ok && win == win_want,
++              "%s: %zu A2D clear(s), first DEST_BR=0x%08x, window BR=0x%08x; want %u clear(s) to 0x%08x (%s), window "
++              "0x%08x", k.name, clears.size(), clears.empty() ? 0u : clears[0], win, k.pass.depth ? 2u : 1u, want_br,
++              clipped ? "the render area" : "the whole target", win_want);
++        if (tw == 64u && th == 64u && k.pass.w == 31u && k.pass.h == 29u && !clears.empty() && win != ~0u) {
++            const HaloCount h = model_halo(clears[0] & 0x3FFFu, (clears[0] >> 16) & 0x3FFFu, win & 0x3FFFu,
++                                           (win >> 16) & 0x3FFFu);
++            const unsigned want_far = clipped ? 0u : 3072u, want_halo = clipped ? 0u : 125u;
++            CHECK(h.far == want_far && h.halo_clear == want_halo,
++                  "%s: pass_fusion_matrix model: wrong %u px beyond the halo, %u halo clear-colour px; want %u, %u",
++                  k.name, h.far, h.halo_clear, want_far, want_halo);
++            std::printf("%-34s sysmem clear BR=(%u,%u) window BR=(%u,%u): beyond-halo wrong=%u halo_clear=%u%s\n",
++                        k.name, clears[0] & 0x3FFFu, (clears[0] >> 16) & 0x3FFFu, win & 0x3FFFu, (win >> 16) & 0x3FFFu,
++                        h.far, h.halo_clear, clipped ? "" : " (whole target cleared: the ubpx1 failure)");
++        } else {
++            std::printf("%-34s sysmem clear BR=0x%08x window BR=0x%08x\n", k.name, clears.empty() ? 0u : clears[0],
++                        win);
++        }
++    }
++}
++
+ } // namespace
+ 
+ int main(int argc, char **argv) {
+     if (argc < 2 || argc > 3 || (std::strcmp(argv[1], "on") != 0 && std::strcmp(argv[1], "off") != 0 &&
+-                                 std::strcmp(argv[1], "comp-off") != 0 && std::strcmp(argv[1], "lrz-off") != 0)) {
+-        std::fprintf(stderr, "usage: %s on|off|comp-off|lrz-off [batch-dir]\n", argv[0]);
++                                 std::strcmp(argv[1], "comp-off") != 0 && std::strcmp(argv[1], "lrz-off") != 0 &&
++                                 std::strcmp(argv[1], "clear-off") != 0)) {
++        std::fprintf(stderr, "usage: %s on|off|comp-off|lrz-off|clear-off [batch-dir]\n", argv[0]);
+         return 2;
+     }
+     const bool comp_off = std::strcmp(argv[1], "comp-off") == 0;
+     const bool lrz_off = std::strcmp(argv[1], "lrz-off") == 0;
+-    const bool on = std::strcmp(argv[1], "on") == 0 || lrz_off;
++    const bool clear_off = std::strcmp(argv[1], "clear-off") == 0;
++    const bool on = std::strcmp(argv[1], "on") == 0 || lrz_off || clear_off;
+     test_pass_mode_rules(on, comp_off, argc == 3 ? argv[2] : nullptr);
+     test_fast_sync(on || comp_off);
+     test_lrz((on || comp_off) && !lrz_off);
++    test_clear_area(on || comp_off, (on || comp_off) && !clear_off);
+     if (g_fail) {
+         std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
+         return 1;
+     }
++    std::printf("PASS: A840 sysmem clear extent %s: %s\n", argv[1],
++                ((on || comp_off) && !clear_off)
++                    ? "A840 sysmem passes clear the render area only (pass_fusion_matrix model: 0 wrong, 0 halo); "
++                      "the A830 and the A740 clear the whole target"
++                    : "every sysmem pass clears the whole target (the upstream stream)");
+     std::printf("PASS: A840 pass-mode rules %s: %s; FastSync: %s; LRZ: %s\n", argv[1],
+                 on ? "UBWC colour passes go to sysmem by the compositor rule, small few-draw passes by the small-pass "
+                      "rule, both counted; large linear, 5-draw, A830 and A740 passes keep GMEM"
+-- 
+2.43.0
+

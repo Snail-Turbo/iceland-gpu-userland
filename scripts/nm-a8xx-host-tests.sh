@@ -6,9 +6,11 @@
 #   a8xx_pipe_limits_test render-pipeline register limits on both instances (patch 0019: ir3 branchstack 64 binds,
 #                         66 is refused and the refusal names its check)
 #   a8xx_perf_rules_test  the Adreno 840 pass-mode rules (small passes, patch 0024; UBWC colour passes, patch 0027),
-#                         FastSync barriers (patch 0025) and LRZ in sysmem depth passes (patch 0028), with the
-#                         built-in defaults, with the four off switches set, with only the UBWC-pass rule off
-#                         and with only LRZ off; the A830 and the A740 are unchanged
+#                         FastSync barriers (patch 0025), LRZ in sysmem depth passes (patch 0028) and the extent
+#                         of sysmem clears (patch 0030: the render area, nm-gpubench pass_fusion_matrix modelled),
+#                         with the built-in defaults, with the five off switches set, with only the UBWC-pass
+#                         rule off, with only LRZ off and with only the clear extent off; the A830 and the A740
+#                         are unchanged
 # Nothing runs on a GPU. Inputs: ./nm (NativeMetal with the patch series), $RUST, $SDK_PATH. Logs: artifacts/nm.
 set -euo pipefail
 
@@ -39,9 +41,11 @@ src=("$pm4/src/ib_writer.cpp" "$pm4/src/emitter.cpp" "$pm4/src/sysmem_3d.cpp" "$
 "$W/a8xx_pipe_limits_test" 2>&1 | tee -a "$log"
 "$W/a8xx_perf_rules_test" on 2>&1 | tee -a "$log"
 NATIVE_METAL_A840_SMALL_PASS_PIXELS=0 NATIVE_METAL_DISABLE_FAST_SYNC=1 NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM=1 \
-    NATIVE_METAL_DISABLE_LRZ=1 "$W/a8xx_perf_rules_test" off 2>&1 | tee -a "$log"
+    NATIVE_METAL_DISABLE_LRZ=1 NATIVE_METAL_DISABLE_A840_SYSMEM_CLEAR_AREA=1 \
+    "$W/a8xx_perf_rules_test" off 2>&1 | tee -a "$log"
 NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM=1 "$W/a8xx_perf_rules_test" comp-off 2>&1 | tee -a "$log"
 NATIVE_METAL_DISABLE_LRZ=1 "$W/a8xx_perf_rules_test" lrz-off 2>&1 | tee -a "$log"
+NATIVE_METAL_DISABLE_A840_SYSMEM_CLEAR_AREA=1 "$W/a8xx_perf_rules_test" clear-off 2>&1 | tee -a "$log"
 
 # metal-plan's example batches (the same examples the host chain uses), planned for each chip.
 export CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-host"
