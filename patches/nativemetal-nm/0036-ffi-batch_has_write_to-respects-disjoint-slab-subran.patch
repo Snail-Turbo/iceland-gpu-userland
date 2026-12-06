@@ -1,0 +1,250 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: allenwdk <15620209105@163.com>
+Date: Wed, 2 Dec 2026 20:13:58 +0800
+Subject: [PATCH 36/36] ffi: batch_has_write_to respects disjoint slab
+ subranges
+
+From Allenwdk_NativeMetal, branch feat/a735-bringup, commit
+7f6c56959904b37b8bbd35d2dfce3f6d0ca7c4d9 ("fix(render): resolve
+icon/widget slab aliasing, SSBO write reflection, and residency
+leases"), by allenwdk, MIT (NativeMetal's licence). Only its OS-neutral
+Rust part is taken, unchanged: "Track disjoint subranges inside shared
+slab buffers so unrelated writes do not falsely alias or stall reads".
+
+nm_v2_batch_has_write_to compared root resources: a write to one view
+of a shared small-buffer slab reported every other view of the same
+slab as written. It now asks the registry whether the written resource
+and the asked one alias (ResourceRegistry::resources_alias, byte
+ranges), falling back to the root comparison only for tokens the
+registry does not know. A direct write, an overlapping view and the
+parent slab are still reported; a disjoint sibling view is not.
+metal-plan gains ResourceRegistry::get_any_by_id. Test
+ffi_batch_has_write_to_respects_disjoint_slab_subranges (theirs): it
+fails on our tree without the change and passes with it. Upstream
+NativeMetal main (f884d7e) has neither this nor another fix of it.
+
+Not taken from 7f6c569 (iceland lane NMALIGN): the air-to-nir write-flag
+pruning and its kRevision bump (does not apply to our air_to_nir.cpp;
+dropping a WRITE flag is unsafe if any store path is missed), the
+deferred residency-set leases and the buffer-write seal before render
+passes (Objective-C, only CI can build it; residency hunk does not
+apply), and the Apple3 / XR10 capability changes (for the Adreno 732).
+No compiled shader output changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rust/metal-plan/src/resource.rs     |   4 +
+ rust/native-metal-v2-ffi/src/lib.rs | 167 +++++++++++++++++++++++++++-
+ 2 files changed, 170 insertions(+), 1 deletion(-)
+
+diff --git a/rust/metal-plan/src/resource.rs b/rust/metal-plan/src/resource.rs
+index 45282f7..c96c116 100644
+--- a/rust/metal-plan/src/resource.rs
++++ b/rust/metal-plan/src/resource.rs
+@@ -691,6 +691,10 @@ impl ResourceRegistry {
+             .filter(|r| r.descriptor.token == token)
+     }
+ 
++    pub fn get_any_by_id(&self, token_id: u64) -> Option<&ManagedResource> {
++        self.resources.get(&token_id)
++    }
++
+     fn fence_domain_key(f: &NmFenceToken) -> u64 {
+         (u64::from(f.backend_kind) << 32) | u64::from(f.ctx_id)
+     }
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 3181547..46fe883 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -4962,6 +4962,7 @@ pub extern "C" fn nm_v2_batch_has_write_to(
+         let Ok(g) = d.inner.lock() else {
+             return 0;
+         };
++        let target_tok = g.registry.get_any_by_id(token_id).map(|r| r.descriptor.token);
+         let target_root_id = g
+             .view_to_root
+             .get(&token_id)
+@@ -4972,8 +4973,16 @@ pub extern "C" fn nm_v2_batch_has_write_to(
+             return 0;
+         };
+         if p.has_write_matching(|tok| {
++            if tok.id == token_id {
++                return true;
++            }
++            if let Some(t) = target_tok {
++                if g.registry.get_any(tok).is_some() {
++                    return g.registry.resources_alias(t, tok);
++                }
++            }
+             let root_id = g.view_to_root.get(&tok.id).map(|r| r.id).unwrap_or(tok.id);
+-            tok.id == token_id || root_id == target_root_id
++            root_id == target_root_id
+         }) {
+             1
+         } else {
+@@ -9165,6 +9174,162 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn ffi_batch_has_write_to_respects_disjoint_slab_subranges() {
++        let mut dev: *mut NmV2Device = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++        let mut slab = NmV2ResourceInfo::default();
++        assert_eq!(
++            nm_v2_resource_alloc(
++                dev,
++                ResourceKind::Buffer as u16,
++                256 * 1024,
++                4096,
++                PixelFormat::None as u16,
++                256 * 1024,
++                1,
++                256 * 1024,
++                0,
++                &mut slab,
++            ),
++            NM_V2_OK
++        );
++        let mut slice_a = NmV2ResourceInfo::default();
++        let mut slice_b = NmV2ResourceInfo::default();
++        let mut slice_overlap = NmV2ResourceInfo::default();
++        assert_eq!(
++            nm_v2_resource_create_view(
++                dev,
++                slab.token_id,
++                slab.token_generation,
++                slab.token_kind,
++                slab.token_flags,
++                ResourceKind::Buffer as u16,
++                0,
++                256,
++                PixelFormat::None as u16,
++                256,
++                1,
++                256,
++                &mut slice_a,
++            ),
++            NM_V2_OK
++        );
++        assert_eq!(
++            nm_v2_resource_create_view(
++                dev,
++                slab.token_id,
++                slab.token_generation,
++                slab.token_kind,
++                slab.token_flags,
++                ResourceKind::Buffer as u16,
++                512,
++                65536,
++                PixelFormat::None as u16,
++                65536,
++                1,
++                65536,
++                &mut slice_b,
++            ),
++            NM_V2_OK
++        );
++        assert_eq!(
++            nm_v2_resource_create_view(
++                dev,
++                slab.token_id,
++                slab.token_generation,
++                slab.token_kind,
++                slab.token_flags,
++                ResourceKind::Buffer as u16,
++                128,
++                256,
++                PixelFormat::None as u16,
++                256,
++                1,
++                256,
++                &mut slice_overlap,
++            ),
++            NM_V2_OK
++        );
++
++        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
++        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
++        assert_eq!(
++            nm_v2_batch_write_timestamp(
++                batch,
++                slice_a.token_id,
++                slice_a.token_generation,
++                slice_a.token_kind,
++                slice_a.token_flags,
++                0,
++            ),
++            NM_V2_OK
++        );
++        assert_ne!(
++            nm_v2_batch_has_write_to(dev, batch, slice_a.token_id),
++            0,
++            "direct write to slice_a must be reported"
++        );
++        assert_ne!(
++            nm_v2_batch_has_write_to(dev, batch, slice_overlap.token_id),
++            0,
++            "overlapping slice must be reported as written"
++        );
++        assert_ne!(
++            nm_v2_batch_has_write_to(dev, batch, slab.token_id),
++            0,
++            "parent slab must be reported as written"
++        );
++        assert_eq!(
++            nm_v2_batch_has_write_to(dev, batch, slice_b.token_id),
++            0,
++            "disjoint sibling slice in the same small-buffer slab must NOT be flagged as written"
++        );
++
++        nm_v2_batch_destroy(batch);
++        assert_eq!(
++            nm_v2_resource_destroy(
++                dev,
++                slice_overlap.token_id,
++                slice_overlap.token_generation,
++                slice_overlap.token_kind,
++                slice_overlap.token_flags
++            ),
++            NM_V2_OK
++        );
++        assert_eq!(
++            nm_v2_resource_destroy(
++                dev,
++                slice_b.token_id,
++                slice_b.token_generation,
++                slice_b.token_kind,
++                slice_b.token_flags
++            ),
++            NM_V2_OK
++        );
++        assert_eq!(
++            nm_v2_resource_destroy(
++                dev,
++                slice_a.token_id,
++                slice_a.token_generation,
++                slice_a.token_kind,
++                slice_a.token_flags
++            ),
++            NM_V2_OK
++        );
++        assert_eq!(
++            nm_v2_resource_destroy(
++                dev,
++                slab.token_id,
++                slab.token_generation,
++                slab.token_kind,
++                slab.token_flags
++            ),
++            NM_V2_OK
++        );
++        nm_v2_device_destroy(dev);
++    }
++
+     #[test]
+     fn ffi_device_resource_blit_commit_wait_and_deferred_destroy() {
+         let mut dev: *mut NmV2Device = core::ptr::null_mut();
+-- 
+2.43.0
+

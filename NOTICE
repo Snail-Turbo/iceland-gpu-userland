@@ -119,8 +119,21 @@ LICENSE-BASIS.md.
 12. Patch 0032 (the build tag ends the AIR compiler revision) and scripts/nm-build-tag.py carry no
     third-party text. They extend NativeMetal's own revision string (item 1).
 
-Changes in patches/nativemetal-nm/0001-0032 are by the iceland project, except patch 0013, which is
-item 5's commit by its own author (patch 0001 imports item 2; patch 0025 ports item 6), and are offered
+13. Patches 0033 (the A840 sysmem rules leave scissored passes in GMEM), 0034
+    (NATIVE_METAL_DISABLE_GMEM_SCISSOR_CLIP) and 0035 (FastSync off by default) carry no third-party
+    text. 0033 applies NativeMetal's own condition (item 1); 0034 cites Mesa's freedreno_dev_info.py and
+    fd6_layout.c (item 3) as facts; 0035 changes the default of the port of item 6.
+
+14. Allenwdk/NativeMetal (https://github.com/Allenwdk/NativeMetal), branch feat/a735-bringup at commit
+    7f6c56959904b37b8bbd35d2dfce3f6d0ca7c4d9, by allenwdk: its Rust part (nm_v2_batch_has_write_to in
+    rust/native-metal-v2-ffi/src/lib.rs with its test, ResourceRegistry::get_any_by_id in
+    rust/metal-plan/src/resource.rs) is patch 0036, unchanged, under its author's own From: and Date:
+    lines. A fork of item 1 under its MIT licence.
+    Copyright (c) its author (allenwdk) and the NativeMetal contributors. MIT licence (text below).
+
+Changes in patches/nativemetal-nm/0001-0036 are by the iceland project, except patches 0013 and 0036,
+which are the commits of items 5 and 14 by their own authors (patch 0001 imports item 2; patch 0025 ports
+item 6), and are offered
 under the same MIT terms.
 
 --------------------------------------------------------------------------------------------------

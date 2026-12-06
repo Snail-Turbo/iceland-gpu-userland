@@ -1,0 +1,239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 22:14:34 +0200
+Subject: [PATCH 33/36] pm4-a8xx: the A840 sysmem rules leave scissored passes
+ in GMEM, as upstream's rule does
+
+Owner's decision (6 Dec): apply our two rules only to unclipped passes,
+the way upstream's rule does.
+
+The Adreno 840 small-pass rule (0024) and compositor rule (0027) took a
+pass to sysmem even when it set a viewport or scissor
+(NM_CMD_SET_VIEWPORT_SCISSOR); the comment said so on purpose. Upstream
+NativeMetal main (f884d7e, emitter.cpp early pass-mode block) requires
+!has_scissor_cmd in every sysmem rule, the A750 rule our compositor
+rule copies included; only the unmerged pull request 69 (A750) drops
+it. A scissored pass is a partial repaint: in GMEM upstream's
+scissor-union clip (freedreno fd_gmem.c max_scissor) limits its tile
+loads, stores and clears to the scissors' union. Tablet runs with every
+process on NativeMetal showed black trails after WindowServer's partial
+repaints (lane TRAIL suspect #1).
+
+Both rules now also require !has_scissor_cmd; the comments say so.
+Unscissored passes keep their rule; the off switches
+(NATIVE_METAL_A840_SMALL_PASS_PIXELS=0,
+NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM=1) are unchanged. 0030's
+render-area clear stays for unscissored passes with a render area
+smaller than the target.
+
+Host test a8xx_perf_rules_test: make_batch can leave out
+SET_VIEWPORT_SCISSOR; the rule cases set no viewport or scissor, and
+five scissored cases (small linear, small 4-draw, UBWC 256x256,
+1024x768 and 3392x2400) keep GMEM in every mode. The clear-extent
+cases ask GMEM unscissored; the scissored pass_fusion_matrix shape
+keeps GMEM.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cpp/pm4-a740/src/emitter.cpp                | 15 +++--
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp | 73 ++++++++++++++-------
+ 2 files changed, 60 insertions(+), 28 deletions(-)
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 1329814..1d4c607 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -2232,9 +2232,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 // of its area plus two CCU mode switches for almost no rendering. A linear
+                                 // sysmem target fills slower than GMEM, so the rule is held to small areas, where
+                                 // the fixed GMEM cost dominates. Passes into UBWC targets are taken by the
+-                                // compositor rule below, whatever their size.
++                                // compositor rule below, whatever their size. Like every upstream sysmem rule
++                                // here, it takes only a pass that sets no viewport or scissor: a scissored pass
++                                // (a partial repaint) stays in GMEM, where the scissor-union clip limits its
++                                // tile loads, stores and clears to the scissors' union.
+                                 const bool a840_small_pass =
+                                     limits.chip_id == NM_ADRENO840_CHIP_ID &&
++                                    !has_scissor_cmd &&
+                                     (early_draw_count < 5u) &&
+                                     !has_transient_color && !has_memoryless_ds &&
+                                     (static_cast<uint64_t>(rp.render_width) * rp.render_height <=
+@@ -2245,12 +2249,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 // keeps it for its A750, drivers/PadNativeMetal emitter.cpp, MIT), held to UBWC
+                                 // targets: compressed sysmem targets are what that rule relies on, and a pass
+                                 // into a linear target (an imported IOSurface) or with a depth attachment keeps
+-                                // its mode. In sysmem such a pass has no tile load and no resolve. Unlike the
+-                                // A750 rule it also takes a pass that sets a viewport or scissor, as the small-pass
+-                                // rule above does: a sysmem pass writes only the pixels its draws cover, and on the
+-                                // A840 its Clear covers only the render area (iceland 0030, see the sysmem begin).
++                                // its mode. In sysmem such a pass has no tile load and no resolve. As the A750
++                                // rule does, it takes only a pass that sets no viewport or scissor: a scissored
++                                // pass stays in GMEM under the scissor-union clip (upstream main: every sysmem
++                                // rule here requires !has_scissor_cmd).
+                                 bool a840_compositor_pass =
+                                     limits.chip_id == NM_ADRENO840_CHIP_ID && a840_compositor_sysmem_enabled() &&
++                                    !has_scissor_cmd &&
+                                     !has_transient_color && !rp.has_depth_stencil && any_persistent_color;
+                                 for (uint32_t k = 0; k < rp.color_count && a840_compositor_pass; ++k) {
+                                     const auto &att = rp.colors[k];
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index 23f0ad7..86d3a02 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -14,6 +14,10 @@
+ // NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM=1 turns the rule off; a small UBWC pass then falls to the small-pass
+ // rule.
+ //
++// Both rules take only a pass that sets no viewport or scissor (iceland 0033, upstream's rule: every early sysmem
++// rule requires !has_scissor_cmd). A scissored pass (a partial repaint: small, UBWC or both) keeps GMEM in every
++// mode, where the scissor-union clip limits its tile work. The other cases set no viewport or scissor.
++//
+ // FastSync: on the A840 a barrier emits its cleans and invalidates back to back and waits once (the UCHE
+ // invalidate is followed by CP_WAIT_MEM_WRITES; no CCU invalidate follows a wait). The A830 on the same
+ // instance, and the A840 with NATIVE_METAL_DISABLE_FAST_SYNC=1, emit the two-wait sequence (clean, wait,
+@@ -244,9 +248,13 @@ struct Pass {
+     uint32_t tw = 0, th = 0; // size of the targets when it differs from the render area w x h (0: w x h)
+ };
+ 
+-// BEGIN_PASS, BIND_RENDER_PIPELINE, SET_VIEWPORT_SCISSOR, with a depth target SET_DEPTH_STENCIL_STATE, `draws` x DRAW
+-// (triangle strip, 4 vertices), END_PASS.
+-std::vector<uint8_t> make_batch(const Pass &k) {
++// BEGIN_PASS, BIND_RENDER_PIPELINE, SET_VIEWPORT_SCISSOR (only with `scissor`: viewport w x h, scissor `sc` or, when
++// `sc` is null, w x h at 0,0), with a depth target SET_DEPTH_STENCIL_STATE, `draws` x DRAW (triangle strip, 4
++// vertices), END_PASS. Without `scissor` the pass sets no viewport or scissor (Metal's defaults: the render area).
++struct ScissorRect {
++    uint32_t x, y, w, h;
++};
++std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const ScissorRect *sc = nullptr) {
+     Pipe p = blend_pipe();
+     if (k.depth) { // opaque: a blending draw that writes depth turns LRZ write off for the pass
+         p.pl.blend_enable = 0;
+@@ -327,8 +335,10 @@ std::vector<uint8_t> make_batch(const Pass &k) {
+     vp.width = static_cast<float>(k.w);
+     vp.height = static_cast<float>(k.h);
+     vp.zfar = 1.0f;
+-    vp.scissor_w = k.w;
+-    vp.scissor_h = k.h;
++    vp.scissor_x = sc ? sc->x : 0u;
++    vp.scissor_y = sc ? sc->y : 0u;
++    vp.scissor_w = sc ? sc->w : k.w;
++    vp.scissor_h = sc ? sc->h : k.h;
+     vp.viewport_count = 1;
+     vp.guardband_horz = 511;
+     vp.guardband_vert = 511;
+@@ -370,7 +380,7 @@ std::vector<uint8_t> make_batch(const Pass &k) {
+         rels.push_back(NmRelocEntry{bind_ci, vs_res, 0, kVsVa, 4, 0});
+         rels.push_back(NmRelocEntry{bind_ci, vs_res + 1u, 0, kFsVa, 4, 0});
+     }
+-    {
++    if (scissor) {
+         NmCommandRecord c{};
+         c.opcode = NM_CMD_SET_VIEWPORT_SCISSOR;
+         c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+@@ -457,6 +467,7 @@ struct ModeCase {
+     bool small_when_on;
+     bool comp_when_on = false;       // taken by the compositor rule with the defaults
+     bool small_when_comp_off = false; // with only the compositor switch set, the small-pass rule takes it
++    bool scissored = false;           // the pass sets a viewport and scissor (a partial repaint): never an A840 rule's
+ };
+ 
+ // on: no switch set. comp_off: only NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM=1 is set.
+@@ -481,11 +492,22 @@ void test_pass_mode_rules(bool on, bool comp_off, const char *batch_dir) {
+          false},
+         {"A740 UBWC 1024x768 9 draws", kA740, false, {NM_RENDER_MODE_GMEM, 1024, 768, 9, NM_LOAD_ACTION_LOAD, true},
+          false},
++        // Scissored passes (SET_VIEWPORT_SCISSOR in the pass): upstream's rule, both A840 rules leave them in GMEM.
++        {"A840 256x256 1 draw scissored", kA840, true, {NM_RENDER_MODE_GMEM, 256, 256, 1, NM_LOAD_ACTION_LOAD},
++         false, false, false, true},
++        {"A840 512x512 4 draws scissored", kA840, true, {NM_RENDER_MODE_GMEM, 512, 512, 4, NM_LOAD_ACTION_LOAD},
++         false, false, false, true},
++        {"A840 UBWC 256x256 scissored", kA840, true, {NM_RENDER_MODE_GMEM, 256, 256, 1, NM_LOAD_ACTION_LOAD, true},
++         false, false, false, true},
++        {"A840 UBWC 1024x768 scissored", kA840, true, {NM_RENDER_MODE_GMEM, 1024, 768, 1, NM_LOAD_ACTION_CLEAR, true},
++         false, false, false, true},
++        {"A840 UBWC 3392x2400 scissored", kA840, true, {NM_RENDER_MODE_GMEM, 3392, 2400, 9, NM_LOAD_ACTION_LOAD, true},
++         false, false, false, true},
+     };
+     for (const auto &k : cases) {
+         nm_pm4_a8xx_reset_pass_emit_stats();
+         nm_pm4_a740_reset_pass_emit_stats();
+-        const std::vector<uint8_t> batch = make_batch(k.pass);
++        const std::vector<uint8_t> batch = make_batch(k.pass, k.scissored);
+         const NmEmitStatus st = emit(k.chip, k.gen8, batch, nullptr);
+         CHECK(st == NM_EMIT_OK, "%s: emit rc=%d [%s]", k.name, static_cast<int>(st),
+               k.gen8 ? nm_pm4_a8xx_last_error_detail() : nm_pm4_a740_last_error_detail());
+@@ -788,39 +810,43 @@ HaloCount model_halo(uint32_t clr_x1, uint32_t clr_y1, uint32_t win_x1, uint32_t
+ void test_clear_area(bool rules_on, bool area_on) {
+     constexpr uint32_t kA840 = 0x44050a31u, kA830 = NM_ADRENO830_CHIP_ID, kA740 = 0x43050a01u;
+     constexpr uint32_t G = NM_RENDER_MODE_GMEM, Y = NM_RENDER_MODE_SYSMEM, C = NM_LOAD_ACTION_CLEAR;
++    // GMEM asked: the pass sets no viewport or scissor (render area 31 x 29 of 64 x 64 targets), so the A840 rules
++    // may take it; the scissored one (pass_fusion_matrix's own shape) stays in GMEM (iceland 0033).
+     struct {
+         const char *name;
+         uint32_t chip;
+         bool gen8;
+         Pass pass;
++        bool scissored;
+     } const cases[] = {
+-        {"A840 linear, GMEM asked", kA840, true, {G, 31, 29, 1, C, false, false, false, 64, 64}},
+-        {"A840 UBWC, GMEM asked", kA840, true, {G, 31, 29, 1, C, true, false, false, 64, 64}},
+-        {"A840 linear+depth, GMEM asked", kA840, true, {G, 31, 29, 1, C, false, true, false, 64, 64}},
+-        {"A840 UBWC+depth, GMEM asked", kA840, true, {G, 31, 29, 1, C, true, true, false, 64, 64}},
+-        {"A840 linear, sysmem asked", kA840, true, {Y, 31, 29, 1, C, false, false, false, 64, 64}},
+-        {"A840 linear+depth, sysmem asked", kA840, true, {Y, 31, 29, 1, C, false, true, false, 64, 64}},
+-        {"A840 64x64 full area", kA840, true, {Y, 64, 64, 1, C}},
+-        {"A830 linear, sysmem asked", kA830, true, {Y, 31, 29, 1, C, false, false, false, 64, 64}},
+-        {"A740 linear, sysmem asked", kA740, false, {Y, 31, 29, 1, C, false, false, false, 64, 64}},
++        {"A840 linear, GMEM asked", kA840, true, {G, 31, 29, 1, C, false, false, false, 64, 64}, false},
++        {"A840 UBWC, GMEM asked", kA840, true, {G, 31, 29, 1, C, true, false, false, 64, 64}, false},
++        {"A840 linear+depth, GMEM asked", kA840, true, {G, 31, 29, 1, C, false, true, false, 64, 64}, false},
++        {"A840 UBWC+depth, GMEM asked", kA840, true, {G, 31, 29, 1, C, true, true, false, 64, 64}, false},
++        {"A840 scissored, GMEM asked", kA840, true, {G, 31, 29, 1, C, false, false, false, 64, 64}, true},
++        {"A840 linear, sysmem asked", kA840, true, {Y, 31, 29, 1, C, false, false, false, 64, 64}, true},
++        {"A840 linear+depth, sysmem asked", kA840, true, {Y, 31, 29, 1, C, false, true, false, 64, 64}, true},
++        {"A840 64x64 full area", kA840, true, {Y, 64, 64, 1, C}, true},
++        {"A830 linear, sysmem asked", kA830, true, {Y, 31, 29, 1, C, false, false, false, 64, 64}, true},
++        {"A740 linear, sysmem asked", kA740, false, {Y, 31, 29, 1, C, false, false, false, 64, 64}, true},
+     };
+     for (const auto &k : cases) {
+         nm_pm4_a8xx_reset_pass_emit_stats();
+         nm_pm4_a740_reset_pass_emit_stats();
+         std::vector<uint32_t> words;
+-        const NmEmitStatus st = emit(k.chip, k.gen8, make_batch(k.pass), &words);
++        const NmEmitStatus st = emit(k.chip, k.gen8, make_batch(k.pass, k.scissored), &words);
+         CHECK(st == NM_EMIT_OK && !words.empty(), "%s: emit rc=%d [%s]", k.name, static_cast<int>(st),
+               k.gen8 ? nm_pm4_a8xx_last_error_detail() : nm_pm4_a740_last_error_detail());
+         NmPm4PassEmitStats ps{};
+         if (k.gen8) nm_pm4_a8xx_get_pass_emit_stats(&ps); else nm_pm4_a740_get_pass_emit_stats(&ps);
+         // The 31x29 depth pass with a UBWC colour target is not a compositor pass (it has depth); the small-pass
+         // rule takes it.
+-        const bool sysmem = k.pass.mode == Y || (rules_on && k.chip == kA840);
++        const bool sysmem = k.pass.mode == Y || (rules_on && k.chip == kA840 && !k.scissored);
+         CHECK(ps.sysmem_emitted == (sysmem ? 1u : 0u) && ps.gmem_emitted == (sysmem ? 0u : 1u),
+               "%s: gmem=%llu sysmem=%llu, want %s", k.name, static_cast<unsigned long long>(ps.gmem_emitted),
+               static_cast<unsigned long long>(ps.sysmem_emitted), sysmem ? "sysmem" : "GMEM");
+         if (!sysmem) {
+-            std::printf("%-34s GMEM (the rules are off)\n", k.name);
++            std::printf("%-34s GMEM (%s)\n", k.name, k.scissored ? "scissored" : "the rules are off");
+             continue;
+         }
+         // A8XX: GRAS_A2D_DEST_BR 0x8506, GRAS_SC_WINDOW_SCISSOR_BR 0x8236; A7XX: 0x8406, 0x80f1 (a6xx.xml).
+@@ -894,10 +920,11 @@ int main(int argc, char **argv) {
+                       "the A830 and the A740 clear the whole target"
+                     : "every sysmem pass clears the whole target (the upstream stream)");
+     std::printf("PASS: A840 pass-mode rules %s: %s; FastSync: %s; LRZ: %s\n", argv[1],
+-                on ? "UBWC colour passes go to sysmem by the compositor rule, small few-draw passes by the small-pass "
+-                     "rule, both counted; large linear, 5-draw, A830 and A740 passes keep GMEM"
+-                   : comp_off ? "no pass is taken by the compositor rule; small few-draw passes (UBWC too) go to sysmem"
+-                              : "every pass keeps GMEM",
++                on ? "unscissored UBWC colour passes go to sysmem by the compositor rule, unscissored small few-draw "
++                     "passes by the small-pass rule, both counted; scissored, 5-draw, A830 and A740 passes keep GMEM"
++                   : comp_off ? "no pass is taken by the compositor rule; unscissored small few-draw passes (UBWC "
++                                "too) go to sysmem; scissored passes keep GMEM"
++                              : "no pass is taken by an A840 rule",
+                 (on || comp_off) ? "A840 barriers wait once, A830 barriers twice" : "every barrier waits twice",
+                 ((on || comp_off) && !lrz_off)
+                     ? "A840 sysmem depth passes run with LRZ in the 3-slice layout and are counted, a loaded depth "
+-- 
+2.43.0
+

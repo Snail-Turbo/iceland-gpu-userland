@@ -6,7 +6,7 @@ job of `.github/workflows/nm.yml` may be published here. Attribution and the MIT
 ## Why patch series and not vendored trees
 
 The job fetches UniXNU/NativeMetal at its public commit `f884d7ea60213e366d6b3da4d3427ac151b41ad2` and applies
-`patches/nativemetal-nm/0001-0032` with `git am`, and it fetches Mesa at the public commit
+`patches/nativemetal-nm/0001-0036` with `git am`, and it fetches Mesa at the public commit
 `64d51cb791a6b34f1eea277bf64fda9483cee065` (branch `staging/26.3`) and applies `patches/mesa-iceland-nm/0001-0103`
 with `git am`, as this repository already does for Mesa and AdrenoMetal in its other workflows (fixed public commits
 plus patches). This repository therefore carries only the changes, not the 194 upstream NativeMetal files or the Mesa
@@ -16,7 +16,7 @@ under "Mesa register files" below.
 ## The series since 6 Dec 2026 (rebase onto NativeMetal f884d7e, Mesa pin mesa-iceland-nm)
 
 Until 5 Dec 2026 the series was 18 patches (0001-0017 and 0016b) on NativeMetal `b17c4b77bed15a6de105e2e8712ad1bd095e19e8`
-with Mesa `85fda3b36405bcaea8bffc64aa4f2651dc90770d`. It is now 32 patches on `f884d7e` (upstream's merges of its
+with Mesa `85fda3b36405bcaea8bffc64aa4f2651dc90770d`. It is now 36 patches on `f884d7e` (upstream's merges of its
 pull requests 65, 67 and 68 since `b17c4b7`). The same changes carry new numbers:
 
 | Now | Before | What |
@@ -43,6 +43,10 @@ pull requests 65, 67 and 68 since `b17c4b7`). The same changes carry new numbers
 | 0030 | new | Adreno 840 only: the A2D clears of a sysmem pass (load action Clear, colour, depth and stencil) cover the render area, not the whole attachment, so passes the rules of 0024 / 0027 move to sysmem keep the pixels outside a partial render area (nm-gpubench `pass_fusion_matrix`, tablet case ubpx1); off with `NATIVE_METAL_DISABLE_A840_SYSMEM_CLEAR_AREA=1` |
 | 0031 | new | every chip: the word `nm-disk-cache=0` on the boot line turns NativeMetal's disk shader caches off in every process (writable air-v3 / per-user dir, read-only system view, bundle seed dir and seed pack), as `NATIVE_METAL_DISABLE_DISK_CACHE=1` does for one process; read once from `kern.bootargs`, whole word, as patch 0029's `nm-bo-trim=0`; the `nmv2-air-cache` line ends with ` diskoff=1` when the word is seen; without it nothing changes |
 | 0032 | new | every chip: the AIR compiler revision (the disk shader cache's key and every cache file's header) ends `+iceland-<build tag>`, the sha256-12 `scripts/nm-build-tag.py` takes over `NM_COMMIT`, the Mesa pin and both patch series (nm.yml passes it as `NM_ICELAND_BUILD_TAG`; air-to-nir does not compile without it), so entries of an older series miss and are compiled again (tablet cases fpsxall / nocache1); the `nmv2-air-cache` line ends ` rev=<tag>`; host test `test_air_cache_tag.cpp` |
+| 0033 | new | Adreno 840 only: the small-pass (0024) and compositor (0027) rules take only a pass that sets no viewport or scissor, as every upstream sysmem rule does (`!has_scissor_cmd`); a scissored pass (a partial repaint) stays in GMEM under the scissor-union clip; the off switches are unchanged; host test cases in `a8xx_perf_rules_test.cpp` |
+| 0034 | new | every chip: `NATIVE_METAL_DISABLE_GMEM_SCISSOR_CLIP=1` turns NativeMetal's GMEM scissor-union clip off (diagnosis); without it nothing changes (the clip's 16 x 4 alignment and UBWC block widening are Mesa's for the Adreno 840 too); host test mode `clip-off` |
+| 0035 | new | Adreno 840 only: FastSync (0025) is off by default, as upstream; `NATIVE_METAL_ENABLE_FAST_SYNC=1` turns it on, `NATIVE_METAL_DISABLE_FAST_SYNC=1` still wins; host test modes `fsync-on`, `fsync-refused` |
+| 0036 | third-party | every chip: `nm_v2_batch_has_write_to` asks the registry whether two views of a shared buffer slab overlap instead of comparing their roots (Allenwdk_NativeMetal `7f6c569`, its Rust part only, under its author's own From: and Date: lines); its test |
 
 Patches 0009-0011 (gen8 descriptors and emitter fixes, the A840 live route, the ObjC A840 path) add only files with an
 SPDX MIT line and change files already in the series or carrying an SPDX MIT line / an MIT crate licence; register and
@@ -74,6 +78,10 @@ The new patches and the Mesa / Turnip facts they follow (named in comments, no t
 | 0030 | `cpp/pm4-a740/src/sysmem_3d.cpp`, `include/pm4_a740/ib_writer.hpp`, `src/emitter.cpp`, `cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp` (each SPDX MIT) | Turnip's `clear_sysmem_attachment` (`tu_clear_blit.cc`: the clear coordinates are the render area), followed, no text taken; NativeMetal (`f884d7e`) and UniXNU-caihong clear the whole attachment and keep scissored passes out of sysmem, read only (`NOTICE` item 10) |
 | 0031 | `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` (SPDX MIT) | ours: patch 0029's boot-word reader applied to NativeMetal's own `NATIVE_METAL_DISABLE_DISK_CACHE` sites; no third-party text |
 | 0032 | `cpp/air-to-nir/include/air_to_nir/compiler_revision.h`, `cpp/air-to-nir/tests/test_air_cache_tag.cpp` (new, SPDX MIT), `cpp/air-to-nir/src/air_to_nir_cabi.cpp`, `cpp/air-to-nir/tests/test_air_v6_unit.cpp`, `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` (each SPDX MIT) | ours; the hand-bumped revision string is upstream's own method (NativeMetal `f884d7e` `kRevision`), made automatic; no third-party text |
+| 0033 | `cpp/pm4-a740/src/emitter.cpp`, `cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp` (each SPDX MIT) | ours; the condition is upstream NativeMetal's own (`f884d7e`, the early pass-mode block); no third-party text |
+| 0034 | `cpp/pm4-a740/src/emitter.cpp`, `cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp` (each SPDX MIT) | ours; Mesa's `freedreno_dev_info.py` / `fd6_layout.c` read as facts (MIT), no text copied |
+| 0035 | `cpp/pm4-a740/src/ib_writer.cpp`, `include/pm4_a740/ib_writer.hpp`, `cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h`, `cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp` (each SPDX MIT) | ours; no third-party text |
+| 0036 | `rust/native-metal-v2-ffi/src/lib.rs`, `rust/metal-plan/src/resource.rs` (NativeMetal, MIT) | Allenwdk_NativeMetal (https://github.com/Allenwdk/NativeMetal) branch `feat/a735-bringup` commit `7f6c56959904b37b8bbd35d2dfce3f6d0ca7c4d9` by allenwdk, a NativeMetal fork under NativeMetal's MIT licence; NOTICE item 14 |
 
 The number 0012 of the old series was first used on 5 Dec 2026 for a patch that built the bundle without the real-time
 executors. That patch was withdrawn the same day (see ChangeWord below).

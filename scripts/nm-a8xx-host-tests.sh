@@ -8,9 +8,12 @@
 #   a8xx_perf_rules_test  the Adreno 840 pass-mode rules (small passes, patch 0024; UBWC colour passes, patch 0027),
 #                         FastSync barriers (patch 0025), LRZ in sysmem depth passes (patch 0028) and the extent
 #                         of sysmem clears (patch 0030: the render area, nm-gpubench pass_fusion_matrix modelled),
-#                         with the built-in defaults, with the five off switches set, with only the UBWC-pass
+#                         with the built-in defaults, with the six off switches set, with only the UBWC-pass
 #                         rule off, with only LRZ off and with only the clear extent off; the A830 and the A740
-#                         are unchanged
+#                         are unchanged. Patch 0033: scissored passes keep GMEM in every mode; patch 0034: the
+#                         GMEM scissor clip, and with NATIVE_METAL_DISABLE_GMEM_SCISSOR_CLIP=1 (clip-off) none;
+#                         patch 0035: FastSync only with NATIVE_METAL_ENABLE_FAST_SYNC=1 (fsync-on), refused by
+#                         NATIVE_METAL_DISABLE_FAST_SYNC=1 (fsync-refused)
 #   air_tag_a / _b        patch 0032: the build tag in the AIR disk cache's key and file header (two tags, real
 #                         air_cache.cpp: different keys, MISMATCH across tags, HIT within one; no tag = no compile)
 # Nothing runs on a GPU. Inputs: ./nm (NativeMetal with the patch series), $RUST, $SDK_PATH. Logs: artifacts/nm.
@@ -43,11 +46,15 @@ src=("$pm4/src/ib_writer.cpp" "$pm4/src/emitter.cpp" "$pm4/src/sysmem_3d.cpp" "$
 "$W/a8xx_pipe_limits_test" 2>&1 | tee -a "$log"
 "$W/a8xx_perf_rules_test" on 2>&1 | tee -a "$log"
 NATIVE_METAL_A840_SMALL_PASS_PIXELS=0 NATIVE_METAL_DISABLE_FAST_SYNC=1 NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM=1 \
-    NATIVE_METAL_DISABLE_LRZ=1 NATIVE_METAL_DISABLE_A840_SYSMEM_CLEAR_AREA=1 \
+    NATIVE_METAL_DISABLE_LRZ=1 NATIVE_METAL_DISABLE_A840_SYSMEM_CLEAR_AREA=1 NATIVE_METAL_DISABLE_GMEM_SCISSOR_CLIP=1 \
     "$W/a8xx_perf_rules_test" off 2>&1 | tee -a "$log"
 NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM=1 "$W/a8xx_perf_rules_test" comp-off 2>&1 | tee -a "$log"
 NATIVE_METAL_DISABLE_LRZ=1 "$W/a8xx_perf_rules_test" lrz-off 2>&1 | tee -a "$log"
 NATIVE_METAL_DISABLE_A840_SYSMEM_CLEAR_AREA=1 "$W/a8xx_perf_rules_test" clear-off 2>&1 | tee -a "$log"
+NATIVE_METAL_DISABLE_GMEM_SCISSOR_CLIP=1 "$W/a8xx_perf_rules_test" clip-off 2>&1 | tee -a "$log"
+NATIVE_METAL_ENABLE_FAST_SYNC=1 "$W/a8xx_perf_rules_test" fsync-on 2>&1 | tee -a "$log"
+NATIVE_METAL_ENABLE_FAST_SYNC=1 NATIVE_METAL_DISABLE_FAST_SYNC=1 "$W/a8xx_perf_rules_test" fsync-refused 2>&1 \
+    | tee -a "$log"
 
 # Patch 0032: the build tag in the AIR compiler revision (the disk shader cache's key and file header). air-to-nir's
 # real air_cache.cpp, built twice with two tags: the keys differ, a file written under tag A is refused (MISMATCH)

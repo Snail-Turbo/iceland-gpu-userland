@@ -1,0 +1,185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 22:16:49 +0200
+Subject: [PATCH 34/36] pm4: NATIVE_METAL_DISABLE_GMEM_SCISSOR_CLIP=1 turns the
+ GMEM scissor-union clip off
+
+With 0033 a scissored pass on the Adreno 840 stays in GMEM, so
+upstream's scissor-union clip (freedreno fd_gmem.c max_scissor: per-tile
+LOAD / STORE / CLEAR rectangles shrunk to the union of the draws'
+scissors, tiles outside it skipped) becomes the main partial-repaint
+path on our chip. It had no off switch.
+
+Checked against Mesa (staging/26.3 base de45635) for our chip: the
+Adreno 840 entry (freedreno_devices.py, chip 0xffff44050A31) is an
+A6xxGPUInfo, whose gmem_align_w / gmem_align_h are 16 x 4 for every
+A6xx-A8xx chip (freedreno_dev_info.py:148), the alignment the clip
+uses (gmem_a740.h NM_A740_GMEM_ALIGN_W/H); fdl6_get_ubwc_blockwidth
+(fd6_layout.c) has no per-chip case, so the UBWC block widening is the
+same on gen8. Turnip rounds the same way with info->gmem_align_w/h.
+Nothing in the clip changes.
+
+NATIVE_METAL_DISABLE_GMEM_SCISSOR_CLIP=1 (read once per process) makes
+the clip inactive: every tile is replayed and loaded / stored /
+cleared whole. Without it nothing changes.
+
+Host test a8xx_perf_rules_test, new mode clip-off (and in off): an A840
+Load+Store GMEM pass (3392x2400, linear and UBWC) scissored to a 64x64
+corner replays 1 of 3 tiles; with the switch all 3, like the
+whole-target scissor.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cpp/pm4-a740/src/emitter.cpp                | 17 +++++-
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp | 63 +++++++++++++++++++--
+ 2 files changed, 72 insertions(+), 8 deletions(-)
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 1d4c607..b0e8394 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -102,6 +102,16 @@ void atomic_update_max(std::atomic<uint64_t> &slot, uint64_t val) {
+     }
+ }
+ 
++// NATIVE_METAL_DISABLE_GMEM_SCISSOR_CLIP=1 turns the GMEM scissor-union clip off (diagnosis): every tile of a GMEM
++// pass is replayed and loaded / stored / cleared whole, as before upstream's clip.
++bool gmem_scissor_clip_enabled() {
++    static const bool on = []() {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_GMEM_SCISSOR_CLIP");
++        return !(e && e[0] == '1');
++    }();
++    return on;
++}
++
+ // Whether GMEM tile (tx, ty) overlaps a scissor clip rectangle (NmA740GmemClipRect).
+ bool gmem_tile_hits_clip(const NmA740GmemTilePlan &plan, const NmA740GmemClipRect &clip,
+                          uint32_t tx, uint32_t ty) {
+@@ -3126,7 +3136,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         // sets a single viewport-0 scissor before each draw; no pipeline writes the
+                         // viewport index; only render-state / draw / fence / barrier commands; and no
+                         // storage writes, timestamps or signalled fences (a culled tile must not drop
+-                        // side effects).
++                        // side effects). The alignment (16 x 4, widened to the UBWC block) is Mesa's for
++                        // every A6xx-A8xx chip, the Adreno 840 included (freedreno_dev_info.py A6xxGPUInfo
++                        // gmem_align_w/h; fd6_layout.c fdl6_get_ubwc_blockwidth has no per-chip case).
++                        // NATIVE_METAL_DISABLE_GMEM_SCISSOR_CLIP=1 turns the clip off.
+                         struct GmemScissorClip {
+                             bool active = false;
+                             NmA740GmemClipRect rect{};
+@@ -3134,7 +3147,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         };
+                         auto compute_gmem_scissor_clip = [&]() -> GmemScissorClip {
+                             GmemScissorClip out{};
+-                            if (resolve_mask != 0u || rp.reserved > 1u ||
++                            if (!gmem_scissor_clip_enabled() || resolve_mask != 0u || rp.reserved > 1u ||
+                                 rp.render_width == 0u || rp.render_height == 0u) {
+                                 return out;
+                             }
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index 86d3a02..6a7bcf7 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -37,14 +37,18 @@
+ // the render area alone; the pass_fusion_matrix count is modelled from the emitted clear rectangle and draw window.
+ // The A830 and the A740 keep the whole-target clear. NATIVE_METAL_DISABLE_A840_SYSMEM_CLEAR_AREA=1 turns it off.
+ //
+-// usage: a8xx_perf_rules_test on|off|comp-off|lrz-off|clear-off [batch-dir]
++// GMEM scissor clip (upstream code; iceland 0034): a GMEM pass scissored to a corner replays only the tiles that
++// touch the scissor on the A840. NATIVE_METAL_DISABLE_GMEM_SCISSOR_CLIP=1 turns the clip off.
++//
++// usage: a8xx_perf_rules_test on|off|comp-off|lrz-off|clear-off|clip-off [batch-dir]
+ //   batch-dir: the A840 UBWC cases' batches are also written there (<case>.batch), for pm4_batch_to_rd and cffdump
+ //   on        built-in defaults (no switch in the environment)
+ //   comp-off  the caller has set only NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM=1
+ //   lrz-off   the caller has set only NATIVE_METAL_DISABLE_LRZ=1
+ //   clear-off the caller has set only NATIVE_METAL_DISABLE_A840_SYSMEM_CLEAR_AREA=1
+-//   off  the caller has set the five off switches; every pass must keep GMEM, every barrier the two-wait sequence,
+-//        no pass has LRZ, a sysmem pass asked by the planner clears the whole target
++//   clip-off  the caller has set only NATIVE_METAL_DISABLE_GMEM_SCISSOR_CLIP=1
++//   off  the caller has set the six off switches; every pass must keep GMEM, every barrier the two-wait sequence,
++//        no pass has LRZ, a sysmem pass asked by the planner clears the whole target, every GMEM tile is replayed
+ // The switches are read once per process, so the states are separate runs.
+ 
+ #include <algorithm>
+@@ -893,27 +897,74 @@ void test_clear_area(bool rules_on, bool area_on) {
+     }
+ }
+ 
++// GMEM scissor-union clip (upstream; iceland 0034 adds NATIVE_METAL_DISABLE_GMEM_SCISSOR_CLIP=1): a Load + Store
++// GMEM pass whose draw is scissored to a 64 x 64 corner replays only the tiles that touch the scissor, so it writes
++// GRAS_SC_WINDOW_SCISSOR_BR (one per replayed tile) fewer times than the same pass scissored to the whole target. With
++// the switch both replay every tile. Checked on the A840, linear and UBWC (the clip widens to the UBWC block).
++void test_gmem_scissor_clip(bool clip_on) {
++    constexpr uint32_t kA840 = 0x44050a31u;
++    struct {
++        const char *name;
++        uint32_t chip;
++        bool gen8;
++        Pass pass;
++    } const cases[] = {
++        {"A840 linear 3392x2400", kA840, true, {NM_RENDER_MODE_GMEM, 3392, 2400, 1, NM_LOAD_ACTION_LOAD}},
++        {"A840 UBWC 3392x2400", kA840, true, {NM_RENDER_MODE_GMEM, 3392, 2400, 1, NM_LOAD_ACTION_LOAD, true}},
++    };
++    const ScissorRect corner{0u, 0u, 64u, 64u};
++    for (const auto &k : cases) {
++        const uint32_t reg_win_br = k.gen8 ? 0x8236u : 0x80f1u;
++        unsigned tiles[2] = {0u, 0u}; // [0] scissor = whole target, [1] scissor = 64 x 64 corner
++        for (int i = 0; i < 2; ++i) {
++            nm_pm4_a8xx_reset_pass_emit_stats();
++            nm_pm4_a740_reset_pass_emit_stats();
++            std::vector<uint32_t> words;
++            const NmEmitStatus st = emit(k.chip, k.gen8, make_batch(k.pass, true, i ? &corner : nullptr), &words);
++            CHECK(st == NM_EMIT_OK && !words.empty(), "%s: emit rc=%d [%s]", k.name, static_cast<int>(st),
++                  k.gen8 ? nm_pm4_a8xx_last_error_detail() : nm_pm4_a740_last_error_detail());
++            NmPm4PassEmitStats ps{};
++            if (k.gen8) nm_pm4_a8xx_get_pass_emit_stats(&ps); else nm_pm4_a740_get_pass_emit_stats(&ps);
++            CHECK(ps.gmem_emitted == 1u && ps.sysmem_emitted == 0u, "%s: gmem=%llu sysmem=%llu, want GMEM", k.name,
++                  static_cast<unsigned long long>(ps.gmem_emitted), static_cast<unsigned long long>(ps.sysmem_emitted));
++            for (const auto &r : reg_writes(words)) {
++                if (r.first == reg_win_br) ++tiles[i];
++            }
++        }
++        CHECK(tiles[0] > 1u && (clip_on ? tiles[1] < tiles[0] : tiles[1] == tiles[0]),
++              "%s: window writes whole-target scissor=%u, corner scissor=%u; want %s", k.name, tiles[0], tiles[1],
++              clip_on ? "fewer with the corner scissor" : "the same (clip off)");
++        std::printf("%-30s tiles replayed: whole-target scissor %u, 64x64 corner scissor %u\n", k.name, tiles[0],
++                    tiles[1]);
++    }
++}
++
+ } // namespace
+ 
+ int main(int argc, char **argv) {
+     if (argc < 2 || argc > 3 || (std::strcmp(argv[1], "on") != 0 && std::strcmp(argv[1], "off") != 0 &&
+                                  std::strcmp(argv[1], "comp-off") != 0 && std::strcmp(argv[1], "lrz-off") != 0 &&
+-                                 std::strcmp(argv[1], "clear-off") != 0)) {
+-        std::fprintf(stderr, "usage: %s on|off|comp-off|lrz-off|clear-off [batch-dir]\n", argv[0]);
++                                 std::strcmp(argv[1], "clear-off") != 0 && std::strcmp(argv[1], "clip-off") != 0)) {
++        std::fprintf(stderr, "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off [batch-dir]\n", argv[0]);
+         return 2;
+     }
+     const bool comp_off = std::strcmp(argv[1], "comp-off") == 0;
+     const bool lrz_off = std::strcmp(argv[1], "lrz-off") == 0;
+     const bool clear_off = std::strcmp(argv[1], "clear-off") == 0;
+-    const bool on = std::strcmp(argv[1], "on") == 0 || lrz_off || clear_off;
++    const bool clip_off = std::strcmp(argv[1], "clip-off") == 0;
++    const bool on = std::strcmp(argv[1], "on") == 0 || lrz_off || clear_off || clip_off;
+     test_pass_mode_rules(on, comp_off, argc == 3 ? argv[2] : nullptr);
+     test_fast_sync(on || comp_off);
+     test_lrz((on || comp_off) && !lrz_off);
+     test_clear_area(on || comp_off, (on || comp_off) && !clear_off);
++    test_gmem_scissor_clip((on || comp_off) && !clip_off);
+     if (g_fail) {
+         std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
+         return 1;
+     }
++    std::printf("PASS: GMEM scissor clip %s: %s\n", argv[1],
++                ((on || comp_off) && !clip_off) ? "a corner-scissored A840 GMEM pass replays fewer tiles"
++                                                : "every GMEM pass replays every tile");
+     std::printf("PASS: A840 sysmem clear extent %s: %s\n", argv[1],
+                 ((on || comp_off) && !clear_off)
+                     ? "A840 sysmem passes clear the render area only (pass_fusion_matrix model: 0 wrong, 0 halo); "
+-- 
+2.43.0
+

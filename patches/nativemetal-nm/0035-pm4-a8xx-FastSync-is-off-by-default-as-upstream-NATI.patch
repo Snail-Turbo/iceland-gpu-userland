@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 22:18:20 +0200
+Subject: [PATCH 35/36] pm4-a8xx: FastSync is off by default, as upstream;
+ NATIVE_METAL_ENABLE_FAST_SYNC=1 turns it on
+
+FastSync (0025) is a performance change, not a hardware need: an A840
+barrier emits its cleans (limited to the domains it believes dirty) and
+invalidates back to back and waits once. No other port runs it on gen8:
+upstream NativeMetal main never has it, only the unmerged pull request
+69 on the A750. Our kernel invalidates the CCU after each IB without a
+clean (xnu-macos bsd/dev/hakios_iceland_gpu.c, lane NMWAY), so a clean
+that the domain filter drops is not done anywhere else (lane TRAIL
+suspect #4).
+
+Aligned to upstream: the A840 uses upstream's emit_a740_barrier (clean,
+wait, invalidate, wait) unless NATIVE_METAL_ENABLE_FAST_SYNC=1 is set;
+NATIVE_METAL_DISABLE_FAST_SYNC=1 (pull request 69's switch) still wins.
+Both are read once per process. The userland cleans (barriers, the
+segment-close clean) stay in both paths. The a840_fsync counter is 0
+unless enabled.
+
+Host test a8xx_perf_rules_test: FastSync is checked off in every mode
+(two-wait sequence, counter 0) except the new fsync-on mode (A840 waits
+once, counted; A830 twice); fsync-refused (both switches) is off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cpp/pm4-a740/include/pm4_a740/ib_writer.hpp   |  2 +-
+ cpp/pm4-a740/src/ib_writer.cpp                | 21 ++++++++++------
+ cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h |  2 +-
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   | 25 ++++++++++++-------
+ 4 files changed, 32 insertions(+), 18 deletions(-)
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index 72db12d..dfdb540 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -357,7 +357,7 @@ private:
+     NmEmitStatus claim_ib1_words(uint32_t count);
+     void append_claimed_words(const uint32_t *words, uint32_t count);
+ #if NM_PM4_GEN8
+-    // emit_a740_barrier on the Adreno 840 unless NATIVE_METAL_DISABLE_FAST_SYNC=1: same decisions, the cleans
++    // emit_a740_barrier on the Adreno 840 with NATIVE_METAL_ENABLE_FAST_SYNC=1 (off by default): same decisions, the cleans
+     // limited to dirty domains, cleans and invalidates behind one CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE.
+     NmEmitStatus emit_a840_fast_sync_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
+ #endif
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index de9a19f..8990f18 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -13,13 +13,20 @@ namespace nm::pm4 {
+ std::atomic<uint64_t> g_pm4_a840_fast_sync_barriers{0};
+ 
+ namespace {
+-// Off switch, the name pull request 69 uses on the A750: NATIVE_METAL_DISABLE_FAST_SYNC=1.
+-bool a840_fast_sync_disabled() {
+-    static const bool disabled = []() {
+-        const char *e = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
+-        return e && e[0] != '\0' && e[0] != '0';
++// FastSync is a performance change no other port runs on gen8 (upstream main never; pull request 69 on the A750
++// only), so it is off by default, as upstream: NATIVE_METAL_ENABLE_FAST_SYNC=1 turns it on (iceland 0035).
++// NATIVE_METAL_DISABLE_FAST_SYNC=1, pull request 69's off switch, still wins. Off, every A840 barrier is
++// upstream's emit_a740_barrier (clean, wait, invalidate, wait); the kernel cleans nothing after an IB, so these
++// userland cleans stay in both paths.
++bool a840_fast_sync_enabled() {
++    static const bool enabled = []() {
++        const char *on = std::getenv("NATIVE_METAL_ENABLE_FAST_SYNC");
++        const char *off = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
++        const bool want = on && on[0] != '\0' && on[0] != '0';
++        const bool refused = off && off[0] != '\0' && off[0] != '0';
++        return want && !refused;
+     }();
+-    return disabled;
++    return enabled;
+ }
+ 
+ // The cache domains a type-7 packet may leave dirty. Draws write colour and depth through the CCUs and buffers
+@@ -806,7 +813,7 @@ NmEmitStatus IbWriter::emit_a840_fast_sync_barrier(bool flush_writes, bool inval
+ 
+ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu) {
+ #if NM_PM4_GEN8
+-    if (is_a840() && !a840_fast_sync_disabled()) {
++    if (is_a840() && a840_fast_sync_enabled()) {
+         return emit_a840_fast_sync_barrier(flush_writes, invalidate_reads, clean_ccu);
+     }
+ #endif
+diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+index c4dfd86..a69dfa5 100644
+--- a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
++++ b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+@@ -60,7 +60,7 @@ void nm_pm4_a8xx_get_pass_emit_stats(NmPm4PassEmitStats *out_stats);
+ uint64_t nm_pm4_a8xx_get_msaa_gmem_emitted(void);
+ /* Passes the Adreno 840 small-pass rule sent to sysmem (they are also counted in sysmem_emitted). */
+ uint64_t nm_pm4_a8xx_get_a840_small_sysmem(void);
+-/* Barriers emitted by the Adreno 840 FastSync path (0 with NATIVE_METAL_DISABLE_FAST_SYNC=1). */
++/* Barriers emitted by the Adreno 840 FastSync path (0 unless NATIVE_METAL_ENABLE_FAST_SYNC=1). */
+ uint64_t nm_pm4_a8xx_get_a840_fast_sync_barriers(void);
+ /* Passes the Adreno 840 compositor rule sent to sysmem (also counted in sysmem_emitted; 0 with
+  * NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM=1). */
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index 6a7bcf7..6e03f96 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -18,10 +18,11 @@
+ // rule requires !has_scissor_cmd). A scissored pass (a partial repaint: small, UBWC or both) keeps GMEM in every
+ // mode, where the scissor-union clip limits its tile work. The other cases set no viewport or scissor.
+ //
+-// FastSync: on the A840 a barrier emits its cleans and invalidates back to back and waits once (the UCHE
+-// invalidate is followed by CP_WAIT_MEM_WRITES; no CCU invalidate follows a wait). The A830 on the same
+-// instance, and the A840 with NATIVE_METAL_DISABLE_FAST_SYNC=1, emit the two-wait sequence (clean, wait,
+-// invalidate, wait). Checked on a sysmem pass and on a GMEM pass; nm_pm4_a8xx_get_a840_fast_sync_barriers counts.
++// FastSync (off by default since iceland 0035, as upstream): with NATIVE_METAL_ENABLE_FAST_SYNC=1 an A840 barrier
++// emits its cleans and invalidates back to back and waits once (the UCHE invalidate is followed by
++// CP_WAIT_MEM_WRITES; no CCU invalidate follows a wait). Without it, the A830 on the same instance, and the A840
++// with NATIVE_METAL_DISABLE_FAST_SYNC=1 even when enabled, emit the two-wait sequence (clean, wait, invalidate,
++// wait). Checked on a sysmem pass and on a GMEM pass; nm_pm4_a8xx_get_a840_fast_sync_barriers counts.
+ //
+ // LRZ: a sysmem pass with a depth target runs with hardware LRZ on the A840, as on the A7XX chips, when the live
+ // config carries the LRZ scratch and tracker. The LRZ image registers hold the A840's layout (three slices, a
+@@ -47,6 +48,8 @@
+ //   lrz-off   the caller has set only NATIVE_METAL_DISABLE_LRZ=1
+ //   clear-off the caller has set only NATIVE_METAL_DISABLE_A840_SYSMEM_CLEAR_AREA=1
+ //   clip-off  the caller has set only NATIVE_METAL_DISABLE_GMEM_SCISSOR_CLIP=1
++//   fsync-on  the caller has set only NATIVE_METAL_ENABLE_FAST_SYNC=1 (A840 barriers wait once)
++//   fsync-refused  the caller has set NATIVE_METAL_ENABLE_FAST_SYNC=1 and NATIVE_METAL_DISABLE_FAST_SYNC=1
+ //   off  the caller has set the six off switches; every pass must keep GMEM, every barrier the two-wait sequence,
+ //        no pass has LRZ, a sysmem pass asked by the planner clears the whole target, every GMEM tile is replayed
+ // The switches are read once per process, so the states are separate runs.
+@@ -944,17 +947,21 @@ void test_gmem_scissor_clip(bool clip_on) {
+ int main(int argc, char **argv) {
+     if (argc < 2 || argc > 3 || (std::strcmp(argv[1], "on") != 0 && std::strcmp(argv[1], "off") != 0 &&
+                                  std::strcmp(argv[1], "comp-off") != 0 && std::strcmp(argv[1], "lrz-off") != 0 &&
+-                                 std::strcmp(argv[1], "clear-off") != 0 && std::strcmp(argv[1], "clip-off") != 0)) {
+-        std::fprintf(stderr, "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off [batch-dir]\n", argv[0]);
++                                 std::strcmp(argv[1], "clear-off") != 0 && std::strcmp(argv[1], "clip-off") != 0 &&
++                                 std::strcmp(argv[1], "fsync-on") != 0 && std::strcmp(argv[1], "fsync-refused") != 0)) {
++        std::fprintf(stderr, "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused [batch-dir]\n",
++                     argv[0]);
+         return 2;
+     }
+     const bool comp_off = std::strcmp(argv[1], "comp-off") == 0;
+     const bool lrz_off = std::strcmp(argv[1], "lrz-off") == 0;
+     const bool clear_off = std::strcmp(argv[1], "clear-off") == 0;
+     const bool clip_off = std::strcmp(argv[1], "clip-off") == 0;
+-    const bool on = std::strcmp(argv[1], "on") == 0 || lrz_off || clear_off || clip_off;
++    const bool fsync_on = std::strcmp(argv[1], "fsync-on") == 0;
++    const bool fsync_refused = std::strcmp(argv[1], "fsync-refused") == 0;
++    const bool on = std::strcmp(argv[1], "on") == 0 || lrz_off || clear_off || clip_off || fsync_on || fsync_refused;
+     test_pass_mode_rules(on, comp_off, argc == 3 ? argv[2] : nullptr);
+-    test_fast_sync(on || comp_off);
++    test_fast_sync(fsync_on);
+     test_lrz((on || comp_off) && !lrz_off);
+     test_clear_area(on || comp_off, (on || comp_off) && !clear_off);
+     test_gmem_scissor_clip((on || comp_off) && !clip_off);
+@@ -976,7 +983,7 @@ int main(int argc, char **argv) {
+                    : comp_off ? "no pass is taken by the compositor rule; unscissored small few-draw passes (UBWC "
+                                 "too) go to sysmem; scissored passes keep GMEM"
+                               : "no pass is taken by an A840 rule",
+-                (on || comp_off) ? "A840 barriers wait once, A830 barriers twice" : "every barrier waits twice",
++                fsync_on ? "A840 barriers wait once, A830 barriers twice" : "every barrier waits twice (off, as upstream)",
+                 ((on || comp_off) && !lrz_off)
+                     ? "A840 sysmem depth passes run with LRZ in the 3-slice layout and are counted, a loaded depth "
+                       "target reuses its slot; the A830, colour-only passes and targets too large for a slot do not"
+-- 
+2.43.0
+
