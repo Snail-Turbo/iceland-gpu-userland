@@ -105,7 +105,14 @@ LICENSE-BASIS.md.
    "SPDX-License-Identifier: MIT"): they were read as the reference for the behaviour and are named in
    the patch message and in the code. Nothing of them is carried.
 
-Changes in patches/nativemetal-nm/0001-0029 are by the iceland project, except patch 0013, which is
+10. Patch 0030 (sysmem clears cover the render area on the Adreno 840) carries no third-party text.
+    It follows Mesa's Turnip driver (item 3): src/freedreno/vulkan/tu_clear_blit.cc,
+    clear_sysmem_attachment, whose clear coordinates are the render area. MIT. NativeMetal itself
+    (item 1; cpp/pm4-a740/src/sysmem_3d.cpp) and UniXNU-caihong (item 7; drivers/PadNativeMetal) clear
+    the whole attachment and were read as the code being changed and a second example. Nothing of
+    them is carried beyond the NativeMetal lines the patch changes.
+
+Changes in patches/nativemetal-nm/0001-0030 are by the iceland project, except patch 0013, which is
 item 5's commit by its own author (patch 0001 imports item 2; patch 0025 ports item 6), and are offered
 under the same MIT terms.
 
