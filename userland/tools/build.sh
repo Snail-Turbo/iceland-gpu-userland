@@ -32,3 +32,8 @@ tool iceland-audio-probe "CoreAudio CoreFoundation" "-std=c11 -O2" "$here/icelan
 # entitlement (install.json: com.apple.private.tcc.allow kTCCServiceMicrophone) holds only because the owner trust
 # bundle on the project machine lists the CDHash, as for every tool here.
 tool iceland-audio-rec "AudioToolbox CoreAudio CoreFoundation" "-std=c11 -O2 -sectcreate __TEXT __info_plist $here/iceland-audio-rec-Info.plist" "$here/iceland-audio-rec.c"
+
+# Ours: asks the kernel for placements (mach_vm_allocate / map / remap, mmap, MAP_JIT, dlopen) and checks that each is on
+# 16 KiB, and prints the executable's and dyld's slides (kernel branch m16-1, word icevm16; runs/m16/REPORT.txt). Its
+# entitlement (com.apple.security.cs.allow-jit) is for the MAP_JIT class alone.
+tool iceland-vm16 "" "-std=c11 -O2" "$here/iceland-vm16.c"

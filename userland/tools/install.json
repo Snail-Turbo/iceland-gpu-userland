@@ -16,6 +16,12 @@
       "identifier": "org.iceland.audio-rec",
       "install": "bin/iceland-audio-rec",
       "entitlements": "iceland-audio-rec.entitlements"
+    },
+    {
+      "path": "iceland-vm16",
+      "identifier": "org.iceland.vm16",
+      "install": "bin/iceland-vm16",
+      "entitlements": "iceland-vm16.entitlements"
     }
   ]
 }
