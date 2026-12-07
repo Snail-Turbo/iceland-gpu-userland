@@ -177,7 +177,16 @@ LICENSE-BASIS.md.
     GMEM as yzddmr6/onepluspad-2pro-macos (https://github.com/yzddmr6/onepluspad-2pro-macos) patch 0046
     (MIT) does; they are named in comments, no text is copied.
 
-Changes in patches/nativemetal-nm/0001-0042 are by the iceland project, except patches 0013 and 0036,
+19. UniXNU/NativeMetal (item 1), branch pr/sheng-mc120-nmv2-coherent-perf (pull request 70) at commit
+    6a24ac4d5fdeee35d483a5000a4d733a01c6386f, by Jelly10086 ("fix(nmv2): route mid-CB async event signals
+    through _dispatchCompletion for FIFO ordering"): patch 0043 makes its one-line change to the
+    Objective-C++ front end (a split segment's event signals go through -_dispatchCompletion:) behind this
+    project's switch, counters and log line, and adapts the commit's FIFO test case to this project's runtime
+    test; it names the commit in its message and in the code and credits Jelly10086 with a Co-Authored-By:
+    line. MIT licence (objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm: "SPDX-License-Identifier: MIT").
+    Copyright (c) its author (Jelly10086) and the NativeMetal contributors. MIT licence (text below).
+
+Changes in patches/nativemetal-nm/0001-0043 are by the iceland project, except patches 0013 and 0036,
 which are the commits of items 5 and 14 by their own authors (patch 0001 imports item 2; patch 0025 ports
 item 6), and are offered
 under the same MIT terms.

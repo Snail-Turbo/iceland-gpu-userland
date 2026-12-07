@@ -6,7 +6,7 @@ job of `.github/workflows/nm.yml` may be published here. Attribution and the MIT
 ## Why patch series and not vendored trees
 
 The job fetches UniXNU/NativeMetal at its public commit `f884d7ea60213e366d6b3da4d3427ac151b41ad2` and applies
-`patches/nativemetal-nm/0001-0042` with `git am`, and it fetches Mesa at the public commit
+`patches/nativemetal-nm/0001-0043` with `git am`, and it fetches Mesa at the public commit
 `64d51cb791a6b34f1eea277bf64fda9483cee065` (branch `staging/26.3`) and applies `patches/mesa-iceland-nm/0001-0103`
 with `git am`, as this repository already does for Mesa and AdrenoMetal in its other workflows (fixed public commits
 plus patches). This repository therefore carries only the changes, not the 194 upstream NativeMetal files or the Mesa
@@ -16,7 +16,7 @@ under "Mesa register files" below.
 ## The series since 6 Dec 2026 (rebase onto NativeMetal f884d7e, Mesa pin mesa-iceland-nm)
 
 Until 5 Dec 2026 the series was 18 patches (0001-0017 and 0016b) on NativeMetal `b17c4b77bed15a6de105e2e8712ad1bd095e19e8`
-with Mesa `85fda3b36405bcaea8bffc64aa4f2651dc90770d`. It is now 42 patches on `f884d7e` (upstream's merges of its
+with Mesa `85fda3b36405bcaea8bffc64aa4f2651dc90770d`. It is now 43 patches on `f884d7e` (upstream's merges of its
 pull requests 65, 67 and 68 since `b17c4b7`). The same changes carry new numbers:
 
 | Now | Before | What |
@@ -53,6 +53,7 @@ pull requests 65, 67 and 68 since `b17c4b7`). The same changes carry new numbers
 | 0040 | new | every chip: GPU buffer writes are sealed into an earlier segment before a later render pass of the same batch (an unaligned UBO in the pass that reads such a buffer took `NM_EMIT_ERR_INVALID_ALIGNMENT`), a segment waits for its fence before the next segment's submit-time UBO copies, and residency-set leases are applied at commit to every segment; the ObjC part of Allenwdk_NativeMetal `7f6c569` (`NOTICE` item 14; its Rust part is 0036), adapted; counted and logged as `nmv2-seal-writes seals= ubo_waits= rs_commit=`; off with `NATIVE_METAL_DISABLE_SEAL_WRITES=1` (one process) or the boot-line word `nm-seal-writes=0` (every process), which is upstream's behaviour; host test `test_nmx_seal_writes_before_render_pass` |
 | 0041 | new | Adreno 840 only: after the compositor (0027) and small-pass (0024) rules, every 1x pass the early pass-mode block may take (no framebuffer fetch, no raster-order feedback) with a persistent colour target and no transient colour or memoryless depth renders in sysmem; built in for passes that set no viewport or scissor (0033's rule), scissored ones too with `NATIVE_METAL_A840_SYSMEM_FIRST=2`; scissored passes left in GMEM are counted; logged as `nmv2-sysmem-first mode= passes= scissor_gmem= gmem= sysmem= submits=`; off with `NATIVE_METAL_A840_SYSMEM_FIRST=0` (one process) or the boot-line word `nm-sysmem-first=0` (every process); host test `a8xx_perf_rules_test` (modes first-off, first-2) |
 | 0042 | new | every chip: the CPU time of each commit (import seeds, plan, PM4 emit, kernel submit) is counted per process and logged as `nmv2-commit-time on= commits= mean_us= max_us= over2ms= over8ms=` at the `nmv2-pass-emit` cadence; off with `NATIVE_METAL_DISABLE_COMMIT_TIME=1` (one process) or the boot-line word `nm-commit-time=0` (every process) |
+| 0043 | new | every chip: a split segment's event signals (`-encodeSignalEvent:` between encoders) run through `-_dispatchCompletion:` (the realtime completion executor in WindowServer), FIFO with the command buffers' completion work, as upstream NativeMetal 6a24ac4; counted and logged as `nmv2-signal-fifo on= routed= direct= rt=` at the `nmv2-pass-emit` cadence; off with `NATIVE_METAL_DISABLE_SIGNAL_FIFO=1` (one process) or the boot-line word `nm-signal-fifo=0` (every process); ObjC host test `test_a7w_mid_cb_signal_fifo` |
 
 Patches 0009-0011 (gen8 descriptors and emitter fixes, the A840 live route, the ObjC A840 path) add only files with an
 SPDX MIT line and change files already in the series or carrying an SPDX MIT line / an MIT crate licence; register and
@@ -94,6 +95,7 @@ The new patches and the Mesa / Turnip facts they follow (named in comments, no t
 | 0040 | `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm`, `objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm` (each SPDX MIT) | ours, adapting the `NativeAdrenoMetalV2.mm` hunks of Allenwdk_NativeMetal (https://github.com/Allenwdk/NativeMetal) branch `feat/a735-bringup` commit `7f6c56959904b37b8bbd35d2dfce3f6d0ca7c4d9` by allenwdk (a NativeMetal fork under NativeMetal's MIT licence; its `.mm` carries the SPDX MIT line): the seal flag and its setters, the seal before a render pass, the next-segment wait, the deferred residency leases (a `Co-Authored-By:` line names allenwdk); left out its Apple3 / XR10 answers, its air-to-nir change and its diagnostics; NOTICE item 14 |
 | 0041 | `cpp/pm4-a740/src/emitter.cpp`, `cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h`, `cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp`, `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` (each SPDX MIT) | ours; the method of Turnip's autotuner default (`tu_autotune.cc`, Mesa merge request 37802, as 0024) and of NativeMetal's Adreno 750 rule (upstream pull request 64, as 0027), widened to every persistent target; framebuffer-fetch passes kept in GMEM as Mesa merge request 15106 and yzddmr6/onepluspad-2pro-macos patch 0046 (MIT) do; no third-party text |
 | 0042 | `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` (SPDX MIT) | ours |
+| 0043 | `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm`, `objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm` (each SPDX MIT) | the change of UniXNU/NativeMetal 6a24ac4 by Jelly10086 (MIT, branch `pr/sheng-mc120-nmv2-coherent-perf`: `dispatch_async(st->_completionQueue, ...)` -> `[st _dispatchCompletion:...]`), with this project's switch, counters and log line; its test case adapted to this tree's runtime test; credited with a Co-Authored-By: line (NOTICE item 19) |
 
 The number 0012 of the old series was first used on 5 Dec 2026 for a patch that built the bundle without the real-time
 executors. That patch was withdrawn the same day (see ChangeWord below).

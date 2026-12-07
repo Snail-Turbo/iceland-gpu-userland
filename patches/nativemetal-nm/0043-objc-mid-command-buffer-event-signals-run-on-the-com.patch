@@ -1,0 +1,211 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 12:23:10 +0200
+Subject: [PATCH] objc: mid-command-buffer event signals run on the completion
+ executor
+
+Lane A740ALIGN (7 Dec): upstream NativeMetal 6a24ac4 (Jelly10086,
+"fix(nmv2): route mid-CB async event signals through
+_dispatchCompletion for FIFO ordering", branch
+pr/sheng-mc120-nmv2-coherent-perf, MIT) taken the way upstream did it.
+
+- Every chip. A command buffer whose -encodeSignalEvent: sits between
+  encoders is split into segments; a segment's signals fire after its
+  GPU fence retires, from an asynchronous block. That block went to the
+  serial _completionQueue (dispatch_async), while the command buffers'
+  completion work, completed handlers and presents go through
+  -_dispatchCompletion:, which in WindowServer (realtime executors on)
+  is the realtime completion executor. Two executors: a mid-CB signal
+  and an earlier command buffer's completion work were not in FIFO
+  order. Now the block goes through -_dispatchCompletion: as upstream.
+- Built in and on. Off for one process: NATIVE_METAL_DISABLE_SIGNAL_FIFO=1;
+  for every process: the boot word nm-signal-fifo=0 (nm_v2_nmx_switch_on,
+  as 0039's switches): f884d7e's dispatch_async, exactly.
+- Counted per process and logged with the nmv2-pass-emit cadence:
+    nmv2-signal-fifo on= routed= direct= rt=
+  (routed: through the completion executor; direct: switch off;
+  rt=1 once a routed signal went to the realtime executor).
+- Host test test_a7w_mid_cb_signal_fifo (upstream's FIFO case of
+  nmv2_round2_perf_host_test.mm, adapted to this tree's runtime test on
+  its realtime-executor device): 16 command buffers with a signal in
+  the middle; built in, every completed handler sees its signal and
+  nothing goes direct; with the switch off nothing is routed.
+
+The switch reader was compiled out of the .mm and run on the project
+PC (g++ / clang++ -Werror, ASan / UBSan); the ObjC parts were not
+compiled there (no macOS SDK): the CI job does. Not run on a GPU.
+
+Co-Authored-By: Jelly10086 <Oo40469600@outlook.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../NativeAdrenoMetalV2.mm                    | 44 ++++++++++++++-
+ .../tests/nmv2_objc_runtime_test.mm           | 56 +++++++++++++++++++
+ 2 files changed, 98 insertions(+), 2 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index ed29572..487da07 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2599,6 +2599,25 @@ static bool nm_v2_rb_drain_enabled(void) {
+     static const bool enabled = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_RB_DRAIN", "nm-rb-drain=0");
+     return enabled;
+ }
++// iceland A740ALIGN (patch 0043): the event signals of a split segment (-encodeSignalEvent: in the middle of a
++// command buffer) go to the queue's completion executor (-_dispatchCompletion:), as upstream NativeMetal 6a24ac4
++// (Jelly10086, "route mid-CB async event signals through _dispatchCompletion for FIFO ordering", MIT) does. Before,
++// they went to the serial _completionQueue while command-buffer completions, handlers and presents went to
++// -_dispatchCompletion:, which in WindowServer (nm_v2_use_realtime_executors) is the realtime executor: two
++// executors, so a mid-CB signal and an earlier command buffer's completion work were not FIFO. Every chip.
++// Built in and on; off for one process with NATIVE_METAL_DISABLE_SIGNAL_FIFO=1, for every process with the boot
++// word nm-signal-fifo=0 (upstream f884d7e's dispatch_async). Counted and logged at the nmv2-pass-emit cadence as
++//   nmv2-signal-fifo on=<0|1> routed=<n> direct=<n> rt=<0|1>
++// (routed: sent through -_dispatchCompletion:, direct: to _completionQueue with the switch off, rt=1 once a routed
++// signal went to the realtime executor).
++static bool nm_v2_signal_fifo_enabled(void) {
++    static const bool enabled = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_SIGNAL_FIFO", "nm-signal-fifo=0");
++    return enabled;
++}
++// Mid-CB signal blocks sent through -_dispatchCompletion: (on) or straight to _completionQueue (off), per process.
++static std::atomic<uint64_t> g_nmv2SignalFifoRouted{0ULL};
++static std::atomic<uint64_t> g_nmv2SignalFifoDirect{0ULL};
++static std::atomic<uint32_t> g_nmv2SignalFifoRt{0u};
+ // nm_v2_batch_barrier's flush_cache for a render-encoder barrier: 2 (framebuffer-fetch only) for a fragment ->
+ // fragment render-target barrier unless drained, else 1 (a general barrier: clean, wait, invalidate).
+ static inline uint32_t nm_v2_render_barrier_flush_arg(bool fbFetchOnly, bool drain) {
+@@ -7115,6 +7134,12 @@ nmv2_ios_root_unlocked:
+                    (unsigned long long)(sCommitTimeMaxNs.load(std::memory_order_relaxed) / 1000ULL),
+                    (unsigned long long)sCommitTimeOver2.load(std::memory_order_relaxed),
+                    (unsigned long long)sCommitTimeOver8.load(std::memory_order_relaxed));
++            // iceland A740ALIGN (0043): mid-CB event signals routed through the completion executor.
++            os_log(nm_v2_os_log(), "nmv2-signal-fifo on=%u routed=%llu direct=%llu rt=%u",
++                   nm_v2_signal_fifo_enabled() ? 1u : 0u,
++                   (unsigned long long)g_nmv2SignalFifoRouted.load(std::memory_order_relaxed),
++                   (unsigned long long)g_nmv2SignalFifoDirect.load(std::memory_order_relaxed),
++                   g_nmv2SignalFifoRt.load(std::memory_order_relaxed));
+         }
+     };
+     if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
+@@ -20736,7 +20761,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+                             NSArray<NMV2PendingEventOp *> *asyncSigs = [seg->_signals copy];
+                             const uint64_t waitSegFence = segFence;
+                             NMV2BackendBox *sigBox = st->_backendBox;
+-                            dispatch_async(st->_completionQueue, ^{
++                            dispatch_block_t sigBlock = ^{
+                                 NmV2Device *sigDev = sigBox ? sigBox->_dev : nullptr;
+                                 if (sigDev && nm_v2_wait_fence(sigDev, waitSegFence, nm_v2_fence_wait_timeout_ns()) == NM_V2_OK) {
+                                     for (NMV2PendingEventOp *sig in asyncSigs) {
+@@ -20745,7 +20770,16 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+                                         }
+                                     }
+                                 }
+-                            });
++                            };
++                            // iceland A740ALIGN (0043, upstream 6a24ac4): FIFO with the command buffers' completions.
++                            if (nm_v2_signal_fifo_enabled()) {
++                                g_nmv2SignalFifoRouted.fetch_add(1ULL, std::memory_order_relaxed);
++                                if (st->_rtCompletionExecutor) g_nmv2SignalFifoRt.store(1u, std::memory_order_relaxed);
++                                [st _dispatchCompletion:sigBlock];
++                            } else {
++                                g_nmv2SignalFifoDirect.fetch_add(1ULL, std::memory_order_relaxed);
++                                dispatch_async(st->_completionQueue, sigBlock);
++                            }
+                         } else {
+                             for (NMV2PendingEventOp *sig in seg->_signals) {
+                                 if (sig->_event) {
+@@ -35862,6 +35896,12 @@ extern "C" void nm_v2_host_test_seal_writes_stats(uint64_t *outSeals, uint64_t *
+     if (outRsCommit) *outRsCommit = g_nmv2SealRsCommit.load(std::memory_order_relaxed);
+     if (outOn) *outOn = nm_v2_seal_writes_enabled() ? YES : NO;
+ }
++// iceland A740ALIGN (0043): mid-CB signal routing counters and the switch.
++extern "C" void nm_v2_host_test_signal_fifo_stats(uint64_t *outRouted, uint64_t *outDirect, BOOL *outOn) {
++    if (outRouted) *outRouted = g_nmv2SignalFifoRouted.load(std::memory_order_relaxed);
++    if (outDirect) *outDirect = g_nmv2SignalFifoDirect.load(std::memory_order_relaxed);
++    if (outOn) *outOn = nm_v2_signal_fifo_enabled() ? YES : NO;
++}
+ #endif
+ 
+ #pragma clang diagnostic pop
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index bad0b40..3b5b50f 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -102,6 +102,7 @@ extern "C" void *nm_v2_host_test_texture_bo_bytes(id<MTLTexture> tex, uint64_t *
+ extern "C" void nm_v2_host_test_rb_drain_stats(uint64_t *outBarriers, uint64_t *outRt, BOOL *outOn);
+ extern "C" void nm_v2_host_test_seal_writes_stats(uint64_t *outSeals, uint64_t *outUboWaits, uint64_t *outRsCommit,
+                                                   BOOL *outOn);
++extern "C" void nm_v2_host_test_signal_fifo_stats(uint64_t *outRouted, uint64_t *outDirect, BOOL *outOn);
+ extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names(MTLLinkedFunctions *lf,
+                                                                              uint32_t *outMissing,
+                                                                              uint64_t *outHashXor);
+@@ -3510,6 +3511,60 @@ static void test_nmx_seal_writes_before_render_pass(id<MTLDevice> dev) {
+            (unsigned long long)(w1 - w0), (unsigned long long)(r1 - r0));
+ }
+ 
++// iceland A740ALIGN (0043, after upstream NativeMetal 6a24ac4's FIFO case, MIT): on a real-time-executor device (as
++// WindowServer) a command buffer with -encodeSignalEvent: between two blit encoders signals in the middle. Every
++// asynchronous mid-CB signal is counted as routed through -_dispatchCompletion: (built in) or sent to the completion
++// queue directly (NATIVE_METAL_DISABLE_SIGNAL_FIFO=1, upstream f884d7e). Built in, the command buffer's completed
++// handler runs on the same executor after the signal, so it sees the event at its value. Each command buffer completes
++// and the event reaches every value either way.
++static void test_a7w_mid_cb_signal_fifo(id<MTLDevice>) {
++    const char *offEnv = getenv("NATIVE_METAL_DISABLE_SIGNAL_FIFO");
++    const bool off = (offEnv != nullptr && offEnv[0] == '1');
++    id<MTLDevice> dev = realtime_executor_device();
++    uint64_t routed0 = 0, direct0 = 0;
++    BOOL on = NO;
++    nm_v2_host_test_signal_fifo_stats(&routed0, &direct0, &on);
++    assert((on == YES) == !off);
++    id<MTLCommandQueue> q = [dev newCommandQueue];
++    id<MTLBuffer> buf = [dev newBufferWithLength:4096 options:MTLResourceStorageModePrivate];
++    id<MTLSharedEvent> ev = [dev newSharedEvent];
++    assert(q != nil && buf != nil && ev != nil);
++    __block uint32_t handlerSawSignal = 0;
++    for (uint64_t iter = 1; iter <= 16; ++iter) {
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        id<MTLBlitCommandEncoder> b1 = [cb blitCommandEncoder];
++        [b1 fillBuffer:buf range:NSMakeRange(0, 64) value:(uint8_t)iter];
++        [b1 endEncoding];
++        [cb encodeSignalEvent:ev value:iter];
++        id<MTLBlitCommandEncoder> b2 = [cb blitCommandEncoder];
++        [b2 fillBuffer:buf range:NSMakeRange(64, 64) value:(uint8_t)iter];
++        [b2 endEncoding];
++        [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
++            if (ev.signaledValue >= iter) __atomic_fetch_add(&handlerSawSignal, 1u, __ATOMIC_RELAXED);
++        }];
++        [cb commit];
++        [cb waitUntilCompleted];
++        assert(cb.status == MTLCommandBufferStatusCompleted);
++    }
++    // waitUntilCompleted may return before the completed handler: drain the executor with one more command buffer.
++    [commit_one_fill(q, buf) waitUntilCompleted];
++    for (int spin = 0; spin < 200 && ev.signaledValue < 16; ++spin) usleep(1000);
++    assert(ev.signaledValue >= 16);
++    uint64_t routed1 = 0, direct1 = 0;
++    nm_v2_host_test_signal_fifo_stats(&routed1, &direct1, nullptr);
++    const uint64_t dr = routed1 - routed0, dd = direct1 - direct0;
++    if (off) {
++        assert(dr == 0);
++    } else {
++        assert(dd == 0);
++        // Every signal that took the asynchronous path was on the handlers' executor, ahead of its handler.
++        if (dr == 16) assert(__atomic_load_n(&handlerSawSignal, __ATOMIC_RELAXED) == 16u);
++    }
++    printf("PASS: test_a7w_mid_cb_signal_fifo (%s: routed %llu, direct %llu, handlers after signal %u/16)\n",
++           off ? "NATIVE_METAL_DISABLE_SIGNAL_FIFO=1" : "built-in", (unsigned long long)dr, (unsigned long long)dd,
++           __atomic_load_n(&handlerSawSignal, __ATOMIC_RELAXED));
++}
++
+ #if !defined(NM_V2_NO_AIR_COMPILER)
+ static void test_r9_air_compiler_idle_teardown(void) {
+     const char *origEnv = getenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS");
+@@ -4979,6 +5034,7 @@ int main() {
+         NMV2_RUN_TEST(test_prst_pool_reinit_zeroes_recycled_textures, dev);
+         NMV2_RUN_TEST(test_nmx_rb_drain_counts_render_barriers, dev);
+         NMV2_RUN_TEST(test_nmx_seal_writes_before_render_pass, dev);
++        NMV2_RUN_TEST(test_a7w_mid_cb_signal_fifo, dev);
+ #if !defined(NM_V2_NO_AIR_COMPILER)
+         NMV2_RUN_TEST(test_r9_air_compiler_idle_teardown);
+ #endif
+-- 
+2.43.0
+

@@ -93,7 +93,7 @@ jobs:
           set -euo pipefail
           git init -q nm && git -C nm fetch -q --depth 1 "$NM_REPO" "$NM_COMMIT" && git -C nm checkout -q FETCH_HEAD
           git -C nm -c user.name=ci -c user.email=ci@invalid am -q "$GITHUB_WORKSPACE"/patches/nativemetal-nm/*.patch
-          git -C nm log --oneline -42
+          git -C nm log --oneline -43
           ux=$(python3 -c "import json;print(json.load(open('pins/inputs.json'))['unixnu']['commit'])")
           git init -q ux && git -C ux fetch -q --depth 1 https://github.com/UniXNU/UniXNU "$ux" \
             && git -C ux checkout -q FETCH_HEAD -- scripts/rust-pac-rewrite.py
@@ -522,6 +522,16 @@ jobs:
           NATIVE_METAL_DISABLE_SEAL_WRITES: 1
           NMV2_OBJC_TEST_FILTER: test_nmx_seal_writes
         run: bash scripts/nm-objc-tests.sh run seal-writes-off
+
+      - name: ObjC host runtime tests, the mid-CB signal routing switched off
+        # Patch 0043: with NATIVE_METAL_DISABLE_SIGNAL_FIFO=1 a split segment's event signals go straight to the
+        # completion queue (upstream f884d7e) and none is routed through the completion executor. Only that test runs.
+        if: ${{ !cancelled() && steps.objc-build.outcome == 'success' }}
+        timeout-minutes: 5
+        env:
+          NATIVE_METAL_DISABLE_SIGNAL_FIFO: 1
+          NMV2_OBJC_TEST_FILTER: test_a7w_mid_cb_signal_fifo
+        run: bash scripts/nm-objc-tests.sh run signal-fifo-off
 
       - name: Upload the bundle and the link record
         if: always()

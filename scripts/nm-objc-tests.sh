@@ -12,7 +12,8 @@
 #                                 NATIVE_METAL_DISABLE_RB_DRAIN=1 the off side of the A840 barrier drain test (0039),
 #                                 NATIVE_METAL_DISABLE_SEAL_WRITES=1 the off side of the buffer-write seal test (0040);
 #                                 0041 (A840 sysmem-first) and 0042 (commit CPU time) add no ObjC test of their own:
-#                                 0041's rule is tested by a8xx_perf_rules_test, 0042's switch reader is 0039's
+#                                 0041's rule is tested by a8xx_perf_rules_test, 0042's switch reader is 0039's;
+#                                 NATIVE_METAL_DISABLE_SIGNAL_FIFO=1 the off side of the mid-CB signal test (0043)
 #
 # Inputs: ./nm (NativeMetal with the patch series), $RUST, $SDK_PATH (scripts/select-xcode.sh). Logs: artifacts/nm.
 set -euo pipefail
