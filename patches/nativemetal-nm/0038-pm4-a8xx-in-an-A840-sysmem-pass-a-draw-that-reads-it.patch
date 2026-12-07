@@ -1,0 +1,899 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 10:17:55 +0200
+Subject: [PATCH] pm4-a8xx: in an A840 sysmem pass a draw that reads its
+ attachments waits behind a CCU clean and a UCHE invalidate
+
+With NativeMetal drawing WindowServer on the Adreno 840, closed menus and
+popups leave patches behind (solid black since 0037 zeroes recycled
+textures), window moves leave dark trails and a black bar stays under
+Finder. Lead (lane FBF): in a sysmem pass a draw whose fragment shader
+reads the attachment it renders to (Metal framebuffer fetch /
+programmable blending: Core Animation's glass, backdrop and vibrancy,
+RenderBox's clips, blend modes and shadows) reads it through UCHE while
+the earlier draws' pixels may still be in the CCU. Until now only
+GRAS_SC_CNTL.single_prim_mode = FLUSH_PER_OVERLAP_AND_OVERWRITE kept the
+two in step there (sysmem_3d.cpp), the a6xx mechanism, and the caches
+were drained only on explicit Metal barriers.
+
+Ported method: lenzhang/UniXNU-xiaomipad8pro, file
+tooling/metal/turnip-a830/mesa/0007-turnip-darwin-sysmem-feedback-flush.patch
+at main f51637c958803f52154330481d36028d84bba618 ("turnip: darwin, in a
+sysmem pass a draw that reads the attachments it renders to waits for
+the earlier draws' writes"; the patch states "MIT, as the files"). Its
+tablet A/B: the opaque boxes vanish with it. Before each such draw, in
+sysmem only, Turnip's tu6_emit_flushes order:
+
+  CP_EVENT_WRITE7 CCU_CLEAN_COLOR    (0x21)
+  CP_EVENT_WRITE7 CCU_CLEAN_DEPTH    (0x20)
+  CP_EVENT_WRITE7 CACHE_INVALIDATE7  (0x33, UCHE)
+  CP_EVENT_WRITE7 CCU_RESOLVE_CLEAN  (0x1a, the blit / resolve cache)
+  CP_WAIT_MEM_WRITES, CP_WAIT_FOR_IDLE, CP_WAIT_FOR_ME
+
+The events are what Turnip's fd_gpu_events<A7XX+> gives for
+FD_CCU_CLEAN_COLOR / _DEPTH, FD_CACHE_INVALIDATE and
+FD_CCU_CLEAN_BLIT_CACHE; the numbers are our generated adreno_pm4.xml.h
+(variants "A7XX-", so A8XX included) and the CP_EVENT_WRITE7 packing is
+the one our A840 barriers already use. Turnip guards the drain with
+CP_COND_REG_EXEC on the render mode; our emitter knows the mode, so
+it is emitted only into sysmem passes and never recorded into a GMEM
+body. 11 dwords per drained draw, counted in the pass budget.
+
+- Adreno 840 only (the A830 on the same instance and the A7XX instance
+  are unchanged). Built in and on.
+- NATIVE_METAL_FB_FETCH_DRAIN unset or 1: drain before each sysmem draw
+  whose bound pipeline reads its attachments (NmRenderPipelinePayload
+  fs_flags bits 8-15, the framebuffer-fetch colour mask). 2: before every
+  draw of a sysmem pass with any such pipeline or with the raster-order
+  feedback flag (Turnip 0007's TU_DEBUG=fbflushall). 0: off, the stream
+  before this patch exactly. The boot word nm-fbfetch-drain=0 turns it
+  off for every process (read once from kern.bootargs, whole word, as
+  nm-bo-trim=0 / nm-pool-reinit=0) and wins over the environment.
+- The ordering rule stays FLUSH_PER_OVERLAP_AND_OVERWRITE: Mesa main's
+  tu6_emit_prim_mode_sysmem (tu_pipeline.cc, checked at c4eb475c289b,
+  29 Sep 2026) sets it on every chip, A7XX and A8XX included, for
+  rasterization-order access, feedback loops and dynamic input
+  attachments. Mesa merge request 28597 (commit 2890a0615ef2, "tu/a7xx:
+  Don't set FLUSH_PER_OVERLAP_AND_OVERWRITE for feedback loops", not in
+  that main) kept it for rasterization-order access, which Metal
+  framebuffer fetch is, and named FLUSH_PER_OVERLAP as possible in
+  sysmem. NATIVE_METAL_FB_FETCH_SPM=1 (diagnosis, default off) tries
+  that on the A840: single_prim_mode FLUSH_PER_OVERLAP (0x3).
+- Counted: nm_pm4_a8xx_get_a840_fb_fetch_drain (mode, spm, drained
+  draws, reading sysmem draws in every mode, reading sysmem passes). The
+  ObjC front end logs once per process at the 1st, 8th, 64th, 512th,
+  then every 1024th event
+    nmv2-fbfetch-drain mode=<n> draws=<drained> passes=<n> fetch_draws=<n> spm=<0|1>
+  and adds fbd=<drained draws> to the end of the nmv2-pass-emit line.
+
+Host test (a8xx_perf_rules_test, modes on / fbd-off / fbd-all / fbd-spm;
+every other mode runs it with the default): an A840 sysmem pass whose
+second pipeline reads colour attachment 0 gets the drain before exactly
+that pipeline's two draws (mode 1), before all four draws (mode 2),
+before none (mode 0); a GMEM pass, a pass without a reading pipeline and
+the A830 never get it; GRAS_SC_CNTL keeps _AND_OVERWRITE unless
+NATIVE_METAL_FB_FETCH_SPM=1. The ObjC part was not compiled on the
+project PC (no macOS SDK there): the CI job does. Not run on a GPU.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cpp/pm4-a740/include/pm4_a740/ib_writer.hpp   |  10 +
+ cpp/pm4-a740/src/emitter.cpp                  | 149 +++++++++-
+ cpp/pm4-a740/src/ib_writer.cpp                |  35 +++
+ cpp/pm4-a740/src/sysmem_3d.cpp                |  25 +-
+ cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h |  14 +
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   | 278 +++++++++++++++++-
+ .../NativeAdrenoMetalV2.mm                    |  29 +-
+ 7 files changed, 526 insertions(+), 14 deletions(-)
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index dfdb540..941a18b 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -286,6 +286,13 @@ public:
+     // (zero CCU_CLEAN_COLOR, zero DDR flush).
+     NmEmitStatus emit_a740_gmem_fb_fetch_barrier();
+ 
++    // iceland FBF (0038), Adreno 840 sysmem passes: the drain before a draw that reads the attachments it renders to
++    // (Metal framebuffer fetch), in the order of lenzhang/UniXNU-xiaomipad8pro's Turnip patch 0007 (MIT; Turnip's
++    // tu6_emit_flushes order): CCU_CLEAN_COLOR, CCU_CLEAN_DEPTH, CACHE_INVALIDATE7 (UCHE), CCU_RESOLVE_CLEAN (blit
++    // cache), CP_WAIT_MEM_WRITES, CP_WAIT_FOR_IDLE, CP_WAIT_FOR_ME: kA840FbFeedbackDrainDwords dwords, never coalesced.
++    static constexpr uint32_t kA840FbFeedbackDrainDwords = 11u;
++    NmEmitStatus emit_a840_sysmem_fb_feedback_drain();
++
+     // Emit mandatory Adreno 740/750 static non-context + context init
+     // once per IB1 segment (matching Mesa 85fda3b36405 tu_init_hw/fd6_emit_restore).
+     NmEmitStatus ensure_a740_3d_static_init();
+@@ -624,6 +631,9 @@ NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t pr
+ #if NM_PM4_GEN8
+ extern std::atomic<uint64_t> g_pm4_a840_fast_sync_barriers;
+ #endif
++// iceland FBF (0038): the single-prim mode of a sysmem pass whose draws read its attachments (sysmem_3d.cpp;
++// NATIVE_METAL_FB_FETCH_SPM=1 on the Adreno 840 picks FLUSH_PER_OVERLAP).
++enum a6xx_single_prim_mode sysmem_feedback_single_prim_mode(bool a840);
+ 
+ NmEmitStatus serialize_segmented_batch_to_rd(const SegmentedBatch &batch,
+                                              uint64_t base_ib_va,
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index b0e8394..e76b61b 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -6,6 +6,7 @@
+ #include "pm4_a740/ubwc_a740.h"
+ #if NM_PM4_GEN8
+ #include "pm4_a8xx/descriptors_a8xx.h"  // A8XX instance only: A8XX_TEX_MEMOBJ descriptors (M3b)
++#include "pm4_a8xx/pm4_a8xx_cabi.h"     // A8XX instance only: NmPm4A840FbFetchDrainStats (iceland FBF 0038)
+ #endif
+ 
+ #include <atomic>
+@@ -15,6 +16,9 @@
+ #include <cstring>
+ #include <new>
+ #include <vector>
++#if NM_PM4_GEN8 && defined(__APPLE__)
++#include <sys/sysctl.h>  // kern.bootargs (iceland FBF 0038: the boot word nm-fbfetch-drain=0)
++#endif
+ 
+ namespace {
+ thread_local char g_pm4_err_detail[256] = "";
+@@ -92,6 +96,48 @@ bool a840_sysmem_clear_area_enabled() {
+     }();
+     return on;
+ }
++
++// iceland FBF (0038): Adreno 840 sysmem passes whose draws read the attachments they render to (Metal framebuffer
++// fetch / programmable blending: Core Animation's glass, backdrop and vibrancy, RenderBox's clips, blend modes and
++// shadows). The method is lenzhang/UniXNU-xiaomipad8pro's Turnip patch 0007 (tooling/metal/turnip-a830/mesa/
++// 0007-turnip-darwin-sysmem-feedback-flush.patch at main f51637c9, MIT, "MIT, as the files"): before each such draw
++// the CCU is cleaned, UCHE invalidated and the CP waits (IbWriter::emit_a840_sysmem_fb_feedback_drain). GMEM passes
++// are untouched (Turnip skips them with CP_COND_REG_EXEC on the render mode; here the emitter knows the mode).
++//   NATIVE_METAL_FB_FETCH_DRAIN unset or 1  drain before each sysmem draw whose pipeline reads its attachments
++//   NATIVE_METAL_FB_FETCH_DRAIN=2           drain before every draw of a sysmem pass with any such pipeline or with
++//                                           the raster-order feedback flag (Turnip 0007's TU_DEBUG=fbflushall)
++//   NATIVE_METAL_FB_FETCH_DRAIN=0           off: the stream before 0038, exactly
++// The boot-line word nm-fbfetch-drain=0 turns it off for every process (read once from kern.bootargs, whole word,
++// as nm-bo-trim=0 / nm-pool-reinit=0) and wins over the environment. Any other value of the variable is 1.
++uint32_t a840_fb_fetch_drain_mode() {
++    static const uint32_t mode = []() -> uint32_t {
++#if defined(__APPLE__)
++        char args[2048];
++        size_t len = sizeof(args) - 1;
++        if (sysctlbyname("kern.bootargs", args, &len, nullptr, 0) == 0) {
++            args[(len < sizeof(args)) ? len : (sizeof(args) - 1)] = '\0';
++            static const char kOffWord[] = "nm-fbfetch-drain=0";
++            const size_t wordLen = sizeof(kOffWord) - 1;
++            for (const char *w = std::strstr(args, kOffWord); w; w = std::strstr(w + 1, kOffWord)) {
++                const bool startsWord = (w == args) || (w[-1] == ' ');
++                const char after = w[wordLen];
++                if (startsWord && (after == '\0' || after == ' ')) return 0u;
++            }
++        }
++#endif
++        const char *e = std::getenv("NATIVE_METAL_FB_FETCH_DRAIN");
++        if (e && e[0] == '0' && e[1] == '\0') return 0u;
++        if (e && e[0] == '2' && e[1] == '\0') return 2u;
++        return 1u;
++    }();
++    return mode;
++}
++
++// Drained draws, sysmem draws whose pipeline reads its attachments (drained or not: also counted with the drain
++// off), and sysmem passes with such a pipeline or the raster-order feedback flag (Adreno 840).
++std::atomic<uint64_t> g_pm4_a840_fbd_draws{0};
++std::atomic<uint64_t> g_pm4_a840_fbd_fetch_draws{0};
++std::atomic<uint64_t> g_pm4_a840_fbd_passes{0};
+ #endif
+ // NM0: RD_CHIP_ID of the A8XX instantiation = chip of the last emit_batch (A830 or A840).
+ std::atomic<uint32_t> g_rd_chip_id{NM_ADRENO840_CHIP_ID};
+@@ -802,6 +848,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         NmSysmemLrzState lrz{};
+         bool pipe_has_a2c_or_sample_shading = false;
+         bool pipe_base_late_z = false;
++        // iceland FBF (0038): an Adreno 840 sysmem pass (set when it begins), whether any of its pipelines reads its
++        // attachments or it carries the raster-order feedback flag, and whether the bound pipeline reads them.
++        bool fbd_sysmem = false;
++        bool fbd_pass_any = false;
++        bool pipe_reads_fb = false;
+         uint64_t oq_vis_buf_va = 0ULL;
+         uint64_t oq_vis_buf_size = 0ULL;
+         uint64_t oq_scratch_va = 0ULL;
+@@ -840,7 +891,40 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+     uint64_t batch_a840_compositor_sysmem = 0ULL;
+     uint64_t batch_a840_ubwc_passes = 0ULL;
+     uint64_t batch_a840_lrz_passes = 0ULL;
++    uint64_t batch_a840_fbd_draws = 0ULL;
++    uint64_t batch_a840_fbd_fetch_draws = 0ULL;
++    uint64_t batch_a840_fbd_passes = 0ULL;
++    const uint32_t fbd_mode = a840_fb_fetch_drain_mode();
++#endif
++    // iceland FBF (0038): whether a draw of an emitted (not GMEM-recorded) Adreno 840 sysmem pass waits behind the
++    // framebuffer-fetch drain: mode 1, the bound pipeline reads the pass's attachments; mode 2, the pass has any
++    // such pipeline or the raster-order feedback flag; mode 0, never.
++    auto fbd_wanted = [&](const PassInnerState &ps, bool record_only) -> bool {
++#if NM_PM4_GEN8
++        if (record_only || !ps.fbd_sysmem || fbd_mode == 0u) return false;
++        return fbd_mode == 2u ? ps.fbd_pass_any : ps.pipe_reads_fb;
++#else
++        (void)ps;
++        (void)record_only;
++        return false;
+ #endif
++    };
++    auto fbd_draw_dwords = [&](const PassInnerState &ps, bool record_only) -> uint32_t {
++        return fbd_wanted(ps, record_only) ? IbWriter::kA840FbFeedbackDrainDwords : 0u;
++    };
++    auto fbd_before_draw = [&](IbWriter &w, const PassInnerState &ps, bool record_only) -> NmEmitStatus {
++#if NM_PM4_GEN8
++        if (!record_only && ps.fbd_sysmem && ps.pipe_reads_fb) batch_a840_fbd_fetch_draws += 1ULL;
++        if (!fbd_wanted(ps, record_only)) return NM_EMIT_OK;
++        batch_a840_fbd_draws += 1ULL;
++        return w.emit_a840_sysmem_fb_feedback_drain();
++#else
++        (void)w;
++        (void)ps;
++        (void)record_only;
++        return NM_EMIT_OK;
++#endif
++    };
+     auto invalidate_lrz_va = [&](uint64_t va) {
+         if (!limits.lrz_tracker || va == 0ULL) return;
+         for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
+@@ -1176,6 +1260,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     }
+                 }
+                 pstate.pipe_bound = true;
++                pstate.pipe_reads_fb = reads_fb;
+                 pstate.cull_mode = rp_pl.cull_mode;
+                 pstate.front_cw = (rp_pl.front_facing_cw != 0u);
+                 pstate.vs_dp_offset = ext2_ptr ? ext2_ptr->vs_driver_param_offset_vec4 : 0u;
+@@ -1536,11 +1621,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const uint32_t binst = static_cast<uint32_t>(c.inline_args[2] >> 32);
+                 if (!record_only) {
+                     const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
+-                    rs = dst_writer.ensure_budget(34u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
++                    rs = dst_writer.ensure_budget(34u + oq_dw + fbd_draw_dwords(pstate, record_only), n_new_bo, n_rel,
++                                                  NM_IB_SEG_CONTAINS_RENDER_PASS);
+                     if (rs != NM_EMIT_OK) return rs;
+                     rs = attach_refs_for(idx);
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
++                rs = fbd_before_draw(dst_writer, pstate, record_only);
++                if (rs != NM_EMIT_OK) return rs;
+                 if (pstate.gfx_bindless_dirty) {
+                     rs = emit_graphics_bindless_update(dst_writer);
+                     if (rs != NM_EMIT_OK) return rs;
+@@ -1583,11 +1671,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 }
+                 if (!record_only) {
+                     const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
+-                    rs = dst_writer.ensure_budget(42u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
++                    rs = dst_writer.ensure_budget(42u + oq_dw + fbd_draw_dwords(pstate, record_only), n_new_bo, n_rel,
++                                                  NM_IB_SEG_CONTAINS_RENDER_PASS);
+                     if (rs != NM_EMIT_OK) return rs;
+                     rs = attach_refs_for(idx);
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
++                rs = fbd_before_draw(dst_writer, pstate, record_only);
++                if (rs != NM_EMIT_OK) return rs;
+                 if (pstate.gfx_bindless_dirty) {
+                     rs = emit_graphics_bindless_update(dst_writer);
+                     if (rs != NM_EMIT_OK) return rs;
+@@ -1626,11 +1717,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const uint32_t stride = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
+                 if (!record_only) {
+                     const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
+-                    rs = dst_writer.ensure_budget(28u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
++                    rs = dst_writer.ensure_budget(28u + oq_dw + fbd_draw_dwords(pstate, record_only), n_new_bo, n_rel,
++                                                  NM_IB_SEG_CONTAINS_RENDER_PASS);
+                     if (rs != NM_EMIT_OK) return rs;
+                     rs = attach_refs_for(idx);
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
++                rs = fbd_before_draw(dst_writer, pstate, record_only);
++                if (rs != NM_EMIT_OK) return rs;
+                 if (pstate.gfx_bindless_dirty) {
+                     rs = emit_graphics_bindless_update(dst_writer);
+                     if (rs != NM_EMIT_OK) return rs;
+@@ -1674,11 +1768,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 }
+                 if (!record_only) {
+                     const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
+-                    rs = dst_writer.ensure_budget(34u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
++                    rs = dst_writer.ensure_budget(34u + oq_dw + fbd_draw_dwords(pstate, record_only), n_new_bo, n_rel,
++                                                  NM_IB_SEG_CONTAINS_RENDER_PASS);
+                     if (rs != NM_EMIT_OK) return rs;
+                     rs = attach_refs_for(idx);
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
++                rs = fbd_before_draw(dst_writer, pstate, record_only);
++                if (rs != NM_EMIT_OK) return rs;
+                 if (pstate.gfx_bindless_dirty) {
+                     rs = emit_graphics_bindless_update(dst_writer);
+                     if (rs != NM_EMIT_OK) return rs;
+@@ -3854,6 +3951,21 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     }
+                                 }
+                             }
++#if NM_PM4_GEN8
++                            // iceland FBF (0038): room for the framebuffer-fetch drain before every draw of an A840
++                            // pass that may get one (mode 1 drains only after a reading bind; counted for all).
++                            if (limits.chip_id == NM_ADRENO840_CHIP_ID && fbd_mode != 0u && sys_fb_raster_order) {
++                                for (uint32_t j = ci + 1u; j < sys_end; ++j) {
++                                    const uint16_t dop = commands[j].opcode;
++                                    if (dop == NM_CMD_DRAW_PRIMITIVES ||
++                                        dop == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
++                                        dop == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
++                                        dop == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
++                                        est_dw += IbWriter::kA840FbFeedbackDrainDwords;
++                                    }
++                                }
++                            }
++#endif
+                             const uint32_t est_dw32 =
+                                 (est_dw > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(est_dw);
+                             st = writer.prepare_segment_for_pass(
+@@ -4092,6 +4204,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         (rp.depth_stencil.pixel_format == NM_FMT_STENCIL8 ||
+                          rp.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+                     cur_pass_state.color_count = rp.color_count;
++#if NM_PM4_GEN8
++                    // iceland FBF (0038): this pass's draws may wait behind the framebuffer-fetch drain (A840 only).
++                    if (limits.chip_id == NM_ADRENO840_CHIP_ID) {
++                        cur_pass_state.fbd_sysmem = true;
++                        cur_pass_state.fbd_pass_any = sys_fb_raster_order;
++                        if (sys_fb_raster_order) batch_a840_fbd_passes += 1ULL;
++                    }
++#endif
+                     active_sysmem_samples = rp.sample_count ? rp.sample_count : 1u;
+                     for (uint32_t i = 0; i < rp.color_count; ++i) {
+                         if ((resolve_mask & (1u << i)) != 0u &&
+@@ -6082,6 +6202,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         if (batch_a840_lrz_passes > 0ULL) {
+             g_pm4_a840_lrz_passes.fetch_add(batch_a840_lrz_passes, std::memory_order_relaxed);
+         }
++        if (batch_a840_fbd_draws > 0ULL) {
++            g_pm4_a840_fbd_draws.fetch_add(batch_a840_fbd_draws, std::memory_order_relaxed);
++        }
++        if (batch_a840_fbd_fetch_draws > 0ULL) {
++            g_pm4_a840_fbd_fetch_draws.fetch_add(batch_a840_fbd_fetch_draws, std::memory_order_relaxed);
++        }
++        if (batch_a840_fbd_passes > 0ULL) {
++            g_pm4_a840_fbd_passes.fetch_add(batch_a840_fbd_passes, std::memory_order_relaxed);
++        }
+ #endif
+     }
+     return st;
+@@ -6610,6 +6739,9 @@ void nm_pm4_a740_reset_pass_emit_stats(void) {
+     nm::pm4::g_pm4_a840_compositor_sysmem.store(0ULL, std::memory_order_relaxed);
+     nm::pm4::g_pm4_a840_ubwc_passes.store(0ULL, std::memory_order_relaxed);
+     nm::pm4::g_pm4_a840_lrz_passes.store(0ULL, std::memory_order_relaxed);
++    nm::pm4::g_pm4_a840_fbd_draws.store(0ULL, std::memory_order_relaxed);
++    nm::pm4::g_pm4_a840_fbd_fetch_draws.store(0ULL, std::memory_order_relaxed);
++    nm::pm4::g_pm4_a840_fbd_passes.store(0ULL, std::memory_order_relaxed);
+ #endif
+ }
+ 
+@@ -6633,6 +6765,15 @@ uint64_t nm_pm4_a8xx_get_a840_ubwc_passes(void) {
+ uint64_t nm_pm4_a8xx_get_a840_lrz_passes(void) {
+     return nm::pm4::g_pm4_a840_lrz_passes.load(std::memory_order_relaxed);
+ }
++
++void nm_pm4_a8xx_get_a840_fb_fetch_drain(NmPm4A840FbFetchDrainStats *out_stats) {
++    if (!out_stats) return;
++    out_stats->mode = nm::pm4::a840_fb_fetch_drain_mode();
++    out_stats->spm_overlap = (nm::pm4::sysmem_feedback_single_prim_mode(true) == FLUSH_PER_OVERLAP) ? 1u : 0u;
++    out_stats->drained_draws = nm::pm4::g_pm4_a840_fbd_draws.load(std::memory_order_relaxed);
++    out_stats->fetch_draws = nm::pm4::g_pm4_a840_fbd_fetch_draws.load(std::memory_order_relaxed);
++    out_stats->passes = nm::pm4::g_pm4_a840_fbd_passes.load(std::memory_order_relaxed);
++}
+ #endif
+ 
+ int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap, uint32_t *cmd_index_out,
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index 8990f18..44769e2 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -985,6 +985,41 @@ NmEmitStatus IbWriter::emit_a740_gmem_fb_fetch_barrier() {
+     return emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+ }
+ 
++NmEmitStatus IbWriter::emit_a840_sysmem_fb_feedback_drain() {
++    // iceland FBF (0038). Method of lenzhang/UniXNU-xiaomipad8pro tooling/metal/turnip-a830/mesa/
++    // 0007-turnip-darwin-sysmem-feedback-flush.patch (main f51637c9, MIT): in a sysmem pass a fragment shader that
++    // reads the attachment being rendered reads it through UCHE while the earlier draws' pixels may still sit in the
++    // CCU; SINGLE_PRIM_MODE alone is the a6xx mechanism. Before such a draw: clean the colour and depth CCU,
++    // invalidate UCHE, clean the blit / resolve cache, wait for the memory writes, for idle and for the ME.
++    // Turnip's tu6_emit_flushes order for FD_CCU_CLEAN_COLOR | FD_CCU_CLEAN_DEPTH | FD_CACHE_INVALIDATE |
++    // FD_CCU_CLEAN_BLIT_CACHE | WAIT_MEM_WRITES | WAIT_FOR_IDLE | WAIT_FOR_ME, with the events Turnip's
++    // fd_gpu_events<A7XX+> (A8XX included) maps them to; numbers from our adreno_pm4.xml (variants "A7XX-": 0x21,
++    // 0x20, 0x33, 0x1a). Every packet goes through emit_pkt7, so the barrier coalescing state is reset as after any
++    // event: a later Metal barrier is never skipped because of this drain.
++    const auto emit_ev = [&](enum vgt_event_type ev) -> NmEmitStatus {
++        const auto ev0 = CP_EVENT_WRITE7_0(
++            .event = ev,
++            .write_src = EV_WRITE_USER_32B,
++            .write_dst = EV_DST_RAM,
++        );
++        const uint32_t w0 = static_cast<uint32_t>(ev0.value);
++        return emit_pkt7(CP_EVENT_WRITE7, &w0, 1);
++    };
++    NmEmitStatus st = emit_ev(CCU_CLEAN_COLOR);
++    if (st != NM_EMIT_OK) return st;
++    st = emit_ev(CCU_CLEAN_DEPTH);
++    if (st != NM_EMIT_OK) return st;
++    st = emit_ev(CACHE_INVALIDATE7);
++    if (st != NM_EMIT_OK) return st;
++    st = emit_ev(CCU_RESOLVE_CLEAN);
++    if (st != NM_EMIT_OK) return st;
++    st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
++    if (st != NM_EMIT_OK) return st;
++    st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++    if (st != NM_EMIT_OK) return st;
++    return emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
++}
++
+ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+     if (hw_3d_init_emitted_ || !limits_.emit_ib1_preamble) {
+         return NM_EMIT_OK;
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index c13f772..e6bc493 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -11,6 +11,7 @@
+ #include <algorithm>
+ #include <bit>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <vector>
+ 
+@@ -627,6 +628,28 @@ uint32_t sysmem_color_bpp(uint16_t fmt) {
+ 
+ } // namespace
+ 
++// iceland FBF (0038): the GRAS_SC_CNTL single-prim mode of a sysmem pass whose draws read its attachments.
++// FLUSH_PER_OVERLAP_AND_OVERWRITE (a6xx.xml: "used in bypass mode for coherent blending") as before: Mesa main's
++// tu6_emit_prim_mode_sysmem (tu_pipeline.cc, MIT; checked at c4eb475c289b, 29 Sep 2026) sets it for every chip,
++// A7XX and A8XX included, when the pipeline has rasterization-order access, a feedback loop or dynamic input
++// attachments. Mesa merge request 28597 (commit 2890a0615ef2, "tu/a7xx: Don't set FLUSH_PER_OVERLAP_AND_OVERWRITE
++// for feedback loops", MIT; not in that main) kept it for rasterization-order access, which Metal framebuffer fetch
++// is, and named FLUSH_PER_OVERLAP as possible in sysmem. NATIVE_METAL_FB_FETCH_SPM=1 on the Adreno 840 tries that:
++// FLUSH_PER_OVERLAP (0x3, a6xx_single_prim_mode; the A8XX GRAS_SC_CNTL at 0x8230 has the same SINGLE_PRIM_MODE
++// field, bits 3-4). A diagnosis switch; the default is unchanged.
++enum a6xx_single_prim_mode sysmem_feedback_single_prim_mode(bool a840) {
++#if NM_PM4_GEN8
++    static const bool overlap_only = []() {
++        const char *e = std::getenv("NATIVE_METAL_FB_FETCH_SPM");
++        return e && e[0] == '1' && e[1] == '\0';
++    }();
++    if (a840 && overlap_only) return FLUSH_PER_OVERLAP;
++#else
++    (void)a840;
++#endif
++    return FLUSH_PER_OVERLAP_AND_OVERWRITE;
++}
++
+ NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassBeginPayload &pl,
+                                            const NmRenderPassAttachmentDesc *resolve_color0) {
+     NmRenderPassAttachmentDesc resolves[8]{};
+@@ -1190,7 +1213,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+     );
+     const auto gras_sc = GRAS_SC_CNTL(
+         NM_PM4_CHIP,
+-        .single_prim_mode = raster_order_feedback ? FLUSH_PER_OVERLAP_AND_OVERWRITE : NO_FLUSH,
++        .single_prim_mode = raster_order_feedback ? sysmem_feedback_single_prim_mode(writer.is_a840()) : NO_FLUSH,
+         .raster_mode = TYPE_TILED,
+         .raster_direction = LR_TB,
+         .sequenced_thread_distribution = DIST_SCREEN_COORD,
+diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+index a69dfa5..356641a 100644
+--- a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
++++ b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+@@ -69,6 +69,20 @@ uint64_t nm_pm4_a8xx_get_a840_compositor_sysmem(void);
+ uint64_t nm_pm4_a8xx_get_a840_ubwc_passes(void);
+ /* Sysmem passes begun on the Adreno 840 with hardware LRZ on (0 with NATIVE_METAL_DISABLE_LRZ=1). */
+ uint64_t nm_pm4_a8xx_get_a840_lrz_passes(void);
++/* iceland FBF (0038): the Adreno 840 framebuffer-fetch drain. mode: 0 off (NATIVE_METAL_FB_FETCH_DRAIN=0 or the
++ * boot word nm-fbfetch-drain=0), 1 before each sysmem draw whose pipeline reads its attachments (default), 2 before
++ * every draw of a sysmem pass with such a pipeline. spm_overlap: NATIVE_METAL_FB_FETCH_SPM=1 (FLUSH_PER_OVERLAP).
++ * drained_draws: draws emitted behind the drain; fetch_draws: sysmem draws whose pipeline reads its attachments
++ * (counted in every mode); passes: sysmem passes with such a pipeline or the raster-order feedback flag.
++ * Reset by nm_pm4_a8xx_reset_pass_emit_stats. */
++typedef struct NmPm4A840FbFetchDrainStats {
++    uint32_t mode;
++    uint32_t spm_overlap;
++    uint64_t drained_draws;
++    uint64_t fetch_draws;
++    uint64_t passes;
++} NmPm4A840FbFetchDrainStats;
++void nm_pm4_a8xx_get_a840_fb_fetch_drain(NmPm4A840FbFetchDrainStats *out_stats);
+ void nm_pm4_a8xx_reset_pass_emit_stats(void);
+ 
+ #ifdef __cplusplus
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index 6e03f96..cc3e25c 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -41,7 +41,8 @@
+ // GMEM scissor clip (upstream code; iceland 0034): a GMEM pass scissored to a corner replays only the tiles that
+ // touch the scissor on the A840. NATIVE_METAL_DISABLE_GMEM_SCISSOR_CLIP=1 turns the clip off.
+ //
+-// usage: a8xx_perf_rules_test on|off|comp-off|lrz-off|clear-off|clip-off [batch-dir]
++// usage: a8xx_perf_rules_test on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fbd-off|fbd-all|fbd-spm
++//        [batch-dir]
+ //   batch-dir: the A840 UBWC cases' batches are also written there (<case>.batch), for pm4_batch_to_rd and cffdump
+ //   on        built-in defaults (no switch in the environment)
+ //   comp-off  the caller has set only NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM=1
+@@ -52,7 +53,17 @@
+ //   fsync-refused  the caller has set NATIVE_METAL_ENABLE_FAST_SYNC=1 and NATIVE_METAL_DISABLE_FAST_SYNC=1
+ //   off  the caller has set the six off switches; every pass must keep GMEM, every barrier the two-wait sequence,
+ //        no pass has LRZ, a sysmem pass asked by the planner clears the whole target, every GMEM tile is replayed
++//   fbd-off   the caller has set only NATIVE_METAL_FB_FETCH_DRAIN=0
++//   fbd-all   the caller has set only NATIVE_METAL_FB_FETCH_DRAIN=2
++//   fbd-spm   the caller has set only NATIVE_METAL_FB_FETCH_SPM=1
+ // The switches are read once per process, so the states are separate runs.
++//
++// Framebuffer-fetch drain (iceland 0038; lenzhang/UniXNU-xiaomipad8pro Turnip patch 0007, MIT): in an A840 sysmem
++// pass whose second pipeline reads colour attachment 0, the drain (CCU_CLEAN_COLOR, CCU_CLEAN_DEPTH,
++// CACHE_INVALIDATE7, CCU_RESOLVE_CLEAN, CP_WAIT_MEM_WRITES, CP_WAIT_FOR_IDLE, CP_WAIT_FOR_ME) precedes exactly that
++// pipeline's two draws by default, all four draws with NATIVE_METAL_FB_FETCH_DRAIN=2 and none with =0; never in a
++// GMEM pass, a pass without a reading pipeline or on the A830. GRAS_SC_CNTL keeps FLUSH_PER_OVERLAP_AND_OVERWRITE
++// unless NATIVE_METAL_FB_FETCH_SPM=1 (FLUSH_PER_OVERLAP). Every other mode runs it with the default (mode 1).
+ 
+ #include <algorithm>
+ #include <cstdio>
+@@ -942,14 +953,255 @@ void test_gmem_scissor_clip(bool clip_on) {
+     }
+ }
+ 
++// iceland FBF (0038): a 256 x 256 pass into a linear BGRA8 target: BEGIN_PASS, BIND plain, [viewport + scissor],
++// DRAW, BIND B, DRAW, DRAW, BIND plain, DRAW, END_PASS. B reads colour attachment 0 (framebuffer fetch: fs_flags
++// bits 8-15 = the colour mask) when `fetch`, else B is the plain pipeline again.
++std::vector<uint8_t> make_fbf_batch(uint32_t render_mode, bool fetch, bool scissor) {
++    constexpr uint32_t w = 256u, h = 256u;
++    Pipe plain = blend_pipe();
++    Pipe reader = blend_pipe();
++    if (fetch) reader.pl.fs_flags |= (1u << 8);
++    std::vector<NmResourceDescriptor> ress = {
++        make_res(1, NM_RES_TEXTURE_2D, kColorVa, static_cast<uint64_t>(w) * h * 4u, NM_FMT_BGRA8_UNORM, w, h, w * 4u),
++        make_res(2, NM_RES_SHADER_BINARY, kVsVa, 4096),
++        make_res(3, NM_RES_SHADER_BINARY, kFsVa, 4096),
++    };
++    std::vector<uint8_t> payload;
++    auto push = [&](const void *v, size_t n) -> uint32_t {
++        const uint32_t off = static_cast<uint32_t>(payload.size());
++        payload.resize(off + n);
++        std::memcpy(payload.data() + off, v, n);
++        return off;
++    };
++    NmRenderPassBeginPayload rp{};
++    rp.render_mode = render_mode;
++    rp.color_count = 1;
++    rp.sample_count = 1;
++    rp.render_width = w;
++    rp.render_height = h;
++    rp.colors[0].va = kColorVa;
++    rp.colors[0].size_bytes = ress[0].gpu_addr.size_bytes;
++    rp.colors[0].width = w;
++    rp.colors[0].height = h;
++    rp.colors[0].stride_bytes = w * 4u;
++    rp.colors[0].array_pitch_bytes = static_cast<uint64_t>(w) * h * 4u;
++    rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
++    rp.colors[0].layout = NM_LAYOUT_LINEAR;
++    rp.colors[0].load_action = NM_LOAD_ACTION_LOAD;
++    rp.colors[0].store_action = NM_STORE_ACTION_STORE;
++    const uint32_t rp_off = push(&rp, sizeof(rp));
++    auto push_pipe = [&](const Pipe &p, uint32_t *bytes) -> uint32_t {
++        const uint32_t off = push(&p.pl, sizeof(p.pl));
++        push(&p.mrt, sizeof(p.mrt));
++        push(&p.link, sizeof(p.link));
++        push(&p.ext2, sizeof(p.ext2));
++        *bytes = static_cast<uint32_t>(payload.size()) - off;
++        return off;
++    };
++    uint32_t plain_bytes = 0u, reader_bytes = 0u;
++    const uint32_t plain_off = push_pipe(plain, &plain_bytes);
++    const uint32_t reader_off = push_pipe(reader, &reader_bytes);
++    NmViewportScissorPayload vp{};
++    vp.width = static_cast<float>(w);
++    vp.height = static_cast<float>(h);
++    vp.zfar = 1.0f;
++    vp.scissor_w = w;
++    vp.scissor_h = h;
++    vp.viewport_count = 1;
++    vp.guardband_horz = 511;
++    vp.guardband_vert = 511;
++    const uint32_t vp_off = push(&vp, sizeof(vp));
++
++    std::vector<NmCommandRecord> cmds;
++    std::vector<NmRelocEntry> rels;
++    auto base = [](uint16_t opcode) {
++        NmCommandRecord c{};
++        c.opcode = opcode;
++        c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
++        c.pass_id = 1;
++        return c;
++    };
++    {
++        NmCommandRecord c = base(NM_CMD_BEGIN_PASS);
++        c.resource_start = 0;
++        c.resource_count = 1;
++        c.payload_offset = rp_off;
++        c.payload_bytes = sizeof(rp);
++        c.inline_args[0] = 1;
++        c.inline_args[1] = 1;
++        cmds.push_back(c);
++        rels.push_back(NmRelocEntry{0, 0, 0, kColorVa, 2, 0});
++    }
++    auto bind = [&](uint32_t off, uint32_t bytes) {
++        NmCommandRecord c = base(NM_CMD_BIND_RENDER_PIPELINE);
++        c.resource_start = 1;
++        c.resource_count = 2;
++        c.payload_offset = off;
++        c.payload_bytes = bytes;
++        const uint32_t ci = static_cast<uint32_t>(cmds.size());
++        cmds.push_back(c);
++        rels.push_back(NmRelocEntry{ci, 1, 0, kVsVa, 4, 0});
++        rels.push_back(NmRelocEntry{ci, 2, 0, kFsVa, 4, 0});
++    };
++    auto draw = [&]() {
++        NmCommandRecord c = base(NM_CMD_DRAW_PRIMITIVES);
++        c.inline_args[0] = NM_PRIM_TRIANGLE_STRIP;
++        c.inline_args[1] = 0ULL | (4ULL << 32);
++        c.inline_args[2] = 1ULL;
++        cmds.push_back(c);
++    };
++    bind(plain_off, plain_bytes);
++    if (scissor) {
++        NmCommandRecord c = base(NM_CMD_SET_VIEWPORT_SCISSOR);
++        c.payload_offset = vp_off;
++        c.payload_bytes = sizeof(vp);
++        cmds.push_back(c);
++    }
++    draw();
++    bind(reader_off, reader_bytes);
++    draw();
++    draw();
++    bind(plain_off, plain_bytes);
++    draw();
++    {
++        NmCommandRecord c{};
++        c.opcode = NM_CMD_END_PASS;
++        c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
++        c.pass_id = 1;
++        c.inline_args[0] = 1;
++        cmds.push_back(c);
++    }
++    return build_batch(cmds, ress, rels, payload);
++}
++
++// The drain of 0038, packet for packet (IbWriter::emit_a840_sysmem_fb_feedback_drain).
++bool is_fbf_drain_at(const std::vector<Op> &ops, size_t i) {
++    if (i + 7u > ops.size()) return false;
++    const auto ev = [&](size_t k, uint32_t e) { return ops[k].opcode == CP_EVENT_WRITE7 && ops[k].event == e; };
++    return ev(i, CCU_CLEAN_COLOR) && ev(i + 1u, CCU_CLEAN_DEPTH) && ev(i + 2u, CACHE_INVALIDATE7) &&
++           ev(i + 3u, CCU_RESOLVE_CLEAN) && ops[i + 4u].opcode == CP_WAIT_MEM_WRITES &&
++           ops[i + 5u].opcode == CP_WAIT_FOR_IDLE && ops[i + 6u].opcode == CP_WAIT_FOR_ME;
++}
++
++bool is_draw_op(uint32_t opcode) {
++    return opcode == CP_DRAW_INDX_OFFSET || opcode == CP_DRAW_INDIRECT || opcode == CP_DRAW_INDX_INDIRECT ||
++           opcode == CP_DRAW_INDIRECT_MULTI || opcode == CP_DRAW_AUTO;
++}
++
++// iceland FBF (0038). want_mode: the drain mode this run's environment asks for (0 off, 1 reading draws, 2 every draw
++// of a reading pass); spm: NATIVE_METAL_FB_FETCH_SPM=1 is set. For each case: which IB1 draws the drain precedes
++// (a drain counts for the first draw after it; each drain must be followed by a draw before the next drain), the
++// counters, and the A840 sysmem pass's GRAS_SC_CNTL single-prim mode.
++void test_fb_fetch_drain(uint32_t want_mode, bool spm) {
++    constexpr uint32_t kA840 = 0x44050a31u, kA830 = NM_ADRENO830_CHIP_ID;
++    constexpr uint32_t kRegGrasScCntl = 0x8230u; // A8XX GRAS_SC_CNTL (a6xx.xml, variants A8XX-)
++    struct {
++        const char *name;
++        uint32_t chip;
++        uint32_t mode;
++        bool fetch;
++        bool scissor;
++        bool want_sysmem;
++        unsigned drained[3]; // drained draws in modes 0, 1, 2 (of 4)
++    } const cases[] = {
++        {"A840 sysmem fetch pass", kA840, NM_RENDER_MODE_SYSMEM, true, false, true, {0u, 2u, 4u}},
++        {"A840 sysmem fetch scissored", kA840, NM_RENDER_MODE_SYSMEM, true, true, true, {0u, 2u, 4u}},
++        {"A840 sysmem plain pass", kA840, NM_RENDER_MODE_SYSMEM, false, false, true, {0u, 0u, 0u}},
++        {"A840 GMEM fetch pass", kA840, NM_RENDER_MODE_GMEM, true, true, false, {0u, 0u, 0u}},
++        {"A830 sysmem fetch pass", kA830, NM_RENDER_MODE_SYSMEM, true, false, true, {0u, 0u, 0u}},
++    };
++    for (const auto &k : cases) {
++        nm_pm4_a8xx_reset_pass_emit_stats();
++        std::vector<uint32_t> words;
++        const NmEmitStatus st = emit(k.chip, true, make_fbf_batch(k.mode, k.fetch, k.scissor), &words);
++        CHECK(st == NM_EMIT_OK && !words.empty(), "%s: emit rc=%d [%s]", k.name, static_cast<int>(st),
++              nm_pm4_a8xx_last_error_detail());
++        NmPm4PassEmitStats ps{};
++        nm_pm4_a8xx_get_pass_emit_stats(&ps);
++        CHECK(ps.sysmem_emitted == (k.want_sysmem ? 1u : 0u) && ps.gmem_emitted == (k.want_sysmem ? 0u : 1u),
++              "%s: gmem=%llu sysmem=%llu, want %s", k.name, static_cast<unsigned long long>(ps.gmem_emitted),
++              static_cast<unsigned long long>(ps.sysmem_emitted), k.want_sysmem ? "sysmem" : "GMEM");
++        const std::vector<Op> ops = decode_pkt7(words);
++        unsigned drains = 0u, draws = 0u, drained = 0u, orphan = 0u;
++        bool pending = false;
++        for (size_t i = 0; i < ops.size(); ++i) {
++            if (is_fbf_drain_at(ops, i)) {
++                if (pending) ++orphan;
++                pending = true;
++                ++drains;
++                i += 6u;
++                continue;
++            }
++            if (is_draw_op(ops[i].opcode)) {
++                ++draws;
++                if (pending) ++drained;
++                pending = false;
++            }
++        }
++        if (pending) ++orphan;
++        NmPm4A840FbFetchDrainStats fs{};
++        nm_pm4_a8xx_get_a840_fb_fetch_drain(&fs);
++        const unsigned want = k.drained[want_mode];
++        const bool a840_sys = k.chip == kA840 && k.want_sysmem;
++        const uint64_t want_fetch = (a840_sys && k.fetch) ? 2u : 0u;
++        const uint64_t want_passes = (a840_sys && k.fetch) ? 1u : 0u;
++        CHECK(fs.mode == want_mode && fs.spm_overlap == (spm ? 1u : 0u), "%s: mode=%u spm=%u, want mode=%u spm=%u",
++              k.name, fs.mode, fs.spm_overlap, want_mode, spm ? 1u : 0u);
++        CHECK(drained == want && drains == want && orphan == 0u && (!k.want_sysmem || draws == 4u) &&
++                  fs.drained_draws == want && fs.fetch_draws == want_fetch && fs.passes == want_passes,
++              "%s: IB1 draws=%u drains=%u drained draws=%u orphan drains=%u counted drained=%llu fetch=%llu "
++              "passes=%llu; want %u drained, fetch=%llu passes=%llu",
++              k.name, draws, drains, drained, orphan, static_cast<unsigned long long>(fs.drained_draws),
++              static_cast<unsigned long long>(fs.fetch_draws), static_cast<unsigned long long>(fs.passes), want,
++              static_cast<unsigned long long>(want_fetch), static_cast<unsigned long long>(want_passes));
++        if (want_mode == 1u && want == 2u) {
++            // Mode 1: the drains precede exactly the two draws of the reading pipeline (the 2nd and 3rd).
++            unsigned n = 0u, mask = 0u;
++            bool p = false;
++            for (size_t i = 0; i < ops.size(); ++i) {
++                if (is_fbf_drain_at(ops, i)) {
++                    p = true;
++                    i += 6u;
++                    continue;
++                }
++                if (is_draw_op(ops[i].opcode)) {
++                    if (p) mask |= 1u << n;
++                    p = false;
++                    ++n;
++                }
++            }
++            CHECK(mask == 0x6u, "%s: drained draw mask=0x%x, want 0x6 (the reading pipeline's two draws)", k.name,
++                  mask);
++        }
++        uint32_t spm_field = ~0u;
++        if (k.chip == kA840 && k.want_sysmem) {
++            for (const auto &r : reg_writes(words)) {
++                if (r.first == kRegGrasScCntl) spm_field = (r.second & A8XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__MASK) >>
++                                                           A8XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__SHIFT;
++            }
++            const uint32_t want_spm = !k.fetch ? static_cast<uint32_t>(NO_FLUSH)
++                                      : spm   ? static_cast<uint32_t>(FLUSH_PER_OVERLAP)
++                                              : static_cast<uint32_t>(FLUSH_PER_OVERLAP_AND_OVERWRITE);
++            CHECK(spm_field == want_spm, "%s: GRAS_SC_CNTL single_prim_mode=%u, want %u", k.name, spm_field, want_spm);
++        }
++        std::printf("%-30s draws=%u drains=%u drained=%u fbd=%llu fetch_draws=%llu passes=%llu spm=%d\n", k.name, draws,
++                    drains, drained, static_cast<unsigned long long>(fs.drained_draws),
++                    static_cast<unsigned long long>(fs.fetch_draws), static_cast<unsigned long long>(fs.passes),
++                    spm_field == ~0u ? -1 : static_cast<int>(spm_field));
++    }
++}
++
+ } // namespace
+ 
+ int main(int argc, char **argv) {
+-    if (argc < 2 || argc > 3 || (std::strcmp(argv[1], "on") != 0 && std::strcmp(argv[1], "off") != 0 &&
+-                                 std::strcmp(argv[1], "comp-off") != 0 && std::strcmp(argv[1], "lrz-off") != 0 &&
+-                                 std::strcmp(argv[1], "clear-off") != 0 && std::strcmp(argv[1], "clip-off") != 0 &&
+-                                 std::strcmp(argv[1], "fsync-on") != 0 && std::strcmp(argv[1], "fsync-refused") != 0)) {
+-        std::fprintf(stderr, "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused [batch-dir]\n",
++    static const char *const kModes[] = {"on",       "off",          "comp-off", "lrz-off", "clear-off", "clip-off",
++                                         "fsync-on", "fsync-refused", "fbd-off",  "fbd-all", "fbd-spm"};
++    bool known = false;
++    for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
++    if (argc < 2 || argc > 3 || !known) {
++        std::fprintf(stderr,
++                     "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fbd-off|fbd-all|"
++                     "fbd-spm [batch-dir]\n",
+                      argv[0]);
+         return 2;
+     }
+@@ -959,16 +1211,28 @@ int main(int argc, char **argv) {
+     const bool clip_off = std::strcmp(argv[1], "clip-off") == 0;
+     const bool fsync_on = std::strcmp(argv[1], "fsync-on") == 0;
+     const bool fsync_refused = std::strcmp(argv[1], "fsync-refused") == 0;
+-    const bool on = std::strcmp(argv[1], "on") == 0 || lrz_off || clear_off || clip_off || fsync_on || fsync_refused;
++    const bool fbd_off = std::strcmp(argv[1], "fbd-off") == 0;
++    const bool fbd_all = std::strcmp(argv[1], "fbd-all") == 0;
++    const bool fbd_spm = std::strcmp(argv[1], "fbd-spm") == 0;
++    const bool on = std::strcmp(argv[1], "on") == 0 || lrz_off || clear_off || clip_off || fsync_on || fsync_refused ||
++                    fbd_off || fbd_all || fbd_spm;
+     test_pass_mode_rules(on, comp_off, argc == 3 ? argv[2] : nullptr);
+     test_fast_sync(fsync_on);
+     test_lrz((on || comp_off) && !lrz_off);
+     test_clear_area(on || comp_off, (on || comp_off) && !clear_off);
+     test_gmem_scissor_clip((on || comp_off) && !clip_off);
++    const uint32_t fbd_mode = fbd_off ? 0u : fbd_all ? 2u : 1u;
++    test_fb_fetch_drain(fbd_mode, fbd_spm);
+     if (g_fail) {
+         std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
+         return 1;
+     }
++    std::printf("PASS: A840 framebuffer-fetch drain %s: %s%s\n", argv[1],
++                fbd_mode == 0u   ? "no draw is drained (NATIVE_METAL_FB_FETCH_DRAIN=0, the stream before 0038)"
++                : fbd_mode == 2u ? "every draw of an A840 sysmem pass with a reading pipeline is drained"
++                                 : "each A840 sysmem draw of a reading pipeline is drained, no other",
++                fbd_spm ? "; sysmem feedback passes use FLUSH_PER_OVERLAP"
++                        : "; GMEM passes, plain passes and the A830 never; FLUSH_PER_OVERLAP_AND_OVERWRITE kept");
+     std::printf("PASS: GMEM scissor clip %s: %s\n", argv[1],
+                 ((on || comp_off) && !clip_off) ? "a corner-scissored A840 GMEM pass replays fewer tiles"
+                                                 : "every GMEM pass replays every tile");
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 079e4e0..f489880 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -6889,6 +6889,28 @@ nmv2_ios_root_unlocked:
+     });
+     static std::atomic<uint32_t> sPassEmitLogSubmits{0u};
+     auto logPassEmitPeriodic = [self]() {
++        // iceland FBF (patch 0038): the Adreno 840 framebuffer-fetch drain (the method of lenzhang/
++        // UniXNU-xiaomipad8pro's Turnip patch 0007, MIT; see emitter.cpp a840_fb_fetch_drain_mode). Once per process
++        // at the 1st, 8th, 64th, 512th, then every 1024th event, an event being a drained draw in mode 2 and a sysmem
++        // draw whose pipeline reads its attachments otherwise (so mode 0 says what it leaves undrained):
++        //   nmv2-fbfetch-drain mode=<0|1|2> draws=<drained draws> passes=<sysmem reading passes> fetch_draws=<n> spm=<0|1>
++        if (nm_chip_is_gen8(self->_devInfo.chip_id) != 0) {
++            NmPm4A840FbFetchDrainStats fd{};
++            nm_pm4_a8xx_get_a840_fb_fetch_drain(&fd);
++            const uint64_t ev = (fd.mode == 2u) ? fd.drained_draws : fd.fetch_draws;
++            static std::atomic<uint64_t> sFbdLastEvent{0ULL};
++            uint64_t prev = sFbdLastEvent.load(std::memory_order_relaxed);
++            if (ev < prev) {
++                sFbdLastEvent.store(ev, std::memory_order_relaxed);
++            } else if (ev > prev && sFbdLastEvent.compare_exchange_strong(prev, ev, std::memory_order_relaxed)) {
++                auto crossed = [prev, ev](uint64_t mark) -> bool { return prev < mark && ev >= mark; };
++                if (crossed(1ULL) || crossed(8ULL) || crossed(64ULL) || crossed(512ULL) || (ev >> 10) > (prev >> 10)) {
++                    os_log(nm_v2_os_log(), "nmv2-fbfetch-drain mode=%u draws=%llu passes=%llu fetch_draws=%llu spm=%u",
++                           fd.mode, (unsigned long long)fd.drained_draws, (unsigned long long)fd.passes,
++                           (unsigned long long)fd.fetch_draws, fd.spm_overlap);
++                }
++            }
++        }
+         const uint32_t n = sPassEmitLogSubmits.fetch_add(1u, std::memory_order_relaxed) + 1u;
+         if (n == 16u || n == 64u || (n & 255u) == 0u) {
+             NmPm4PassEmitStats ps{};
+@@ -6908,6 +6930,8 @@ nmv2_ios_root_unlocked:
+             const uint64_t a840Ubwc = statsGen8 ? nm_pm4_a8xx_get_a840_ubwc_passes() : 0ULL;
+             const uint64_t a840Comp = statsGen8 ? nm_pm4_a8xx_get_a840_compositor_sysmem() : 0ULL;
+             const uint64_t a840Lrz = statsGen8 ? nm_pm4_a8xx_get_a840_lrz_passes() : 0ULL;
++            NmPm4A840FbFetchDrainStats a840Fbd{};
++            if (statsGen8) nm_pm4_a8xx_get_a840_fb_fetch_drain(&a840Fbd);
+             const uint64_t boTrimN = self->_diagBoTrimEvents.load(std::memory_order_relaxed);
+             const uint64_t boTrimB = self->_diagBoTrimBytes.load(std::memory_order_relaxed);
+             const uint64_t poolRi = self->_diagPoolReinitN.load(std::memory_order_relaxed);
+@@ -6940,7 +6964,7 @@ nmv2_ios_root_unlocked:
+                    "fb_gmem=%llu fb_sysmem=%llu pool_h=%llu pool_m=%llu stage_a=%llu "
+                    "ios_h=%llu ios_ah=%llu ios_m=%llu ios_e=%llu ios_rej=%llu/%llu/%llu/%llu nc_h=%llu nc_m=%llu th=%llu tm=%llu sa=%llu "
+                    "a840_small=%llu a840_fsync=%llu a840_ubwc=%llu a840_comp=%llu a840_lrz=%llu bo_trim_n=%llu bo_trim_b=%llu "
+-                   "pool_ri=%llu pool_ri_b=%llu pool_stale=%llu",
++                   "pool_ri=%llu pool_ri_b=%llu pool_stale=%llu fbd=%llu",
+                    n,
+                    (unsigned long long)ps.gmem_emitted,
+                    (unsigned long long)ps.sysmem_emitted,
+@@ -6973,7 +6997,8 @@ nmv2_ios_root_unlocked:
+                    (unsigned long long)boTrimB,
+                    (unsigned long long)poolRi,
+                    (unsigned long long)poolRiB,
+-                   (unsigned long long)poolStale);
++                   (unsigned long long)poolStale,
++                   (unsigned long long)a840Fbd.drained_draws);
+         }
+     };
+     if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
+-- 
+2.43.0
+

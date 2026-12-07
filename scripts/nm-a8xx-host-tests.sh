@@ -13,7 +13,10 @@
 #                         are unchanged. Patch 0033: scissored passes keep GMEM in every mode; patch 0034: the
 #                         GMEM scissor clip, and with NATIVE_METAL_DISABLE_GMEM_SCISSOR_CLIP=1 (clip-off) none;
 #                         patch 0035: FastSync only with NATIVE_METAL_ENABLE_FAST_SYNC=1 (fsync-on), refused by
-#                         NATIVE_METAL_DISABLE_FAST_SYNC=1 (fsync-refused)
+#                         NATIVE_METAL_DISABLE_FAST_SYNC=1 (fsync-refused); patch 0038: the framebuffer-fetch
+#                         drain before the reading draws of an A840 sysmem pass (every mode), before every draw of
+#                         it with NATIVE_METAL_FB_FETCH_DRAIN=2 (fbd-all), FLUSH_PER_OVERLAP with
+#                         NATIVE_METAL_FB_FETCH_SPM=1 (fbd-spm); =0 (fbd-off) is the next step of nm.yml
 #   air_tag_a / _b        patch 0032: the build tag in the AIR disk cache's key and file header (two tags, real
 #                         air_cache.cpp: different keys, MISMATCH across tags, HIT within one; no tag = no compile)
 # Nothing runs on a GPU. Inputs: ./nm (NativeMetal with the patch series), $RUST, $SDK_PATH. Logs: artifacts/nm.
@@ -55,6 +58,8 @@ NATIVE_METAL_DISABLE_GMEM_SCISSOR_CLIP=1 "$W/a8xx_perf_rules_test" clip-off 2>&1
 NATIVE_METAL_ENABLE_FAST_SYNC=1 "$W/a8xx_perf_rules_test" fsync-on 2>&1 | tee -a "$log"
 NATIVE_METAL_ENABLE_FAST_SYNC=1 NATIVE_METAL_DISABLE_FAST_SYNC=1 "$W/a8xx_perf_rules_test" fsync-refused 2>&1 \
     | tee -a "$log"
+NATIVE_METAL_FB_FETCH_DRAIN=2 "$W/a8xx_perf_rules_test" fbd-all 2>&1 | tee -a "$log"
+NATIVE_METAL_FB_FETCH_SPM=1 "$W/a8xx_perf_rules_test" fbd-spm 2>&1 | tee -a "$log"
 
 # Patch 0032: the build tag in the AIR compiler revision (the disk shader cache's key and file header). air-to-nir's
 # real air_cache.cpp, built twice with two tags: the keys differ, a file written under tag A is refused (MISMATCH)

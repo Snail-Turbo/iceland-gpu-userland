@@ -93,7 +93,7 @@ jobs:
           set -euo pipefail
           git init -q nm && git -C nm fetch -q --depth 1 "$NM_REPO" "$NM_COMMIT" && git -C nm checkout -q FETCH_HEAD
           git -C nm -c user.name=ci -c user.email=ci@invalid am -q "$GITHUB_WORKSPACE"/patches/nativemetal-nm/*.patch
-          git -C nm log --oneline -37
+          git -C nm log --oneline -38
           ux=$(python3 -c "import json;print(json.load(open('pins/inputs.json'))['unixnu']['commit'])")
           git init -q ux && git -C ux fetch -q --depth 1 https://github.com/UniXNU/UniXNU "$ux" \
             && git -C ux checkout -q FETCH_HEAD -- scripts/rust-pac-rewrite.py
@@ -432,6 +432,18 @@ jobs:
         if: ${{ !cancelled() }}
         timeout-minutes: 15
         run: bash scripts/nm-a8xx-host-tests.sh
+
+      - name: A8XX host tests, the framebuffer-fetch drain switched off
+        # Patch 0038: with NATIVE_METAL_FB_FETCH_DRAIN=0 no A840 sysmem draw is drained (the stream before 0038), the
+        # reading draws are still counted. The step above has the built-in default (each reading draw drained), =2
+        # (every draw of a reading pass) and NATIVE_METAL_FB_FETCH_SPM=1. Same binary as the step above.
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        env:
+          NATIVE_METAL_FB_FETCH_DRAIN: 0
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/a8xx-host/a8xx_perf_rules_test" fbd-off 2>&1 | tee -a artifacts/nm/a8xx-host-tests.txt
 
       - name: ObjC host runtime tests, build
         id: objc-build

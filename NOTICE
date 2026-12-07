@@ -143,7 +143,19 @@ LICENSE-BASIS.md.
     license = "MIT").
     Copyright (c) its author (huanmeng) and the NativeMetal contributors. MIT licence (text below).
 
-Changes in patches/nativemetal-nm/0001-0037 are by the iceland project, except patches 0013 and 0036,
+16. lenzhang/UniXNU-xiaomipad8pro (https://github.com/lenzhang/UniXNU-xiaomipad8pro), main at
+    f51637c958803f52154330481d36028d84bba618, file
+    tooling/metal/turnip-a830/mesa/0007-turnip-darwin-sysmem-feedback-flush.patch (added in ed90a049 by
+    Leo Zhang, "a sysmem draw that reads its own attachments waits for the earlier writes"): patch 0038
+    ports its method to the A8XX PM4 emitter of item 1 (in a sysmem pass, before a draw that reads the
+    attachments it renders to: CCU clean colour and depth, UCHE invalidate, blit cache clean, waits for
+    the memory writes, for idle and for the ME; its fbflushall mode as NATIVE_METAL_FB_FETCH_DRAIN=2).
+    The Turnip patch states "MIT, as the files" (Mesa's Turnip sources, item 3); the repository as a
+    whole is GPL-2.0-or-later and nothing else of it is used. The patch is this project's, names the
+    file and commit in its message and in the code, and carries no text of it.
+    Copyright (c) its author (Leo Zhang) and the Mesa contributors. MIT licence (text below).
+
+Changes in patches/nativemetal-nm/0001-0038 are by the iceland project, except patches 0013 and 0036,
 which are the commits of items 5 and 14 by their own authors (patch 0001 imports item 2; patch 0025 ports
 item 6), and are offered
 under the same MIT terms.
