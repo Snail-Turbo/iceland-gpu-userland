@@ -6,7 +6,7 @@ job of `.github/workflows/nm.yml` may be published here. Attribution and the MIT
 ## Why patch series and not vendored trees
 
 The job fetches UniXNU/NativeMetal at its public commit `f884d7ea60213e366d6b3da4d3427ac151b41ad2` and applies
-`patches/nativemetal-nm/0001-0036` with `git am`, and it fetches Mesa at the public commit
+`patches/nativemetal-nm/0001-0037` with `git am`, and it fetches Mesa at the public commit
 `64d51cb791a6b34f1eea277bf64fda9483cee065` (branch `staging/26.3`) and applies `patches/mesa-iceland-nm/0001-0103`
 with `git am`, as this repository already does for Mesa and AdrenoMetal in its other workflows (fixed public commits
 plus patches). This repository therefore carries only the changes, not the 194 upstream NativeMetal files or the Mesa
@@ -16,7 +16,7 @@ under "Mesa register files" below.
 ## The series since 6 Dec 2026 (rebase onto NativeMetal f884d7e, Mesa pin mesa-iceland-nm)
 
 Until 5 Dec 2026 the series was 18 patches (0001-0017 and 0016b) on NativeMetal `b17c4b77bed15a6de105e2e8712ad1bd095e19e8`
-with Mesa `85fda3b36405bcaea8bffc64aa4f2651dc90770d`. It is now 36 patches on `f884d7e` (upstream's merges of its
+with Mesa `85fda3b36405bcaea8bffc64aa4f2651dc90770d`. It is now 37 patches on `f884d7e` (upstream's merges of its
 pull requests 65, 67 and 68 since `b17c4b7`). The same changes carry new numbers:
 
 | Now | Before | What |
@@ -47,6 +47,7 @@ pull requests 65, 67 and 68 since `b17c4b7`). The same changes carry new numbers
 | 0034 | new | every chip: `NATIVE_METAL_DISABLE_GMEM_SCISSOR_CLIP=1` turns NativeMetal's GMEM scissor-union clip off (diagnosis); without it nothing changes (the clip's 16 x 4 alignment and UBWC block widening are Mesa's for the Adreno 840 too); host test mode `clip-off` |
 | 0035 | new | Adreno 840 only: FastSync (0025) is off by default, as upstream; `NATIVE_METAL_ENABLE_FAST_SYNC=1` turns it on, `NATIVE_METAL_DISABLE_FAST_SYNC=1` still wins; host test modes `fsync-on`, `fsync-refused` |
 | 0036 | third-party | every chip: `nm_v2_batch_has_write_to` asks the registry whether two views of a shared buffer slab overlap instead of comparing their roots (Allenwdk_NativeMetal `7f6c569`, its Rust part only, under its author's own From: and Date: lines); its test |
+| 0037 | new | every chip: a texture BO taken back out of the owned BO pool is re-initialised like a fresh BO, Private / Memoryless render targets included (upstream's "R7 Fix 2" skipped the zeroing for them): TILE6_3 and linear BOs zeroed, the CPU's lines of the range cleaned and invalidated (UBWC too), whatever the kernel's OwnedCoherent answer; the method of zus12873/NativeMetal `ddfac71` (`NOTICE` item 15); counters `pool_ri=` `pool_ri_b=` `pool_stale=` at the end of the `nmv2-pass-emit` line (after `bo_trim_b=`) and a low-rate `nmv2-pool-reinit` line; off with `NATIVE_METAL_DISABLE_POOL_REINIT=1` (one process) or the boot-line word `nm-pool-reinit=0` (every process), which is upstream's behaviour; host test `test_prst_pool_reinit_zeroes_recycled_textures` |
 
 Patches 0009-0011 (gen8 descriptors and emitter fixes, the A840 live route, the ObjC A840 path) add only files with an
 SPDX MIT line and change files already in the series or carrying an SPDX MIT line / an MIT crate licence; register and
@@ -82,6 +83,7 @@ The new patches and the Mesa / Turnip facts they follow (named in comments, no t
 | 0034 | `cpp/pm4-a740/src/emitter.cpp`, `cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp` (each SPDX MIT) | ours; Mesa's `freedreno_dev_info.py` / `fd6_layout.c` read as facts (MIT), no text copied |
 | 0035 | `cpp/pm4-a740/src/ib_writer.cpp`, `include/pm4_a740/ib_writer.hpp`, `cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h`, `cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp` (each SPDX MIT) | ours; no third-party text |
 | 0036 | `rust/native-metal-v2-ffi/src/lib.rs`, `rust/metal-plan/src/resource.rs` (NativeMetal, MIT) | Allenwdk_NativeMetal (https://github.com/Allenwdk/NativeMetal) branch `feat/a735-bringup` commit `7f6c56959904b37b8bbd35d2dfce3f6d0ca7c4d9` by allenwdk, a NativeMetal fork under NativeMetal's MIT licence; NOTICE item 14 |
+| 0037 | `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm`, `objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm` (each SPDX MIT) | ours, porting the method of zus12873/NativeMetal (https://github.com/zus12873/NativeMetal) branch `fix/a740-reinit-recycled-owned-textures` commit `ddfac717081bb8f235d9b088409571996f509102` by huanmeng, a NativeMetal fork under NativeMetal's MIT licence (its `.mm` carries the SPDX MIT line, its `Cargo.toml` `license = "MIT"`); its Rust half is already upstream's; no text of it beyond the memset lines upstream already has; NOTICE item 15 |
 
 The number 0012 of the old series was first used on 5 Dec 2026 for a patch that built the bundle without the real-time
 executors. That patch was withdrawn the same day (see ChangeWord below).

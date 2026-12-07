@@ -93,7 +93,7 @@ jobs:
           set -euo pipefail
           git init -q nm && git -C nm fetch -q --depth 1 "$NM_REPO" "$NM_COMMIT" && git -C nm checkout -q FETCH_HEAD
           git -C nm -c user.name=ci -c user.email=ci@invalid am -q "$GITHUB_WORKSPACE"/patches/nativemetal-nm/*.patch
-          git -C nm log --oneline -36
+          git -C nm log --oneline -37
           ux=$(python3 -c "import json;print(json.load(open('pins/inputs.json'))['unixnu']['commit'])")
           git init -q ux && git -C ux fetch -q --depth 1 https://github.com/UniXNU/UniXNU "$ux" \
             && git -C ux checkout -q FETCH_HEAD -- scripts/rust-pac-rewrite.py
@@ -466,6 +466,17 @@ jobs:
           NATIVE_METAL_DISABLE_BO_TRIM: 1
           NMV2_OBJC_TEST_FILTER: test_gbo_memory_pressure
         run: bash scripts/nm-objc-tests.sh run bo-trim-off
+
+      - name: ObjC host runtime tests, the pool re-init switched off
+        # Patch 0037: with NATIVE_METAL_DISABLE_POOL_REINIT=1 a recycled Private render target keeps its previous
+        # owner's bytes (upstream's "R7 Fix 2") and is counted as stale. Only that test runs (the two runs above have
+        # it with the built-in default: every recycled texture BO is zeroed and counted).
+        if: ${{ !cancelled() && steps.objc-build.outcome == 'success' }}
+        timeout-minutes: 5
+        env:
+          NATIVE_METAL_DISABLE_POOL_REINIT: 1
+          NMV2_OBJC_TEST_FILTER: test_prst_pool_reinit
+        run: bash scripts/nm-objc-tests.sh run pool-reinit-off
 
       - name: Upload the bundle and the link record
         if: always()

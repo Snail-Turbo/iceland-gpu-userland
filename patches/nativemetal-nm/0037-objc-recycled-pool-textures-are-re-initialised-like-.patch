@@ -1,0 +1,459 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 06:08:32 +0200
+Subject: [PATCH] objc: recycled pool textures are re-initialised like fresh
+ BOs, render targets included
+
+With NativeMetal drawing WindowServer on the Adreno 840, places where a
+window or a menu used to be stay black or woven, a black bar stays under
+Finder and window outlines stay behind (lanes TRAIL / TRAIL2 / NMUP).
+One cause on our tree: the owned texture BO pool (16 KiB .. 32 MiB,
+1.5 s idle) hands a recycled BO to a new texture with the previous
+owner's contents in it. Upstream's "R7 Fix 2" (NativeMetal f884d7e,
+the pool-hit branches of -newTextureWithDescriptor: for TILE6_3 and of
+-newLinearTextureWithDescriptor:) skips the memset for Private /
+Memoryless render targets because "their render pass clears or
+discards them". WindowServer's layers and backings are such targets;
+a pass that loads them, a partial repaint under a damage scissor or a
+scissored draw then shows the old pixels. The UBWC branch is reset by
+the back end (flag plane 0xFF, pixel area zeroed: upstream already has
+that, the Rust half of the commit below), but it cleans the CPU's lines
+only when the kernel says owned memory is not coherent, and ours says
+it is (query flag 2, iceagx_cc=1) while the GPU's view is not snooped
+(lane NMUP).
+
+Ported method: zus12873/NativeMetal, branch
+fix/a740-reinit-recycled-owned-textures, commit
+ddfac717081bb8f235d9b088409571996f509102 "fix(backend,objc):
+re-initialize recycled owned-pool textures like fresh BOs" by huanmeng
+(MIT, NativeMetal's licence): zero recycled TILE6_3 and linear pool BOs
+on the CPU and mark them CPU-written, matching fresh kernel BOs, and
+clean the whole re-initialised range. Its ObjC hunks were written
+against a tree without the R7 skip; here the same effect is the skip
+turned off. No text of it is carried beyond the memset lines our tree
+already had.
+
+- TILE6_3 (depth / stencil) and linear pool hits: every recycled BO is
+  zeroed, render targets included, then its lines are cleaned and
+  invalidated (dc civac, 64-byte stride, dsb sy, as the back end's
+  arm64_clean_invalidate_dcache_range) and it is marked CPU-written.
+- UBWC pool hits: after the back end's reset, the same clean of the
+  whole BO range, whatever OwnedCoherent says.
+- Cost, CPU only, per pool hit: a memset and a clean of the BO (at
+  most 32 MiB; WindowServer's are mostly well under 2 MiB). Nothing on
+  the GPU. Fresh BOs and the buffer pools are unchanged.
+- Built in and on. Off for one process: NATIVE_METAL_DISABLE_POOL_REINIT=1
+  (exec_env=WindowServer:NATIVE_METAL_DISABLE_POOL_REINIT=1 for
+  WindowServer). Off for every process: the boot word nm-pool-reinit=0
+  (read once from kern.bootargs, whole word, as patch 0029's
+  nm-bo-trim=0). Off is upstream's behaviour exactly (R7 skip, no
+  extra clean).
+- Counters and a low-rate line (the 1st, 8th, 64th, 512th, then every
+  1024th event of a process):
+    nmv2-pool-reinit on=1 n=<re-initialised> ubwc=<of them UBWC> bytes=<total>
+    nmv2-pool-reinit on=0 stale=<RTs handed out unzeroed> stale_b=<bytes>
+  and at the end of the nmv2-pass-emit line, after bo_trim_b=:
+    pool_ri= pool_ri_b= pool_stale=
+Every chip (the pool is not chip code); no PM4, Rust or compiler change.
+
+Host test test_prst_pool_reinit_zeroes_recycled_textures (ObjC runtime
+test): a linear Private colour target (8 px wide: below the UBWC
+minimum), a TILE6_3 Private depth target and a UBWC Private colour
+target, each filled with 0xA5 through the CPU, released into the pool
+and taken again (a pool hit on the same BO): no 0xA5 byte left, three
+re-initialisations counted (one UBWC) with their bytes; with
+NATIVE_METAL_DISABLE_POOL_REINIT=1 the linear and TILE6_3 targets keep
+the 0xA5 bytes and two stale hand-outs are counted, nothing is counted
+as re-initialised. Hooks nm_v2_host_test_pool_reinit_stats and
+nm_v2_host_test_texture_bo_bytes (host test build only). The ObjC parts
+were not compiled on the project PC (no macOS SDK there): the CI job
+does. Not run on a GPU.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../NativeAdrenoMetalV2.mm                    | 158 ++++++++++++++++--
+ .../tests/nmv2_objc_runtime_test.mm           |  94 +++++++++++
+ 2 files changed, 242 insertions(+), 10 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index c9e65fc..079e4e0 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2259,6 +2259,13 @@ static inline BOOL nm_v2_gpu_timestamps_enabled(void) {
+     // iceland GBO: memory-pressure trims of the idle BO pools, and the bytes they took out of the pools.
+     std::atomic<uint64_t> _diagBoTrimEvents;
+     std::atomic<uint64_t> _diagBoTrimBytes;
++    // iceland PRST (0037): recycled texture BOs re-initialised (all, and the UBWC ones), their bytes; with the switch
++    // off, the recycled render targets handed out with their previous owner's contents and their bytes.
++    std::atomic<uint64_t> _diagPoolReinitN;
++    std::atomic<uint64_t> _diagPoolReinitUbwc;
++    std::atomic<uint64_t> _diagPoolReinitBytes;
++    std::atomic<uint64_t> _diagPoolStaleN;
++    std::atomic<uint64_t> _diagPoolStaleBytes;
+     NSMutableArray<NMV2IoSurfaceRoot *> *_idleIoSurfaceLru;
+     NSMutableArray<NMV2IoSurfaceRoot *> *_pendingDestroyIoSurfaceRoots;
+     uint64_t _idleIoSurfaceBytes;
+@@ -2406,6 +2413,7 @@ static inline BOOL nm_v2_gpu_timestamps_enabled(void) {
+ - (uint64_t)_trimExpiredOwnedTexBosAtNs:(uint64_t)nowNs;
+ - (uint64_t)_purgeOwnedBoPoolForFault:(BOOL)faulted;
+ - (void)_respondToMemoryPressure;
++- (void)_notePoolTextureReuseBytes:(uint64_t)bytes ubwc:(BOOL)ubwc reinitialised:(BOOL)reinitialised;
+ - (void)_reclaimGpuMemoryForAllocFailure;
+ - (void)_trackVolatileResource:(id)res;
+ - (void)_untrackVolatileResource:(id)res;
+@@ -2516,6 +2524,49 @@ static bool nm_v2_bo_trim_enabled(void) {
+     }();
+     return enabled;
+ }
++// iceland PRST (patch 0037): a texture BO taken back out of the owned BO pool is re-initialised like a fresh kernel
++// BO, Private / Memoryless render targets included: TILE6_3 and linear BOs are zeroed (upstream's "R7 Fix 2" skipped
++// that for render targets, so a pass that loads, a partial repaint or a scissored draw showed the previous owner's
++// pixels), and the CPU's lines of the re-initialised range (UBWC too) are written back and dropped before the GPU sees
++// the BO, whatever the kernel's OwnedCoherent answer says. Method: zus12873/NativeMetal ddfac71 by huanmeng (MIT),
++// "re-initialize recycled owned-pool textures like fresh BOs". Built in and on. Off for one process with
++// NATIVE_METAL_DISABLE_POOL_REINIT=1 in its environment, off for every process with the word nm-pool-reinit=0 on the
++// boot line (read once, as nm-bo-trim=0); off is upstream's behaviour exactly.
++static bool nm_v2_pool_reinit_enabled(void) {
++    static const bool enabled = []() -> bool {
++        const char *e = getenv("NATIVE_METAL_DISABLE_POOL_REINIT");
++        if (e && e[0] == '1') return false;
++        char args[2048];
++        size_t len = sizeof(args) - 1;
++        if (sysctlbyname("kern.bootargs", args, &len, nullptr, 0) != 0) return true;
++        args[(len < sizeof(args)) ? len : (sizeof(args) - 1)] = '\0';
++        static const char kOffWord[] = "nm-pool-reinit=0";
++        const size_t wordLen = sizeof(kOffWord) - 1;
++        for (const char *w = strstr(args, kOffWord); w; w = strstr(w + 1, kOffWord)) {
++            const bool startsWord = (w == args) || (w[-1] == ' ');
++            const char after = w[wordLen];
++            if (startsWord && (after == '\0' || after == ' ')) return false;
++        }
++        return true;
++    }();
++    return enabled;
++}
++// iceland PRST (0037): write the CPU's cache lines of [ptr, ptr + len) back to memory and drop them (dc civac on a
++// 64-byte stride, then dsb sy), the clean + invalidate backend-xnu-adreno's arm64_clean_invalidate_dcache_range does.
++static inline void nm_v2_pool_reinit_clean_lines(const void *ptr, uint64_t len) {
++#if defined(__aarch64__)
++    if (!ptr || len == 0ULL) return;
++    const uintptr_t start = (uintptr_t)ptr & ~(uintptr_t)63u;
++    const uintptr_t end = (uintptr_t)ptr + (uintptr_t)len;
++    for (uintptr_t a = start; a < end; a += 64u) {
++        __asm__ volatile("dc civac, %0" : : "r"(a) : "memory");
++    }
++    __asm__ volatile("dsb sy" : : : "memory");
++#else
++    (void)ptr;
++    (void)len;
++#endif
++}
+ static constexpr uint64_t kNMV2TransientPoolMaxBoBytes = 4ULL * 1024ULL * 1024ULL;
+ static constexpr NSUInteger kNMV2TransientPoolMaxCount = 256u;
+ static constexpr size_t kNMV2PendingSharedTransientMax = 64u;
+@@ -2685,6 +2736,11 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
+     _diagOwnedPoolMisses.store(0ULL, std::memory_order_relaxed);
+     _diagBoTrimEvents.store(0ULL, std::memory_order_relaxed);
+     _diagBoTrimBytes.store(0ULL, std::memory_order_relaxed);
++    _diagPoolReinitN.store(0ULL, std::memory_order_relaxed);
++    _diagPoolReinitUbwc.store(0ULL, std::memory_order_relaxed);
++    _diagPoolReinitBytes.store(0ULL, std::memory_order_relaxed);
++    _diagPoolStaleN.store(0ULL, std::memory_order_relaxed);
++    _diagPoolStaleBytes.store(0ULL, std::memory_order_relaxed);
+     _idleIoSurfaceLru = [[NSMutableArray alloc] init];
+     _idleIoSurfaceBytes = 0ULL;
+     _pendingDestroyIoSurfaceRoots = [[NSMutableArray alloc] init];
+@@ -2811,6 +2867,35 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
+     [self _scheduleDebouncedMallocRelief];
+ }
+ 
++// iceland PRST (0037): one recycled texture BO handed out of the owned pool. Counted, and logged at a low rate (the
++// 1st, 8th, 64th and 512th, then every 1024th) as
++//   nmv2-pool-reinit on=1 n= ubwc= bytes=     re-initialised (zeroed / UBWC reset, lines cleaned), switch on;
++//   nmv2-pool-reinit on=0 stale= stale_b=     render targets handed out unzeroed, NATIVE_METAL_DISABLE_POOL_REINIT=1
++// and on the nmv2-pass-emit line as pool_ri= pool_ri_b= pool_stale=.
++- (void)_notePoolTextureReuseBytes:(uint64_t)bytes ubwc:(BOOL)ubwc reinitialised:(BOOL)reinitialised {
++    auto lowRate = [](uint64_t c) -> bool {
++        return c == 1ULL || c == 8ULL || c == 64ULL || c == 512ULL || (c & 1023ULL) == 0ULL;
++    };
++    if (nm_v2_pool_reinit_enabled()) {
++        if (!reinitialised) return;
++        const uint64_t n = _diagPoolReinitN.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
++        const uint64_t u = ubwc ? (_diagPoolReinitUbwc.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL)
++                                : _diagPoolReinitUbwc.load(std::memory_order_relaxed);
++        const uint64_t b = _diagPoolReinitBytes.fetch_add(bytes, std::memory_order_relaxed) + bytes;
++        if (lowRate(n)) {
++            os_log(nm_v2_os_log(), "nmv2-pool-reinit on=1 n=%llu ubwc=%llu bytes=%llu",
++                   (unsigned long long)n, (unsigned long long)u, (unsigned long long)b);
++        }
++    } else if (!reinitialised) {
++        const uint64_t s = _diagPoolStaleN.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
++        const uint64_t b = _diagPoolStaleBytes.fetch_add(bytes, std::memory_order_relaxed) + bytes;
++        if (lowRate(s)) {
++            os_log(nm_v2_os_log(), "nmv2-pool-reinit on=0 stale=%llu stale_b=%llu",
++                   (unsigned long long)s, (unsigned long long)b);
++        }
++    }
++}
++
+ - (NMV2TransientBO *)_popTransientBOForKind:(uint16_t)kind alignedBytes:(uint64_t)alignedBytes {
+     if (alignedBytes == 0ULL || alignedBytes > kNMV2TransientPoolMaxBoBytes) return nil;
+     if (_hasPendingSharedTransientBos.load(std::memory_order_acquire)) {
+@@ -6825,6 +6910,9 @@ nmv2_ios_root_unlocked:
+             const uint64_t a840Lrz = statsGen8 ? nm_pm4_a8xx_get_a840_lrz_passes() : 0ULL;
+             const uint64_t boTrimN = self->_diagBoTrimEvents.load(std::memory_order_relaxed);
+             const uint64_t boTrimB = self->_diagBoTrimBytes.load(std::memory_order_relaxed);
++            const uint64_t poolRi = self->_diagPoolReinitN.load(std::memory_order_relaxed);
++            const uint64_t poolRiB = self->_diagPoolReinitBytes.load(std::memory_order_relaxed);
++            const uint64_t poolStale = self->_diagPoolStaleN.load(std::memory_order_relaxed);
+             const uint64_t poolH = self->_diagOwnedPoolHits.load(std::memory_order_relaxed);
+             const uint64_t poolM = self->_diagOwnedPoolMisses.load(std::memory_order_relaxed);
+             const uint64_t stageA = self->_diagStagingBoAllocs.load(std::memory_order_relaxed);
+@@ -6851,7 +6939,8 @@ nmv2_ios_root_unlocked:
+                    "nmv2-pass-emit submits=%u gmem=%llu sysmem=%llu a740_demote=%llu msaa_gmem=%llu "
+                    "fb_gmem=%llu fb_sysmem=%llu pool_h=%llu pool_m=%llu stage_a=%llu "
+                    "ios_h=%llu ios_ah=%llu ios_m=%llu ios_e=%llu ios_rej=%llu/%llu/%llu/%llu nc_h=%llu nc_m=%llu th=%llu tm=%llu sa=%llu "
+-                   "a840_small=%llu a840_fsync=%llu a840_ubwc=%llu a840_comp=%llu a840_lrz=%llu bo_trim_n=%llu bo_trim_b=%llu",
++                   "a840_small=%llu a840_fsync=%llu a840_ubwc=%llu a840_comp=%llu a840_lrz=%llu bo_trim_n=%llu bo_trim_b=%llu "
++                   "pool_ri=%llu pool_ri_b=%llu pool_stale=%llu",
+                    n,
+                    (unsigned long long)ps.gmem_emitted,
+                    (unsigned long long)ps.sysmem_emitted,
+@@ -6881,7 +6970,10 @@ nmv2_ios_root_unlocked:
+                    (unsigned long long)a840Comp,
+                    (unsigned long long)a840Lrz,
+                    (unsigned long long)boTrimN,
+-                   (unsigned long long)boTrimB);
++                   (unsigned long long)boTrimB,
++                   (unsigned long long)poolRi,
++                   (unsigned long long)poolRiB,
++                   (unsigned long long)poolStale);
+         }
+     };
+     if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
+@@ -30212,6 +30304,16 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+                                                 (uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                                 (uint32_t)sampleCount, ubwc.pixel_pitch) == NM_V2_OK) {
+                 gotBo = YES;
++                // iceland PRST (0037): the back end wrote the flag plane (0xFF) and zeroed the pixel area through the
++                // CPU, and cleans those lines only when the kernel says owned memory is not coherent; clean them here
++                // whatever it says (ddfac71 cleans the whole re-initialised range).
++                if (nm_v2_pool_reinit_enabled() && info.cpu_ptr) {
++                    const uint64_t riBytes = (info.size_bytes != 0ULL && info.size_bytes < ubwc.total_bo_bytes)
++                        ? info.size_bytes
++                        : ubwc.total_bo_bytes;
++                    nm_v2_pool_reinit_clean_lines(info.cpu_ptr, riBytes);
++                    [st _notePoolTextureReuseBytes:riBytes ubwc:YES reinitialised:YES];
++                }
+             } else {
+                 nm_v2_resource_destroy(st->_dev, info.token_id, info.token_generation,
+                                        info.token_kind, info.token_flags);
+@@ -30325,17 +30427,23 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+             // R7 Fix 2: Private/Memoryless render targets are cleared or discarded by their render pass
+             // and cannot be CPU-mapped; skip redundant memset(0) + dc cvac on pool hit (keep zeroing
+             // for Shared or non-RT textures so partial uploads / CPU reads never see stale bytes).
+-            const BOOL skipPoolZero =
++            // iceland PRST (0037): not so for a depth / stencil target either (a pass that loads it, or draws under a
++            // scissor, reads what is there): with the pool re-init on (built in) every recycled BO is zeroed and its
++            // lines cleaned, as ddfac71 does; NATIVE_METAL_DISABLE_POOL_REINIT=1 restores the skip above.
++            const BOOL poolReinit = nm_v2_pool_reinit_enabled();
++            const BOOL skipPoolZero = !poolReinit &&
+                 (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless) &&
+                 ((desc.usage & MTLTextureUsageRenderTarget) != 0);
++            const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < tiled.total_bo_bytes)
++                ? info.size_bytes
++                : tiled.total_bo_bytes;
+             if (!skipPoolZero) {
+-                const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < tiled.total_bo_bytes)
+-                    ? info.size_bytes
+-                    : tiled.total_bo_bytes;
+                 memset(info.cpu_ptr, 0, (size_t)zeroBytes);
++                if (poolReinit) nm_v2_pool_reinit_clean_lines(info.cpu_ptr, zeroBytes);
+                 nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+                                                 info.token_kind, info.token_flags);
+             }
++            [st _notePoolTextureReuseBytes:zeroBytes ubwc:NO reinitialised:!skipPoolZero];
+         }
+         if (sampleCount > 1) {
+             const int32_t scRc = nm_v2_resource_set_sample_count(st->_dev, info.token_id, (uint32_t)sampleCount);
+@@ -30521,17 +30629,24 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+     } else if (info.cpu_ptr) {
+         // R7 Fix 2: Skip redundant memset(0) + dc cvac on pool hit for Private/Memoryless render targets
+         // (keep zeroing for Shared and non-RT textures so partial uploads / CPU reads never see stale bytes).
+-        const BOOL skipPoolZero =
++        // iceland PRST (0037): WindowServer's backings and layers are such targets, and a pass that loads them, a
++        // partial repaint or a scissored draw shows the previous owner's pixels (windows / menus that were there).
++        // With the pool re-init on (built in) every recycled BO is zeroed and its lines cleaned, as ddfac71 does;
++        // NATIVE_METAL_DISABLE_POOL_REINIT=1 restores the skip above.
++        const BOOL poolReinit = nm_v2_pool_reinit_enabled();
++        const BOOL skipPoolZero = !poolReinit &&
+             (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless) &&
+             ((desc.usage & MTLTextureUsageRenderTarget) != 0);
++        const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < totalBytes)
++            ? info.size_bytes
++            : totalBytes;
+         if (!skipPoolZero) {
+-            const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < totalBytes)
+-                ? info.size_bytes
+-                : totalBytes;
+             memset(info.cpu_ptr, 0, (size_t)zeroBytes);
++            if (poolReinit) nm_v2_pool_reinit_clean_lines(info.cpu_ptr, zeroBytes);
+             nm_v2_resource_mark_cpu_written(st->_dev, info.token_id, info.token_generation,
+                                             info.token_kind, info.token_flags);
+         }
++        [st _notePoolTextureReuseBytes:zeroBytes ubwc:NO reinitialised:!skipPoolZero];
+     }
+     if (sampleCount > 1) {
+         const int32_t scRc = nm_v2_resource_set_sample_count(st->_dev, info.token_id, (uint32_t)sampleCount);
+@@ -35451,6 +35566,29 @@ extern "C" void nm_v2_host_test_owned_pool_stats(id<MTLDevice> device,
+         }
+     }
+ }
++
++// iceland PRST (0037): the pool re-init counters, and a texture's own BO through the CPU (owned textures only).
++extern "C" void nm_v2_host_test_pool_reinit_stats(id<MTLDevice> device, uint64_t *outN, uint64_t *outUbwc,
++                                                  uint64_t *outBytes, uint64_t *outStale) {
++    NMV2DeviceState *st = nm_v2_state(device);
++    if (!st) return;
++    if (outN) *outN = st->_diagPoolReinitN.load(std::memory_order_relaxed);
++    if (outUbwc) *outUbwc = st->_diagPoolReinitUbwc.load(std::memory_order_relaxed);
++    if (outBytes) *outBytes = st->_diagPoolReinitBytes.load(std::memory_order_relaxed);
++    if (outStale) *outStale = st->_diagPoolStaleN.load(std::memory_order_relaxed);
++}
++
++extern "C" void *nm_v2_host_test_texture_bo_bytes(id<MTLTexture> tex, uint64_t *outLen) {
++    if (outLen) *outLen = 0ULL;
++    if (![(id)tex isKindOfClass:[NMV2Texture class]]) return nullptr;
++    NMV2Texture *t = (NMV2Texture *)tex;
++    if (!t->_res.cpu_ptr || t->_ownedPoolAllocBytes == 0ULL) return nullptr;
++    const uint64_t len = (t->_res.size_bytes != 0ULL && t->_res.size_bytes < t->_ownedPoolAllocBytes)
++        ? t->_res.size_bytes
++        : t->_ownedPoolAllocBytes;
++    if (outLen) *outLen = len;
++    return t->_res.cpu_ptr;
++}
+ #endif
+ 
+ #pragma clang diagnostic pop
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 19a2e06..6f1ba32 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -96,6 +96,9 @@ extern "C" void nm_v2_host_test_owned_pool_stats(id<MTLDevice> device,
+                                                  uint64_t *outMisses,
+                                                  uint64_t *outStageAllocs,
+                                                  uint64_t *outIdleBufCount);
++extern "C" void nm_v2_host_test_pool_reinit_stats(id<MTLDevice> device, uint64_t *outN, uint64_t *outUbwc,
++                                                  uint64_t *outBytes, uint64_t *outStale);
++extern "C" void *nm_v2_host_test_texture_bo_bytes(id<MTLTexture> tex, uint64_t *outLen);
+ extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names(MTLLinkedFunctions *lf,
+                                                                              uint32_t *outMissing,
+                                                                              uint64_t *outHashXor);
+@@ -3320,6 +3323,96 @@ static void test_gbo_memory_pressure_trims_idle_bo_pools(id<MTLDevice> dev) {
+            (unsigned long long)(by3 - by0));
+ }
+ 
++// iceland PRST (patch 0037): a texture BO recycled through the owned pool is handed out like a fresh BO, Private
++// render targets included (port of zus12873/NativeMetal ddfac71's method). Three owned layouts, each with sizes no
++// other test uses: linear (an 8-pixel-wide colour target is below the UBWC minimum width), TILE6_3 (an 8-pixel-wide
++// depth target) and UBWC 4.0 (320x192 BGRA8, UBWC on the A740 and the A840 mock). The first texture's BO is filled
++// with 0xA5 through the CPU and released into the pool; the second texture of the same descriptor must be a pool hit
++// on that BO and hold no 0xA5 byte. With NATIVE_METAL_DISABLE_POOL_REINIT=1 (upstream's "R7 Fix 2"): the linear and
++// TILE6_3 targets keep the 0xA5 bytes and are counted as stale; UBWC is still reset by the back end (upstream), and
++// nothing is counted as re-initialised.
++static void test_prst_pool_reinit_zeroes_recycled_textures(id<MTLDevice> dev) {
++    const char *offEnv = getenv("NATIVE_METAL_DISABLE_POOL_REINIT");
++    const bool reinitOff = (offEnv != nullptr && offEnv[0] == '1');
++    uint64_t n0 = 0, u0 = 0, b0 = 0, s0 = 0;
++    nm_v2_host_test_pool_reinit_stats(dev, &n0, &u0, &b0, &s0);
++    uint64_t expectBytes = 0;
++    // Returns how many bytes of the second texture's BO still hold the first texture's 0xA5 fill.
++    auto recycle = [&](MTLTextureDescriptor *td, uint16_t wantLayout, const char *what) -> uint64_t {
++        void *firstBo = nullptr;
++        uint64_t firstLen = 0;
++        @autoreleasepool {
++            id<MTLTexture> a = [dev newTextureWithDescriptor:td];
++            assert(a != nil);
++            assert(nm_v2_host_test_texture_layout(a) == wantLayout);
++            firstBo = nm_v2_host_test_texture_bo_bytes(a, &firstLen);
++            assert(firstBo != nullptr && firstLen >= 16ULL * 1024ULL);
++            memset(firstBo, 0xA5, (size_t)firstLen);
++            a = nil;
++        }
++        uint64_t h0 = 0, m0 = 0, sa = 0, ib = 0;
++        nm_v2_host_test_owned_pool_stats(dev, &h0, &m0, &sa, &ib);
++        uint64_t stale = 0;
++        @autoreleasepool {
++            id<MTLTexture> b = [dev newTextureWithDescriptor:td];
++            assert(b != nil);
++            assert(nm_v2_host_test_texture_layout(b) == wantLayout);
++            uint64_t h1 = 0, m1 = 0;
++            nm_v2_host_test_owned_pool_stats(dev, &h1, &m1, &sa, &ib);
++            uint64_t len = 0;
++            const uint8_t *p = (const uint8_t *)nm_v2_host_test_texture_bo_bytes(b, &len);
++            if (h1 != h0 + 1 || p != firstBo || len != firstLen) {
++                printf("FAIL: test_prst_pool_reinit %s: not a pool hit on the released BO (hits %llu -> %llu)\n", what,
++                       (unsigned long long)h0, (unsigned long long)h1);
++                assert(false);
++            }
++            for (uint64_t i = 0; i < len; ++i) stale += (p[i] == 0xA5) ? 1u : 0u;
++            expectBytes += len;
++            b = nil;
++        }
++        printf("  %s: %llu of %llu bytes still 0xA5\n", what, (unsigned long long)stale, (unsigned long long)firstLen);
++        return stale;
++    };
++
++    MTLTextureDescriptor *linTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++                                                                                     width:8
++                                                                                    height:1028
++                                                                                 mipmapped:NO];
++    linTd.storageMode = MTLStorageModePrivate;
++    linTd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
++    MTLTextureDescriptor *depthTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
++                                                                                       width:8
++                                                                                      height:1540
++                                                                                   mipmapped:NO];
++    depthTd.storageMode = MTLStorageModePrivate;
++    depthTd.usage = MTLTextureUsageRenderTarget;
++    MTLTextureDescriptor *ubwcTd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++                                                                                      width:320
++                                                                                     height:192
++                                                                                  mipmapped:NO];
++    ubwcTd.storageMode = MTLStorageModePrivate;
++    ubwcTd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
++
++    const uint64_t linStale = recycle(linTd, NM_LAYOUT_LINEAR, "linear Private RT");
++    const uint64_t depthStale = recycle(depthTd, NM_LAYOUT_TILED_6_3, "TILE6_3 Private depth RT");
++    const uint64_t ubwcStale = recycle(ubwcTd, NM_LAYOUT_UBWC_4, "UBWC Private RT");
++    uint64_t n1 = 0, u1 = 0, b1 = 0, s1 = 0;
++    nm_v2_host_test_pool_reinit_stats(dev, &n1, &u1, &b1, &s1);
++    assert(ubwcStale == 0);
++    if (reinitOff) {
++        assert(linStale > 0 && depthStale > 0);
++        assert(n1 == n0 && u1 == u0 && b1 == b0);
++        assert(s1 == s0 + 2);
++    } else {
++        assert(linStale == 0 && depthStale == 0);
++        assert(n1 == n0 + 3 && u1 == u0 + 1 && b1 == b0 + expectBytes);
++        assert(s1 == s0);
++    }
++    printf("PASS: test_prst_pool_reinit_zeroes_recycled_textures (%s: reinit %llu, ubwc %llu, bytes %llu, stale %llu)\n",
++           reinitOff ? "NATIVE_METAL_DISABLE_POOL_REINIT=1" : "built-in", (unsigned long long)(n1 - n0),
++           (unsigned long long)(u1 - u0), (unsigned long long)(b1 - b0), (unsigned long long)(s1 - s0));
++}
++
+ #if !defined(NM_V2_NO_AIR_COMPILER)
+ static void test_r9_air_compiler_idle_teardown(void) {
+     const char *origEnv = getenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS");
+@@ -4786,6 +4879,7 @@ int main() {
+         NMV2_RUN_TEST(test_r5_unload_shader_caches_and_iosurface_lru, dev);
+         NMV2_RUN_TEST(test_r7_single_sample_and_staging_pool, dev);
+         NMV2_RUN_TEST(test_gbo_memory_pressure_trims_idle_bo_pools, dev);
++        NMV2_RUN_TEST(test_prst_pool_reinit_zeroes_recycled_textures, dev);
+ #if !defined(NM_V2_NO_AIR_COMPILER)
+         NMV2_RUN_TEST(test_r9_air_compiler_idle_teardown);
+ #endif
+-- 
+2.43.0
+

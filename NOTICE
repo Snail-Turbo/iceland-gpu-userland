@@ -131,7 +131,19 @@ LICENSE-BASIS.md.
     lines. A fork of item 1 under its MIT licence.
     Copyright (c) its author (allenwdk) and the NativeMetal contributors. MIT licence (text below).
 
-Changes in patches/nativemetal-nm/0001-0036 are by the iceland project, except patches 0013 and 0036,
+15. zus12873/NativeMetal (https://github.com/zus12873/NativeMetal), branch
+    fix/a740-reinit-recycled-owned-textures at commit ddfac717081bb8f235d9b088409571996f509102, by
+    huanmeng ("re-initialize recycled owned-pool textures like fresh BOs"): patch 0037 ports its method to
+    the Objective-C++ front end of item 1 (recycled TILE6_3 and linear pool textures zeroed like fresh
+    BOs, render targets included, the re-initialised range cleaned from the CPU's caches); the commit's
+    Rust half (the UBWC pixel area zeroed with the flag plane) is already in item 1. The patch is this
+    project's, names the commit in its message and in the code, and carries no text of it beyond the
+    memset lines item 1 already has. A fork of item 1 under its MIT licence
+    (objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm: "SPDX-License-Identifier: MIT"; Cargo.toml
+    license = "MIT").
+    Copyright (c) its author (huanmeng) and the NativeMetal contributors. MIT licence (text below).
+
+Changes in patches/nativemetal-nm/0001-0037 are by the iceland project, except patches 0013 and 0036,
 which are the commits of items 5 and 14 by their own authors (patch 0001 imports item 2; patch 0025 ports
 item 6), and are offered
 under the same MIT terms.
