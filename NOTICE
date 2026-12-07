@@ -18,6 +18,9 @@ LICENSE-BASIS.md.
    Copyright (c) UniXNU-Elden contributors (LICENSES/MIT.txt there: "NativeAdreno contributors").
    MIT licence (text below).
 
+   A/B branch nm-a840-mesaup: Mesa is item 3's base commit alone, without the series patches/mesa-iceland-nm/,
+   which this branch does not carry; item 3's series text is kept for the comparison with nm-a840-a740way.
+
 3. Mesa (https://gitlab.freedesktop.org/mesa/mesa), branch staging/26.3 at commit
    64d51cb791a6b34f1eea277bf64fda9483cee065 (26.3.1), fetched by the job at build time, plus the series
    patches/mesa-iceland-nm/ (103 patches; the result is the tree

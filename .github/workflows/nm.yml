@@ -3,7 +3,7 @@ name: NativeMetal A8XX (nm, macOS 27, arm64e)
 # NMPREP P5 (4 Dec), M3b (5 Dec: patches 0009-0011, A8XX host tests), NMRB (6 Dec: NativeMetal f884d7e, the Mesa pin on
 # Mesa's stable line): UniXNU/NativeMetal at a fixed public commit plus this repository's patch series
 # (patches/nativemetal-nm: Elden's MIT A830 gen8 delta and our A840 work), and Mesa staging/26.3 at a fixed public
-# commit plus patches/mesa-iceland-nm (Mesa's own gen8 changes), built into NMAdrenoMetal.bundle for
+# commit, built into NMAdrenoMetal.bundle for
 # arm64e-apple-macos27.0. Its own workflow file, job and concurrency group: the gpu-userland, userland and
 # shader-check workflows are not touched and do not run with it. Nothing here runs the bundle on a GPU; no Apple
 # material is fetched or stored. Licence basis of the NativeMetal-derived material: NOTICE and LICENSE-BASIS.md.
@@ -12,6 +12,10 @@ name: NativeMetal A8XX (nm, macOS 27, arm64e)
 # C++ / ObjC exceptions, no RTTI, direct objc_msgSend calls, -dead_strip at the link); the Rust archive, its PAC import
 # renames and their gate, the trampoline rewrite, the hygiene checks and the 4 KiB signing are as before. The dispatch
 # input rust_lto builds the Rust archive with the LTO its Cargo profile names (off = as before).
+#
+# MESAUP (7 Dec, A/B branch nm-a840-mesaup): Mesa is plain upstream staging/26.3 64d51cb791a6 (it lists the Adreno
+# 840, chip id 0x44050a31) with only NativeMetal's own nm/patches/000*; no patches/mesa-iceland-nm. NativeMetal and
+# its 43 patches are those of nm-a840-a740way 2a9a07c.
 #
 # Cost: one job on a standard macos-26 runner (public repository: free), cap 60 min; a push to nm-a840 or a dispatch
 # starts it, a newer run cancels an older one.
@@ -97,18 +101,16 @@ jobs:
           ux=$(python3 -c "import json;print(json.load(open('pins/inputs.json'))['unixnu']['commit'])")
           git init -q ux && git -C ux fetch -q --depth 1 https://github.com/UniXNU/UniXNU "$ux" \
             && git -C ux checkout -q FETCH_HEAD -- scripts/rust-pac-rewrite.py
-          # Mesa for NativeMetal (pins/inputs.json mesa_nm): the public base commit of Mesa's staging/26.3 plus
-          # patches/mesa-iceland-nm. The series is checked by its SHA-256 before, and the result by its Git tree after.
+          # Mesa for NativeMetal (pins/inputs.json mesa_nm): the public base commit of Mesa's staging/26.3 and no
+          # Mesa series (A/B variant mesaup). The fetched commit is checked by id and by its Git tree.
           pin() { python3 -c "import json,sys;print(json.load(open('pins/inputs.json'))['mesa_nm'][sys.argv[1]])" "$1"; }
           mesa_url=$(pin mirror); mesa_base=$(pin base); mesa_tree=$(pin tree); mesa_pin=$(pin pin)
           # NativeMetal's compiler revision string names the Mesa its generated registers and Mesa patches are made for.
           grep -q "mesa-$mesa_pin" nm/cpp/compiler-shim/src/compiler_shim.cpp \
             || { echo "::error::Mesa pin $mesa_pin is not NativeMetal's"; exit 1; }
-          got=$(cd patches/mesa-iceland-nm && export LC_ALL=C && cat ./*.patch | shasum -a 256 | cut -d' ' -f1)
-          [ "$got" = "$(pin series_sha256)" ] || { echo "::error::patches/mesa-iceland-nm is $got"; exit 1; }
+          [ -z "$(pin series)" ] && [ "$(pin series_patches)" = 0 ] || { echo "::error::mesa_nm names a series"; exit 1; }
           git init -q mesa && git -C mesa fetch -q --depth 1 "$mesa_url" "$mesa_base" && git -C mesa checkout -q FETCH_HEAD
           [ "$(git -C mesa rev-parse HEAD)" = "$mesa_base" ]
-          git -C mesa -c user.name=ci -c user.email=ci@invalid am -q "$GITHUB_WORKSPACE"/patches/mesa-iceland-nm/*.patch
           got=$(git -C mesa rev-parse 'HEAD^{tree}')
           [ "$got" = "$mesa_tree" ] || { echo "::error::Mesa tree is $got, pinned $mesa_tree"; exit 1; }
           echo "Mesa: $mesa_base + $(git -C mesa rev-list --count "$mesa_base"..HEAD) patches = tree $got"

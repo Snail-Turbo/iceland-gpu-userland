@@ -9,7 +9,8 @@ header) changes whenever any of it changes, without a hand-made bump.
 Hashed, in this order, each as "<name>\\n<bytes>\\n":
   NM_COMMIT (NativeMetal's base commit, nm.yml env),
   pins/inputs.json mesa_nm: base, tree, pin, series_sha256 (the Mesa pin),
-  every patches/nativemetal-nm/*.patch and patches/mesa-iceland-nm/*.patch, names sorted bytewise.
+  every patches/nativemetal-nm/*.patch and every patch of the Mesa series mesa_nm names (mesa_nm.series; none when it
+  is empty, as in the A/B variant mesaup), names sorted bytewise.
 Every NativeMetal patch counts, also those that change no compiler file: one stale cache entry costs a wrong picture,
 one extra cold compile costs milliseconds."""
 import hashlib, json, os, re, sys
@@ -29,7 +30,7 @@ pin = json.load(open(os.path.join(root, 'pins', 'inputs.json')))['mesa_nm']
 for k in ('base', 'tree', 'pin', 'series_sha256'):
     part('mesa_nm.' + k, str(pin[k]).encode())
 n = 0
-for d in ('patches/nativemetal-nm', 'patches/mesa-iceland-nm'):
+for d in ['patches/nativemetal-nm'] + ([pin['series']] if pin.get('series') else []):
     names = sorted((x for x in os.listdir(os.path.join(root, d)) if x.endswith('.patch')), key=lambda s: s.encode())
     if not names:
         sys.exit('no patches in ' + d)

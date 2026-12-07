@@ -18,14 +18,14 @@
     "patches": "unixnu/scripts/data/adreno-compiler-inputs.json"
   },
   "mesa_nm": {
-    "note": "the nm job only (NativeMetal): Mesa staging/26.3 at base, plus the series, gives tree; pin is the name of that tree in NativeMetal's revision strings (the commit id this project's branch mesa-iceland-nm had before the patch authors were restored; only SERIES.md differs from it; not on the mirror)",
+    "note": "the nm job only (NativeMetal), A/B variant mesaup: plain upstream Mesa staging/26.3 at base, no Mesa series (patches/mesa-iceland-nm is not applied and not in this branch); tree is the base commit's own tree, checked after the fetch; NativeMetal's own nm/patches/000* go on top as before. pin is the Mesa name NativeMetal's revision strings carry: NativeMetal is unchanged (the same 43 patches), so it still names mesa-iceland-nm 8f28923772f1; the build tag (nm-build-tag.py, hashed over base and tree) ends the AIR compiler revision, so no disk-cache entry of the series build is read by this one",
     "mirror": "https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa",
     "base_ref": "upstream/staging/26.3",
     "base": "64d51cb791a6b34f1eea277bf64fda9483cee065",
-    "series": "patches/mesa-iceland-nm",
-    "series_patches": 103,
-    "series_sha256": "facb726b85287d897fcd4c3a5800c7b7072ea97b3d37f2dbaa6fff0ab539e153",
-    "tree": "e4b224fa378a7fa103e9e35308462ae13344e999",
+    "series": "",
+    "series_patches": 0,
+    "series_sha256": "",
+    "tree": "1b8af801c051ef4564a1d7c95a64aedb39f44678",
     "pin": "8f28923772f1f1909f2c84eb42feb0889d95392d"
   },
   "translator": {

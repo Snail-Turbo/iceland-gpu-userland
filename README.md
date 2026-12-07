@@ -120,6 +120,9 @@ one macOS minute; a changed pin or patch rebuilds Mesa and the translator on Lin
 
 ## NativeMetal A8XX (`nm.yml`, branch `nm-a840`)
 
+A/B branch `nm-a840-mesaup`: as below, but Mesa is plain `staging/26.3` at `64d51cb791a6` without
+`patches/mesa-iceland-nm` (not in this branch).
+
 One macOS job, `nm`, separate from the workflows above: UniXNU/NativeMetal at a fixed public commit plus
 `patches/nativemetal-nm` (Elden's MIT A830 gen8 delta and our A840 work), Mesa's compiler libraries from Mesa's
 `staging/26.3` at a fixed public commit plus `patches/mesa-iceland-nm` (`pins/inputs.json` `mesa_nm`; the series is

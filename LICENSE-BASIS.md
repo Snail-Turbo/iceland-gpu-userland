@@ -117,6 +117,10 @@ executors. That patch was withdrawn the same day (see ChangeWord below).
 
 ## Mesa
 
+A/B branch `nm-a840-mesaup`: the job builds Mesa `staging/26.3` at `64d51cb791a6` with no Mesa series (only
+NativeMetal's own `nm/patches/000*`); `patches/mesa-iceland-nm/` is not in this branch, and the job checks the fetched
+commit's own tree `1b8af801c051ef4564a1d7c95a64aedb39f44678`. The rest of this section describes the series build it is compared with.
+
 - Base: Mesa `staging/26.3` at `64d51cb791a6` (26.3.1), fetched from the mirror `pins/inputs.json` names
   (`mesa_nm`). Mesa's freedreno, ir3, NIR and Turnip code is MIT.
 - `patches/mesa-iceland-nm/0001-0103`: 100 changes taken from Mesa's main branch and merge requests (the gen8 series
