@@ -6,7 +6,7 @@ job of `.github/workflows/nm.yml` may be published here. Attribution and the MIT
 ## Why patch series and not vendored trees
 
 The job fetches UniXNU/NativeMetal at its public commit `f884d7ea60213e366d6b3da4d3427ac151b41ad2` and applies
-`patches/nativemetal-nm/0001-0044` with `git am`, and it fetches Mesa at the public commit
+`patches/nativemetal-nm/0001-0046` with `git am`, and it fetches Mesa at the public commit
 `64d51cb791a6b34f1eea277bf64fda9483cee065` (branch `staging/26.3`) and applies `patches/mesa-iceland-nm/0001-0103`
 with `git am`, as this repository already does for Mesa and AdrenoMetal in its other workflows (fixed public commits
 plus patches). This repository therefore carries only the changes, not the 194 upstream NativeMetal files or the Mesa
@@ -16,7 +16,7 @@ under "Mesa register files" below.
 ## The series since 6 Dec 2026 (rebase onto NativeMetal f884d7e, Mesa pin mesa-iceland-nm)
 
 Until 5 Dec 2026 the series was 18 patches (0001-0017 and 0016b) on NativeMetal `b17c4b77bed15a6de105e2e8712ad1bd095e19e8`
-with Mesa `85fda3b36405bcaea8bffc64aa4f2651dc90770d`. It is now 44 patches on `f884d7e` (upstream's merges of its
+with Mesa `85fda3b36405bcaea8bffc64aa4f2651dc90770d`. It is now 46 patches on `f884d7e` (upstream's merges of its
 pull requests 65, 67 and 68 since `b17c4b7`). The same changes carry new numbers:
 
 | Now | Before | What |
@@ -55,6 +55,8 @@ pull requests 65, 67 and 68 since `b17c4b7`). The same changes carry new numbers
 | 0042 | new | every chip: the CPU time of each commit (import seeds, plan, PM4 emit, kernel submit) is counted per process and logged as `nmv2-commit-time on= commits= mean_us= max_us= over2ms= over8ms=` at the `nmv2-pass-emit` cadence; off with `NATIVE_METAL_DISABLE_COMMIT_TIME=1` (one process) or the boot-line word `nm-commit-time=0` (every process) |
 | 0043 | new | every chip: a split segment's event signals (`-encodeSignalEvent:` between encoders) run through `-_dispatchCompletion:` (the realtime completion executor in WindowServer), FIFO with the command buffers' completion work, as upstream NativeMetal 6a24ac4; counted and logged as `nmv2-signal-fifo on= routed= direct= rt=` at the `nmv2-pass-emit` cadence; off with `NATIVE_METAL_DISABLE_SIGNAL_FIFO=1` (one process) or the boot-line word `nm-signal-fifo=0` (every process); ObjC host test `test_a7w_mid_cb_signal_fifo` |
 | 0044 | new | Adreno 840 only: the shader's immediates are stored to their const registers by the shader preamble (Mesa `ir3_imm_const_to_preamble`, through the new compiler option `imm_consts_via_preamble` of `nm/patches/0005`) instead of a `CP_LOAD_STATE6` `ST6_CONSTANTS` upload, the way Mesa's A840 properties (`load_shader_consts_via_preamble`) load them in Turnip; the disk-cache key carries it; logged once as `nmv2-imm-preamble on=`; off with `NATIVE_METAL_DISABLE_IMM_PREAMBLE=1` (one process) or the boot-line word `nm-imm-preamble=0` (every process) |
+| 0045 | new | Adreno 840 only: WindowServer asks every render pass in sysmem, the shape of upstream's diagnostic switch `NATIVE_METAL_FORCE_SYSMEM=1` (which keeps its meaning in every process) that the tablet run t2sys gave WindowServer through the kernel's `exec_env` word (late swaps 541 -> 184, GPU busy -29 %); framebuffer-fetch passes included (they take 0038's drain); other processes and chips unchanged; logged as `nmv2-force-sysmem on=` at the `nmv2-pass-emit` cadence; off with `NATIVE_METAL_DISABLE_A840_FORCE_SYSMEM=1` (one process) or the boot-line word `nm-force-sysmem=0` (every process); host test `a8xx_perf_rules_test` (scissored UBWC passes asked in sysmem clear their render area) |
+| 0046 | new | Adreno 840 only: FastSync (0025) is built in, as upstream runs it by default since its pull request 69 was merged (47bc915) and as Turnip's `tu6_emit_flushes` waits once on A8XX; logged as `nmv2-fast-sync on= barriers=` at the `nmv2-pass-emit` cadence; off with `NATIVE_METAL_DISABLE_FAST_SYNC=1` (one process, upstream's switch) or the boot-line word `nm-fast-sync=0` (every process); `NATIVE_METAL_ENABLE_FAST_SYNC` (0035) is no longer read; host test modes `fsync-off`, `fsync-refused` |
 
 Patches 0009-0011 (gen8 descriptors and emitter fixes, the A840 live route, the ObjC A840 path) add only files with an
 SPDX MIT line and change files already in the series or carrying an SPDX MIT line / an MIT crate licence; register and
@@ -98,6 +100,8 @@ The new patches and the Mesa / Turnip facts they follow (named in comments, no t
 | 0042 | `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` (SPDX MIT) | ours |
 | 0043 | `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm`, `objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm` (each SPDX MIT) | the change of UniXNU/NativeMetal 6a24ac4 by Jelly10086 (MIT, branch `pr/sheng-mc120-nmv2-coherent-perf`: `dispatch_async(st->_completionQueue, ...)` -> `[st _dispatchCompletion:...]`), with this project's switch, counters and log line; its test case adapted to this tree's runtime test; credited with a Co-Authored-By: line (NOTICE item 19) |
 | 0044 | `cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h`, `cpp/air-to-nir/src/air_to_nir_cabi.cpp`, `cpp/air-to-nir/src/air_cache.cpp`, `cpp/air-to-nir/src/ir3_pipeline.cpp`, `cpp/air-to-nir/tests/test_air_cache_tag.cpp`, `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` (each SPDX MIT); new `nm/patches/0005-ir3-immediates-stored-by-the-preamble-option.patch`, a patch to Mesa's `src/freedreno/ir3/ir3_compiler.h` and `ir3_preamble.c` (Mesa, MIT) | this project's own change; the direction (gen8 immediates in the preamble) as filipnavara/UniXNU asteroids-resync 4b41aac01a and breezecz's A750 b9c9743 (NativeMetal pull request 69), named in the commit message; no code taken from either |
+| 0045 | `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm`, `cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp` (each SPDX MIT) | ours; the default is upstream NativeMetal's own switch `NATIVE_METAL_FORCE_SYSMEM` (f884d7e, item 1) given to WindowServer on the A840; the method of Turnip's sysmem preference (`tu_autotune.cc`, Mesa merge request 37802, as 0024) and of NativeMetal's Adreno 750 rule (upstream pull request 64, as 0027); no third-party text |
+| 0046 | `cpp/pm4-a740/src/ib_writer.cpp`, `src/emitter.cpp`, `include/pm4_a740/ib_writer.hpp`, `cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h`, `cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp`, `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` (each SPDX MIT) | ours; changes the default of the port of `NOTICE` item 6 to upstream's (pull request 69 merged as 47bc915: on unless `NATIVE_METAL_DISABLE_FAST_SYNC`); the gen8 method is Turnip's `tu6_emit_flushes` (Mesa, MIT, item 3); no third-party text |
 
 The number 0012 of the old series was first used on 5 Dec 2026 for a patch that built the bundle without the real-time
 executors. That patch was withdrawn the same day (see ChangeWord below).

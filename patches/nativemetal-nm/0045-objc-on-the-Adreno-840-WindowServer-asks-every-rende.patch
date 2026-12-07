@@ -1,0 +1,142 @@
+From 5bc63561b1dfd3b7ff13e128c41681f45d8aff77 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 01:47:39 +0200
+Subject: [PATCH 45/46] objc: on the Adreno 840 WindowServer asks every render
+ pass in sysmem
+
+Lane I76S (8 Dec). Upstream NativeMetal has a per-process diagnostic
+switch, NATIVE_METAL_FORCE_SYSMEM=1 (renderCommandEncoderWithDescriptor:
+asks every pass in sysmem; f884d7e, MIT). On the tablet the case t2sys
+(7 Dec) gave it to WindowServer only, through the kernel word
+exec_env=WindowServer:NATIVE_METAL_FORCE_SYSMEM=1: every WindowServer
+pass, framebuffer-fetch passes included, ran in sysmem (gmem=0); late
+swaps fell from 541 to 184, GPU busy by 29 %, about 70 fps, no new kind
+of damage and no planner refusal. The install line has no byte left
+for that word, so the same shape becomes a built-in default.
+
+- nm_v2_force_sysmem_decide: NATIVE_METAL_FORCE_SYSMEM=1 keeps its
+  upstream meaning in every process. Otherwise, on the Adreno 840
+  (0x44050a31) in WindowServer only, every render pass is asked in
+  sysmem. Other processes and chips: upstream's choice, unchanged.
+- Off: NATIVE_METAL_DISABLE_A840_FORCE_SYSMEM=1 (one process) or the
+  boot word nm-force-sysmem=0 (every process; kern.bootargs read once,
+  whole word, as nm-rb-drain=0). Off is the build before this patch.
+- Logged on the A840 at the nmv2-pass-emit cadence:
+  nmv2-force-sysmem on=<0|1> (A840 WindowServer default; off: nm-force-sysmem=0)
+- No emitter change. The forced passes take the A840 sysmem paths that
+  are already there: 0030's render-area clears, 0038's drain before
+  each framebuffer-fetch draw, 0039's drains; 0033's GMEM rule for
+  scissored passes and 0041's sysmem-first rule only see passes asked
+  in GMEM, so they no longer see WindowServer's.
+- a8xx_perf_rules_test: scissored UBWC and UBWC + depth passes asked in
+  sysmem clear only their render area (pass_fusion_matrix model 0
+  wrong pixels, 0 halo pixels).
+
+Method: Turnip prefers sysmem where binning does not pay (Mesa
+tu_autotune.cc, merge request 37802, MIT); NativeMetal's Adreno 750
+sysmem rule (upstream pull request 64, MIT); upstream's own switch.
+No code taken; no register value involved.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   |  6 +++
+ .../NativeAdrenoMetalV2.mm                    | 45 ++++++++++++++++---
+ 2 files changed, 44 insertions(+), 7 deletions(-)
+
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index 0cbd3d5..847a001 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -37,6 +37,8 @@
+ // whole target, so a 31 x 29 pass into 64 x 64 targets (nm-gpubench pass_fusion_matrix) leaves the pixels outside
+ // the render area alone; the pass_fusion_matrix count is modelled from the emitted clear rectangle and draw window.
+ // The A830 and the A740 keep the whole-target clear. NATIVE_METAL_DISABLE_A840_SYSMEM_CLEAR_AREA=1 turns it off.
++// Scissored passes asked for in sysmem (WindowServer's every pass on the A840 since iceland 0045), linear or UBWC, with
++// or without depth, clear the render area too.
+ //
+ // GMEM scissor clip (upstream code; iceland 0034): a GMEM pass scissored to a corner replays only the tiles that
+ // touch the scissor on the A840. NATIVE_METAL_DISABLE_GMEM_SCISSOR_CLIP=1 turns the clip off.
+@@ -863,6 +865,10 @@ void test_clear_area(bool rules_on, bool area_on) {
+         {"A840 scissored, GMEM asked", kA840, true, {G, 31, 29, 1, C, false, false, false, 64, 64}, true},
+         {"A840 linear, sysmem asked", kA840, true, {Y, 31, 29, 1, C, false, false, false, 64, 64}, true},
+         {"A840 linear+depth, sysmem asked", kA840, true, {Y, 31, 29, 1, C, false, true, false, 64, 64}, true},
++        // iceland I76S (0045): WindowServer on the A840 asks every pass in sysmem (NATIVE_METAL_FORCE_SYSMEM's
++        // shape), scissored UBWC compositor passes included: they keep the render-area clear of 0030.
++        {"A840 UBWC, sysmem asked", kA840, true, {Y, 31, 29, 1, C, true, false, false, 64, 64}, true},
++        {"A840 UBWC+depth, sysmem asked", kA840, true, {Y, 31, 29, 1, C, true, true, false, 64, 64}, true},
+         {"A840 64x64 full area", kA840, true, {Y, 64, 64, 1, C}, true},
+         {"A830 linear, sysmem asked", kA830, true, {Y, 31, 29, 1, C, false, false, false, 64, 64}, true},
+         {"A740 linear, sysmem asked", kA740, false, {Y, 31, 29, 1, C, false, false, false, 64, 64}, true},
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 1196c92..8216f62 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2599,6 +2599,37 @@ static bool nm_v2_rb_drain_enabled(void) {
+     static const bool enabled = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_RB_DRAIN", "nm-rb-drain=0");
+     return enabled;
+ }
++// iceland I76S (patch 0045): every render pass WindowServer begins on the Adreno 840 is asked for in sysmem, as
++// upstream's own diagnostic switch NATIVE_METAL_FORCE_SYSMEM=1 asks it (renderCommandEncoderWithDescriptor: below;
++// UniXNU/NativeMetal f884d7e, MIT). The planner and the emitter then keep every such pass out of GMEM, framebuffer-fetch
++// passes included (they take the A840 sysmem drain of 0038). Upstream's switch is read per process from its
++// environment; on our tablet the case t2sys (7 Dec) gave it to WindowServer only (kernel word exec_env=WindowServer:
++// NATIVE_METAL_FORCE_SYSMEM=1): late swaps 541 -> 184, GPU busy -29 %, about 70 fps, no new kind of damage. This makes
++// that shape the built-in default for the same process on the same chip. The method is Turnip's preference for sysmem
++// where binning does not pay (Mesa src/freedreno/vulkan/tu_autotune.cc, merge request 37802, MIT) and NativeMetal's
++// Adreno 750 sysmem rule (upstream pull request 64, MIT); without hardware VSC tile-visibility culling our GMEM path
++// replays every draw in every tile. Other processes and other chips keep upstream's choice (GMEM asked, the planner's
++// and the emitter's rules decide). NATIVE_METAL_FORCE_SYSMEM=1 keeps its upstream meaning in every process. The
++// default is off for one process with NATIVE_METAL_DISABLE_A840_FORCE_SYSMEM=1, for every process with the boot word
++// nm-force-sysmem=0 (both give the build before 0045 exactly). Pure decision, kept apart for the host reader test.
++static BOOL nm_v2_force_sysmem_decide(uint32_t chip_id, const char *prog) {
++    const char *env = getenv("NATIVE_METAL_FORCE_SYSMEM");
++    if (env != nullptr && env[0] == '1') return YES;
++    if (chip_id != NM_ADRENO840_CHIP_ID) return NO;
++    if (prog == nullptr || strcmp(prog, "WindowServer") != 0) return NO;
++    return nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_A840_FORCE_SYSMEM", "nm-force-sysmem=0") ? YES : NO;
++}
++// Read once per process, after the device has set the chip (every caller holds a device). 1: this process's render
++// passes are asked for in sysmem; logged at the nmv2-pass-emit cadence on the A840 as
++//   nmv2-force-sysmem on=<0|1> (A840 WindowServer default; off: nm-force-sysmem=0)
++static BOOL nm_v2_force_sysmem(void) {
++    static BOOL sForceSysmem = NO;
++    static dispatch_once_t sForceSysmemOnce;
++    dispatch_once(&sForceSysmemOnce, ^{
++        sForceSysmem = nm_v2_force_sysmem_decide(nm_v2_desc_chip(), getprogname());
++    });
++    return sForceSysmem;
++}
+ // iceland A740ALIGN (patch 0043): the event signals of a split segment (-encodeSignalEvent: in the middle of a
+ // command buffer) go to the queue's completion executor (-_dispatchCompletion:), as upstream NativeMetal 6a24ac4
+ // (Jelly10086, "route mid-CB async event signals through _dispatchCompletion for FIFO ordering", MIT) does. Before,
+@@ -7140,6 +7171,11 @@ nmv2_ios_root_unlocked:
+                    (unsigned long long)g_nmv2SignalFifoRouted.load(std::memory_order_relaxed),
+                    (unsigned long long)g_nmv2SignalFifoDirect.load(std::memory_order_relaxed),
+                    g_nmv2SignalFifoRt.load(std::memory_order_relaxed));
++            // iceland I76S (0045): whether this process's render passes are asked for in sysmem (A840 only).
++            if (self->_devInfo.chip_id == NM_ADRENO840_CHIP_ID) {
++                os_log(nm_v2_os_log(), "nmv2-force-sysmem on=%u (A840 WindowServer default; off: nm-force-sysmem=0)",
++                       nm_v2_force_sysmem() ? 1u : 0u);
++            }
+         }
+     };
+     if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
+@@ -21578,13 +21614,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     // Rust metal-plan safely auto-downgrades individual passes to SYSMEM ONLY when genuinely
+     // ineligible (real self-feedback loop, unpadded external IOSurface, or missing approval).
+     // Diagnostic override: NATIVE_METAL_FORCE_SYSMEM=1.
+-    static BOOL sForceSysmem = NO;
+-    static dispatch_once_t sForceSysmemOnce;
+-    dispatch_once(&sForceSysmemOnce, ^{
+-        const char *env = getenv("NATIVE_METAL_FORCE_SYSMEM");
+-        sForceSysmem = (env != nullptr && env[0] == '1');
+-    });
+-    rp.render_mode = sForceSysmem ? NM_RENDER_MODE_SYSMEM : NM_RENDER_MODE_GMEM;
++    // iceland I76S (0045): also the A840 WindowServer default, see nm_v2_force_sysmem_decide.
++    rp.render_mode = nm_v2_force_sysmem() ? NM_RENDER_MODE_SYSMEM : NM_RENDER_MODE_GMEM;
+     rp.sample_count = 1;
+     uint32_t passSampleCount = 0;
+     uint32_t passApiSampleCount = 0;
+-- 
+2.43.0
+

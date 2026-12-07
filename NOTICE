@@ -61,7 +61,8 @@ LICENSE-BASIS.md.
    cpp/pm4-a740/src/ib_writer.cpp and include/pm4_a740/ib_writer.hpp (per-domain dirty tracking, cleans
    and invalidates behind one wait), written there for the Adreno 750. Patch 0025 ports it to the
    Adreno 840; it is this project's port, not that commit, and names its origin in its message and in
-   the code. Both files carry "SPDX-License-Identifier: MIT".
+   the code. Both files carry "SPDX-License-Identifier: MIT". Patch 0046 makes the port the A840
+   default, as upstream runs pull request 69 since its merge (47bc915, 7 Dec 2026); it adds no text of it.
    Copyright (c) its author (breezecz) and the NativeMetal contributors. MIT licence (text below).
    Patches 0024 and 0025 also follow Mesa's Turnip driver (item 3; tu_autotune.cc, Mesa merge requests
    12128 by Danylo Piliaiev and 37802 by Dhruv Mark Collins: a render pass with fewer than 5 draws stays
@@ -186,7 +187,7 @@ LICENSE-BASIS.md.
     line. MIT licence (objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm: "SPDX-License-Identifier: MIT").
     Copyright (c) its author (Jelly10086) and the NativeMetal contributors. MIT licence (text below).
 
-Changes in patches/nativemetal-nm/0001-0044 are by the iceland project, except patches 0013 and 0036,
+Changes in patches/nativemetal-nm/0001-0046 are by the iceland project, except patches 0013 and 0036,
 which are the commits of items 5 and 14 by their own authors (patch 0001 imports item 2; patch 0025 ports
 item 6), and are offered
 under the same MIT terms.
