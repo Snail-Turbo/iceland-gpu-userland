@@ -93,7 +93,7 @@ jobs:
           set -euo pipefail
           git init -q nm && git -C nm fetch -q --depth 1 "$NM_REPO" "$NM_COMMIT" && git -C nm checkout -q FETCH_HEAD
           git -C nm -c user.name=ci -c user.email=ci@invalid am -q "$GITHUB_WORKSPACE"/patches/nativemetal-nm/*.patch
-          git -C nm log --oneline -38
+          git -C nm log --oneline -40
           ux=$(python3 -c "import json;print(json.load(open('pins/inputs.json'))['unixnu']['commit'])")
           git init -q ux && git -C ux fetch -q --depth 1 https://github.com/UniXNU/UniXNU "$ux" \
             && git -C ux checkout -q FETCH_HEAD -- scripts/rust-pac-rewrite.py
@@ -489,6 +489,28 @@ jobs:
           NATIVE_METAL_DISABLE_POOL_REINIT: 1
           NMV2_OBJC_TEST_FILTER: test_prst_pool_reinit
         run: bash scripts/nm-objc-tests.sh run pool-reinit-off
+
+      - name: ObjC host runtime tests, the A840 render-barrier drain switched off
+        # Patch 0039: with NATIVE_METAL_DISABLE_RB_DRAIN=1 an A840 fragment -> fragment render-target barrier stays
+        # upstream's framebuffer-fetch-only barrier; the barriers are still counted. Only that test runs, on the A840
+        # mock (the two runs above have it with the built-in default).
+        if: ${{ !cancelled() && steps.objc-build.outcome == 'success' }}
+        timeout-minutes: 5
+        env:
+          NM_V2_MOCK_DEVICE: a840
+          NATIVE_METAL_DISABLE_RB_DRAIN: 1
+          NMV2_OBJC_TEST_FILTER: test_nmx_rb_drain
+        run: bash scripts/nm-objc-tests.sh run rb-drain-off
+
+      - name: ObjC host runtime tests, the buffer-write seal switched off
+        # Patch 0040: with NATIVE_METAL_DISABLE_SEAL_WRITES=1 a render pass after GPU buffer writes is not sealed and
+        # residency sets are applied when declared (upstream); nothing is counted. Only that test runs.
+        if: ${{ !cancelled() && steps.objc-build.outcome == 'success' }}
+        timeout-minutes: 5
+        env:
+          NATIVE_METAL_DISABLE_SEAL_WRITES: 1
+          NMV2_OBJC_TEST_FILTER: test_nmx_seal_writes
+        run: bash scripts/nm-objc-tests.sh run seal-writes-off
 
       - name: Upload the bundle and the link record
         if: always()

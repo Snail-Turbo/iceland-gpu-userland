@@ -128,7 +128,12 @@ LICENSE-BASIS.md.
     7f6c56959904b37b8bbd35d2dfce3f6d0ca7c4d9, by allenwdk: its Rust part (nm_v2_batch_has_write_to in
     rust/native-metal-v2-ffi/src/lib.rs with its test, ResourceRegistry::get_any_by_id in
     rust/metal-plan/src/resource.rs) is patch 0036, unchanged, under its author's own From: and Date:
-    lines. A fork of item 1 under its MIT licence.
+    lines. Patch 0040 adapts the commit's Objective-C++ part (objc/NativeAdrenoMetalV2/
+    NativeAdrenoMetalV2.mm: GPU buffer writes sealed before a later render pass, the wait before
+    submit-time UBO copies, residency-set leases applied at commit) to this project's tree; it names
+    the commit in its message and in the code and credits allenwdk with a Co-Authored-By: line; the
+    commit's Apple3 / XR10 answers and its air-to-nir change are not used. A fork of item 1 under its
+    MIT licence.
     Copyright (c) its author (allenwdk) and the NativeMetal contributors. MIT licence (text below).
 
 15. zus12873/NativeMetal (https://github.com/zus12873/NativeMetal), branch
@@ -155,7 +160,18 @@ LICENSE-BASIS.md.
     file and commit in its message and in the code, and carries no text of it.
     Copyright (c) its author (Leo Zhang) and the Mesa contributors. MIT licence (text below).
 
-Changes in patches/nativemetal-nm/0001-0038 are by the iceland project, except patches 0013 and 0036,
+17. lenzhang/UniXNU-xiaomipad8pro (https://github.com/lenzhang/UniXNU-xiaomipad8pro), main at
+    f51637c958803f52154330481d36028d84bba618, file
+    tooling/metal/turnip-a830/frontend/0002-frontend-render-barrier-policy.patch (added in ed90a049 by
+    Leo Zhang, "frontend 0002: the barrier switch"): patch 0039 ports its method, the policy that keeps
+    every render-pass memory barrier in panel-sized IOSurface passes, to the Objective-C++ front end of
+    item 1 (on the Adreno 840 every render-encoder barrier is a full drain). The frontend directory's
+    LICENSE is MIT ("Copyright (c) 2026 NativeMetal contributors") and the patch states "MIT, as the
+    file"; the repository as a whole is GPL-2.0-or-later and nothing else of it is used. The patch is
+    this project's, names the file and commit in its message and in the code, and carries no text of it.
+    Copyright (c) its author (Leo Zhang) and the NativeMetal contributors. MIT licence (text below).
+
+Changes in patches/nativemetal-nm/0001-0040 are by the iceland project, except patches 0013 and 0036,
 which are the commits of items 5 and 14 by their own authors (patch 0001 imports item 2; patch 0025 ports
 item 6), and are offered
 under the same MIT terms.

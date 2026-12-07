@@ -8,7 +8,9 @@
 #   nm-objc-tests.sh run <label>  run it; NM_V2_MOCK_DEVICE (if set) selects the mock's device answers,
 #                                 NMV2_OBJC_TEST_FILTER (if set) the tests whose name contains it, and
 #                                 NATIVE_METAL_DISABLE_BO_TRIM=1 the off side of the memory-pressure test (patch 0029),
-#                                 NATIVE_METAL_DISABLE_POOL_REINIT=1 the off side of the pool re-init test (patch 0037)
+#                                 NATIVE_METAL_DISABLE_POOL_REINIT=1 the off side of the pool re-init test (patch 0037),
+#                                 NATIVE_METAL_DISABLE_RB_DRAIN=1 the off side of the A840 barrier drain test (0039),
+#                                 NATIVE_METAL_DISABLE_SEAL_WRITES=1 the off side of the buffer-write seal test (0040)
 #
 # Inputs: ./nm (NativeMetal with the patch series), $RUST, $SDK_PATH (scripts/select-xcode.sh). Logs: artifacts/nm.
 set -euo pipefail

@@ -1,0 +1,448 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 10:49:09 +0200
+Subject: [PATCH 40/40] objc: GPU buffer writes are sealed before later render
+ passes, residency-set leases applied at commit
+
+With NativeMetal drawing WindowServer on the Adreno 840, closed menus
+leave patches behind, window moves leave dark trails and a black bar
+stays under Finder. SURV7's lead 6: the fork Allenwdk_NativeMetal fixed
+desktop icons and widgets drawn wrong on its Adreno 732 with three
+changes, one of which (the slab sub-range check) is our 0036. This is
+the second: command-buffer bookkeeping our tree still lacks.
+
+1. A render pass begun after GPU buffer writes in the same open batch
+   (blit fills / copies into buffers, a dispatch writing a bound
+   buffer, writable useResource, a writable graphics bindless buffer)
+   seals those writes into an earlier segment first. Without it a UBO
+   bound inside the pass that reads such a buffer at an unaligned
+   offset fails with NM_EMIT_ERR_INVALID_ALIGNMENT ("written in THIS
+   SAME batch": its bytes cannot be read on the CPU yet), the draw is
+   dropped and the command buffer carries an error; sealed, the UBO
+   takes the submit-time staging (NMV2DeferredUboCopy).
+2. A segment whose next segment (or the command buffer's tail) copies
+   UBO slices on the CPU at submit time waits for its own fence before
+   that copy, instead of being left in flight.
+3. -useResidencySet: on a command buffer records the set; at commit the
+   command buffer's and the queue's sets are applied to the open batch
+   and to every sealed segment. Before, the leases went only to the
+   batch and segments that existed when the set was declared (later
+   splits had none), and every buffer of the set was marked GPU-written
+   in the open batch while it was still encoded (case 1's failure for
+   any buffer in a set).
+
+Ported: Allenwdk_NativeMetal (https://github.com/Allenwdk/NativeMetal),
+branch feat/a735-bringup, commit
+7f6c56959904b37b8bbd35d2dfce3f6d0ca7c4d9 "fix(render): resolve
+icon/widget slab aliasing, SSBO write reflection, and residency leases"
+by allenwdk, a NativeMetal fork under NativeMetal's MIT licence: its
+NativeAdrenoMetalV2.mm hunks for the seal flag, the seal before a
+render pass, the next-segment wait and the deferred residency leases,
+adapted to our tree (our -useResidencySet: body is kept as
+-_useResidencySetNow:, the compute dispatch reads our cached bindings).
+Left out: its Apple3 / XR10 capability answers (Adreno 732), its
+air-to-nir write-flag pruning (a compiler change, perf only), its
+longer error message and its write-source diagnostics byte.
+
+- Every chip (command-buffer bookkeeping). Built in and on. Off for one
+  process: NATIVE_METAL_DISABLE_SEAL_WRITES=1 (exec_env=WindowServer:
+  NATIVE_METAL_DISABLE_SEAL_WRITES=1 for WindowServer). Off for every
+  process: the boot word nm-seal-writes=0 (kern.bootargs, read once,
+  whole word). Off is upstream's behaviour exactly (the flag is still
+  kept, nothing reads it).
+- Cost: one more segment (submit) per render pass that follows GPU
+  buffer writes in the same batch, and a fence wait before submit-time
+  UBO copies.
+- Counted, and logged at the 1st, 8th, 64th, 512th, then every 1024th
+  event of a process:
+    nmv2-seal-writes seals=<passes sealed> ubo_waits=<segment waits> rs_commit=<sets applied at commit>
+No PM4, Rust or compiler change.
+
+Host test test_nmx_seal_writes_before_render_pass (ObjC runtime test): a
+command buffer declares a residency set twice, fills a buffer on the GPU
+and begins a render pass: one seal and one set applied at commit are
+counted, the command buffer completes; with
+NATIVE_METAL_DISABLE_SEAL_WRITES=1 nothing is counted. Hook
+nm_v2_host_test_seal_writes_stats (host test build only). The switch
+and the wait rule were compiled out of the .mm and run on the project
+PC (g++ / clang++ -Werror, ASan / UBSan); the ObjC parts were not
+compiled there (no macOS SDK): the CI job does. Not run on a GPU.
+
+Co-Authored-By: allenwdk <15620209105@163.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../NativeAdrenoMetalV2.mm                    | 140 +++++++++++++++++-
+ .../tests/nmv2_objc_runtime_test.mm           |  53 +++++++
+ 2 files changed, 188 insertions(+), 5 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index f0e1a1c..96225d3 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2608,6 +2608,40 @@ static inline uint32_t nm_v2_render_barrier_flush_arg(bool fbFetchOnly, bool dra
+ // render-target ones (drained when on, framebuffer-fetch only when off).
+ static std::atomic<uint64_t> g_nmv2RbBarriers{0ULL};
+ static std::atomic<uint64_t> g_nmv2RbRtBarriers{0ULL};
++// iceland NMX (patch 0040): GPU buffer writes are sealed before later render passes, the next segment's submit-time
++// UBO copies wait for the segment before it, and residency-set leases are applied at commit to every segment of the
++// command buffer. Method: Allenwdk_NativeMetal 7f6c569 by allenwdk (MIT, a NativeMetal fork), "Defer residency-set
++// leases to command-buffer commit and seal GPU buffer writes (blit, compute, graphics bindless, and useResource)
++// before subsequent render passes". Every chip (command-buffer bookkeeping, not chip code). Built in and on; off for
++// one process with NATIVE_METAL_DISABLE_SEAL_WRITES=1, off for every process with the boot word nm-seal-writes=0
++// (upstream's behaviour: leases applied when declared, no seal, no wait).
++static bool nm_v2_seal_writes_enabled(void) {
++    static const bool enabled = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_SEAL_WRITES", "nm-seal-writes=0");
++    return enabled;
++}
++// 0040: whether a segment's submit waits for its fence because the segment after it (or the command buffer's tail)
++// copies UBO slices on the CPU at submit time (they may read what this segment's GPU work writes).
++static inline bool nm_v2_seal_wait_before_next(bool on, bool nextHasDeferredUbo) {
++    return on && nextHasDeferredUbo;
++}
++// 0040's counters (per process): render passes that sealed the GPU buffer writes before them, segment waits for the
++// next segment's UBO copies, residency sets applied at commit. Logged at the 1st, 8th, 64th, 512th, then every 1024th
++// event of a process as
++//   nmv2-seal-writes seals=<n> ubo_waits=<n> rs_commit=<n>
++static std::atomic<uint64_t> g_nmv2SealPasses{0ULL};
++static std::atomic<uint64_t> g_nmv2SealUboWaits{0ULL};
++static std::atomic<uint64_t> g_nmv2SealRsCommit{0ULL};
++static void nm_v2_seal_note(std::atomic<uint64_t> &counter) {
++    counter.fetch_add(1ULL, std::memory_order_relaxed);
++    static std::atomic<uint64_t> sEvents{0ULL};
++    const uint64_t e = sEvents.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
++    if (e == 1ULL || e == 8ULL || e == 64ULL || e == 512ULL || (e & 1023ULL) == 0ULL) {
++        os_log(nm_v2_os_log(), "nmv2-seal-writes seals=%llu ubo_waits=%llu rs_commit=%llu",
++               (unsigned long long)g_nmv2SealPasses.load(std::memory_order_relaxed),
++               (unsigned long long)g_nmv2SealUboWaits.load(std::memory_order_relaxed),
++               (unsigned long long)g_nmv2SealRsCommit.load(std::memory_order_relaxed));
++    }
++}
+ static constexpr uint64_t kNMV2TransientPoolMaxBoBytes = 4ULL * 1024ULL * 1024ULL;
+ static constexpr NSUInteger kNMV2TransientPoolMaxCount = 256u;
+ static constexpr size_t kNMV2PendingSharedTransientMax = 64u;
+@@ -9638,6 +9672,7 @@ struct NMV2RenderSlotTable {
+     NSMutableArray<NMV2PendingPresent *> *_presentedDrawables;
+     NSMutableArray<NMV2PendingEventOp *> *_pendingEventWaits;
+     NSMutableArray<NMV2PendingEventOp *> *_pendingEventSignals;
++    NSMutableArray<NMV2ResidencySet *> *_residencySets;
+     NSMutableArray<NMV2CmdSegment *> *_segments;
+     NSMutableArray<NMV2ShadowSyncEntry *> *_curBatchShadowSyncs; // #510: explicit shadow entries for unsealed batch
+     std::vector<NMV2DirectAccessRecord> _curBatchDirectAccesses; // #510 P1 #4/#5: direct accesses for unsealed batch
+@@ -9693,6 +9728,7 @@ struct NMV2RenderSlotTable {
+     BOOL _finished;
+     BOOL _countedDeferredPresent;
+     BOOL _hasGpuCommands;
++    BOOL _curBatchHasGpuBufferWrite;
+     BOOL _hasEventWaits;
+     BOOL _retainedReferences;
+     uint32_t _diagDrawCount;
+@@ -9752,6 +9788,8 @@ struct NMV2RenderSlotTable {
+                                      outOffset:(uint64_t *)outOffset;
+ - (void)_executeCommitOnSubmitQueue;
+ - (void)_runCommitTimeUboCopies;
++- (void)_applyResidencySetsBeforeCommit:(NSArray<NMV2ResidencySet *> *)queueSets;
++- (void)_useResidencySetNow:(NMV2ResidencySet *)rs;
+ - (void)_nmGpuTsBegin;
+ - (void)_nmGpuTsEnd;
+ - (void)_completeWithWaitCode:(int32_t)wrc
+@@ -18487,9 +18525,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
+     NMV2_LOCK(self) {
+         if (_residencySets.count > 0) queueSets = [_residencySets copy];
+     }
+-    for (NMV2ResidencySet *rs in queueSets) {
+-        [cb useResidencySet:rs];
+-    }
++    [cb _applyResidencySetsBeforeCommit:queueSets];
+     // #510 P1 #6: Register committed shadow write counts BEFORE returning from `commit`
+     // (and outside `_queueCond` to maintain strict lock hierarchy!).
+     [cb _registerCommittedShadowWritesIfNeeded];
+@@ -18798,9 +18834,48 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
+     (void)group; (void)dashboard; (void)values; (void)indices; (void)count;
+ }
+ - (void)encodeConditionalAbortEvent:(id<MTLEvent>)event { (void)event; }
++// iceland NMX (0040, Allenwdk_NativeMetal 7f6c569, MIT): residency-set leases are applied at commit, to the open
++// batch and to every sealed segment, so segments split off after -useResidencySet: get them too, and declaring a set
++// does not mark its buffers GPU-written in the open batch while it is encoded (a UBO read from such a buffer inside a
++// render pass then failed as "written in THIS SAME batch"). `queueSets` are the queue's sets; the command buffer's own
++// are taken here. With nm-seal-writes=0 the queue's sets are applied as before and -useResidencySet: applies at once.
++- (void)_applyResidencySetsBeforeCommit:(NSArray<NMV2ResidencySet *> *)queueSets {
++    if (!nm_v2_seal_writes_enabled()) {
++        for (NMV2ResidencySet *rs in queueSets) [self _useResidencySetNow:rs];
++        return;
++    }
++    NSMutableArray<NMV2ResidencySet *> *sets = nil;
++    NMV2_LOCK(self) {
++        if (_residencySets.count > 0) {
++            sets = _residencySets;
++            _residencySets = nil;
++        }
++    }
++    for (NMV2ResidencySet *rs in queueSets) {
++        if (!rs) continue;
++        if (!sets) sets = [[NSMutableArray alloc] init];
++        if ([sets indexOfObjectIdenticalTo:rs] == NSNotFound) [sets addObject:rs];
++    }
++    for (NMV2ResidencySet *rs in sets) {
++        [self _useResidencySetNow:rs];
++        nm_v2_seal_note(g_nmv2SealRsCommit);
++    }
++}
+ - (void)useResidencySet:(id<MTLResidencySet>)residencySet {
+     if (!residencySet || ![residencySet isKindOfClass:[NMV2ResidencySet class]]) return;
+     NMV2ResidencySet *rs = (NMV2ResidencySet *)residencySet;
++    if (!nm_v2_seal_writes_enabled()) {
++        [self _useResidencySetNow:rs];
++        return;
++    }
++    NMV2_LOCK(self) {
++        if (!_residencySets) _residencySets = [[NSMutableArray alloc] init];
++        if ([_residencySets indexOfObjectIdenticalTo:rs] == NSNotFound) [_residencySets addObject:rs];
++    }
++}
++// The set's allocations as leases of the open batch and of every sealed segment (upstream's -useResidencySet: body).
++- (void)_useResidencySetNow:(NMV2ResidencySet *)rs {
++    if (!rs || ![rs isKindOfClass:[NMV2ResidencySet class]]) return;
+     NSArray<id<MTLAllocation>> *allocs = [rs _snapshotAllocations];
+     if (allocs.count == 0) return;
+     auto applyToBatch = [&](NmV2CommandBatch *batch) {
+@@ -19203,6 +19278,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
+         _descArenaMarkedForBatch = NO;
+     }
+     _hasGpuCommands = NO;
++    _curBatchHasGpuBufferWrite = NO;
+     return YES;
+ }
+ - (NMV2TransientBO *)_ensureOqScratchBo {
+@@ -20529,11 +20605,19 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+                     // strictly when `segFence` retires on GPU!
+                     const BOOL nextSegIsCpuBlit =
+                         (segIdx + 1u < segs.count && segs[segIdx + 1u]->_kind == kNMV2SegCpuBlit);
++                    // iceland NMX (0040, Allenwdk_NativeMetal 7f6c569, MIT): the next segment's (or the tail's)
++                    // submit-time UBO copies read on the CPU what this segment's GPU work may write: wait for it.
++                    const BOOL nextHasDeferredUbo = nm_v2_seal_wait_before_next(
++                        nm_v2_seal_writes_enabled(),
++                        (segIdx + 1u < segs.count)
++                            ? (segs[segIdx + 1u]->_deferredUboCopies.count > 0)
++                            : (tailDeferredUboCopies.count > 0));
++                    if (nextHasDeferredUbo && segFence != 0) nm_v2_seal_note(g_nmv2SealUboWaits);
+                     const BOOL canAsyncSegSignals =
+-                        !segResHeld && (segLeaseId == 0ULL) && !nextSegIsCpuBlit &&
++                        !segResHeld && (segLeaseId == 0ULL) && !nextSegIsCpuBlit && !nextHasDeferredUbo &&
+                         (st->_completionQueue != nil);
+                     const BOOL needSyncSegWait =
+-                        segResHeld || (segLeaseId != 0ULL) || nextSegIsCpuBlit ||
++                        segResHeld || (segLeaseId != 0ULL) || nextSegIsCpuBlit || nextHasDeferredUbo ||
+                         (seg->_signals.count > 0 && !canAsyncSegSignals);
+                     BOOL segRetired = YES;
+                     int32_t segWaitRc = NM_V2_OK;
+@@ -21165,6 +21249,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         return;
+     }
+     [self _runCommitTimeUboCopies];
++    [self _applyResidencySetsBeforeCommit:nil];
+     [self _registerCommittedShadowWritesIfNeeded];
+     BOOL shouldRun = NO;
+     NMV2_LOCK(self) {
+@@ -22242,6 +22327,17 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         hasVisDesc = YES;
+     }
+ 
++    // iceland NMX (0040, Allenwdk_NativeMetal 7f6c569, MIT): seal prior GPU buffer writes (blit / compute / bindless /
++    // useResource) into an earlier segment before starting a render pass, so a UBO inside the pass that reads such a
++    // buffer takes the submit-time staging (`NMV2DeferredUboCopy`, after that segment retired) instead of failing
++    // with `NM_EMIT_ERR_INVALID_ALIGNMENT` ("written in THIS SAME batch" below). Off: nm-seal-writes=0.
++    if (_hasGpuCommands && _curBatchHasGpuBufferWrite && nm_v2_seal_writes_enabled()) {
++        if (![self _sealCurrentBatchSegment]) {
++            return nil;
++        }
++        nm_v2_seal_note(g_nmv2SealPasses);
++    }
++
+     // #510 P1 #2/#4 + P5-8: Collect ALL render pass attachment accesses atomically and record via
+     // `_recordCommandAccesses:allowSplit:YES` BEFORE beginning the render pass, sealing any
+     // conflicting prior batch segment (including direct writes encoded before a shadow existed!).
+@@ -22555,6 +22651,7 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
+         return;
+     }
+     _cmdBuf->_hasGpuCommands = YES;
++    _cmdBuf->_curBatchHasGpuBufferWrite = YES;
+ }
+ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBlitOption options, BOOL *outUnsupported) {
+     if (outUnsupported) *outUnsupported = NO;
+@@ -22712,6 +22809,7 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
+             return;
+         }
+         _cmdBuf->_hasGpuCommands = YES;
++        _cmdBuf->_curBatchHasGpuBufferWrite = YES;
+         return;
+     }
+ 
+@@ -22855,6 +22953,7 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
+         return;
+     }
+     _cmdBuf->_hasGpuCommands = YES;
++    _cmdBuf->_curBatchHasGpuBufferWrite = YES;
+ }
+ // Geometry of one 2D level/slice of `t` as the A2D texture<->buffer blits address it. Tiled/UBWC textures
+ // are handled at level 0 (slices by layer stride for sources, slice 0 for destinations) like the
+@@ -24309,6 +24408,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
+             }
+         }
+         _cmdBuf->_hasGpuCommands = YES;
++        _cmdBuf->_curBatchHasGpuBufferWrite = YES;
+         return;
+     }
+ 
+@@ -25014,6 +25114,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+             if (b->_res.token_id != 0) {
+                 nm_v2_batch_use_resource(_cmdBuf->_batch, b->_res.token_id, b->_res.token_generation,
+                                          b->_res.token_kind, b->_res.token_flags, isWrite);
++                if (isWrite != 0u) {
++                    _cmdBuf->_curBatchHasGpuBufferWrite = YES;
++                }
+             }
+         } else if ([entry->_resource isKindOfClass:[NMV2Texture class]]) {
+             NMV2Texture *t = (NMV2Texture *)entry->_resource;
+@@ -25147,6 +25250,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+         NMV2Buffer *b = (NMV2Buffer *)resource;
+         nm_v2_batch_use_resource(_cmdBuf->_batch, b->_res.token_id, b->_res.token_generation,
+                                  b->_res.token_kind, b->_res.token_flags, isWrite);
++        if (isWrite != 0u) {
++            _cmdBuf->_curBatchHasGpuBufferWrite = YES;
++        }
+     } else if ([resource isKindOfClass:[NMV2Texture class]]) {
+         NMV2Texture *t = (NMV2Texture *)resource;
+         const int32_t rc = nm_v2_batch_use_resource(
+@@ -26029,6 +26135,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+             _cmdBuf->_diagMaxCsRegs = _pipeline->_fullRegs;
+         }
+     }
++    // iceland NMX (0040): a dispatch that writes a bound buffer (the bindings this dispatch packed or reused).
++    const uint32_t sealBound = (_cachedCsBoundCount < kNMV2MaxComputeBufferSlots) ? _cachedCsBoundCount
++                                                                                  : (uint32_t)kNMV2MaxComputeBufferSlots;
++    for (uint32_t bi = 0; bi < sealBound; ++bi) {
++        if (_cachedCsBoundIsWrite[bi] != 0u && _cachedCsBoundKinds[bi] == NM_RES_BUFFER) {
++            _cmdBuf->_curBatchHasGpuBufferWrite = YES;
++            break;
++        }
++    }
+     _cmdBuf->_hasGpuCommands = YES;
+ }
+ - (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid
+@@ -27480,6 +27595,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+                         if (chosenBuf && chosenBuf->_physRange.byteExtent != 0ULL) {
+                             nm_v2_append_buffer_subrange_access(_scratchPhysAcc, chosenBuf, chosenOff, sz, (slotIsWrite != 0u));
+                         }
++                        if (chosenBuf && slotIsWrite != 0u) {
++                            _cmdBuf->_curBatchHasGpuBufferWrite = YES;
++                        }
+                         pushRef(chosenResVal, slotIsWrite);
+                     }
+                 }
+@@ -28154,6 +28272,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+                 }
+                 return;
+             }
++            if (isWriteBool) {
++                _cmdBuf->_curBatchHasGpuBufferWrite = YES;
++            }
+             nm_v2_cb_retain_fast(_cmdBuf, b);
+             if (memoSafe) {
+                 const BOOL sameKey = (_useMemo[memoIdx].ptr == rPtr &&
+@@ -35676,6 +35797,15 @@ extern "C" void nm_v2_host_test_rb_drain_stats(uint64_t *outBarriers, uint64_t *
+     if (outRt) *outRt = g_nmv2RbRtBarriers.load(std::memory_order_relaxed);
+     if (outOn) *outOn = nm_v2_rb_drain_enabled() ? YES : NO;
+ }
++
++// iceland NMX (0040): the seal counters and the switch as this process reads it.
++extern "C" void nm_v2_host_test_seal_writes_stats(uint64_t *outSeals, uint64_t *outUboWaits, uint64_t *outRsCommit,
++                                                  BOOL *outOn) {
++    if (outSeals) *outSeals = g_nmv2SealPasses.load(std::memory_order_relaxed);
++    if (outUboWaits) *outUboWaits = g_nmv2SealUboWaits.load(std::memory_order_relaxed);
++    if (outRsCommit) *outRsCommit = g_nmv2SealRsCommit.load(std::memory_order_relaxed);
++    if (outOn) *outOn = nm_v2_seal_writes_enabled() ? YES : NO;
++}
+ #endif
+ 
+ #pragma clang diagnostic pop
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index c9fdbae..bad0b40 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -100,6 +100,8 @@ extern "C" void nm_v2_host_test_pool_reinit_stats(id<MTLDevice> device, uint64_t
+                                                   uint64_t *outBytes, uint64_t *outStale);
+ extern "C" void *nm_v2_host_test_texture_bo_bytes(id<MTLTexture> tex, uint64_t *outLen);
+ extern "C" void nm_v2_host_test_rb_drain_stats(uint64_t *outBarriers, uint64_t *outRt, BOOL *outOn);
++extern "C" void nm_v2_host_test_seal_writes_stats(uint64_t *outSeals, uint64_t *outUboWaits, uint64_t *outRsCommit,
++                                                  BOOL *outOn);
+ extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names(MTLLinkedFunctions *lf,
+                                                                              uint32_t *outMissing,
+                                                                              uint64_t *outHashXor);
+@@ -3458,6 +3460,56 @@ static void test_nmx_rb_drain_counts_render_barriers(id<MTLDevice> dev) {
+            (unsigned long long)(b1 - b0), (unsigned long long)(r1 - r0));
+ }
+ 
++// iceland NMX (0040): a GPU buffer fill before a render pass in the same command buffer is sealed into an earlier
++// segment when the pass begins, and a residency set declared on the command buffer is applied at commit (once). With
++// NATIVE_METAL_DISABLE_SEAL_WRITES=1 neither happens (upstream). The command buffer completes either way and the
++// buffer holds the fill.
++static void test_nmx_seal_writes_before_render_pass(id<MTLDevice> dev) {
++    const char *offEnv = getenv("NATIVE_METAL_DISABLE_SEAL_WRITES");
++    const bool off = (offEnv != nullptr && offEnv[0] == '1');
++    uint64_t s0 = 0, w0 = 0, r0 = 0;
++    BOOL on = NO;
++    nm_v2_host_test_seal_writes_stats(&s0, &w0, &r0, &on);
++    assert((on == YES) == !off);
++    id<MTLCommandQueue> q = [dev newCommandQueue];
++    assert(q != nil);
++    id<MTLBuffer> buf = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
++    assert(buf != nil);
++    MTLResidencySetDescriptor *rsDesc = [[MTLResidencySetDescriptor alloc] init];
++    NSError *rsErr = nil;
++    id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:rsDesc error:&rsErr];
++    assert(rs != nil && rsErr == nil);
++    [rs addAllocation:buf];
++    [rs commit];
++    id<MTLTexture> rt = make_private_rgba8_64(dev);
++    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++    rp.colorAttachments[0].texture = rt;
++    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
++    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++    id<MTLCommandBuffer> cb = [q commandBuffer];
++    [cb useResidencySet:rs];
++    [cb useResidencySet:rs];
++    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
++    [blit fillBuffer:buf range:NSMakeRange(0, 4096) value:0x5A];
++    [blit endEncoding];
++    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
++    assert(enc != nil);
++    [enc endEncoding];
++    [cb commit];
++    [cb waitUntilCompleted];
++    assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
++    uint64_t s1 = 0, w1 = 0, r1 = 0;
++    nm_v2_host_test_seal_writes_stats(&s1, &w1, &r1, nullptr);
++    if (off) {
++        assert(s1 == s0 && w1 == w0 && r1 == r0);
++    } else {
++        assert(s1 == s0 + 1 && r1 == r0 + 1);
++    }
++    printf("PASS: test_nmx_seal_writes_before_render_pass (%s: seals %llu, ubo waits %llu, sets at commit %llu)\n",
++           off ? "NATIVE_METAL_DISABLE_SEAL_WRITES=1" : "built-in", (unsigned long long)(s1 - s0),
++           (unsigned long long)(w1 - w0), (unsigned long long)(r1 - r0));
++}
++
+ #if !defined(NM_V2_NO_AIR_COMPILER)
+ static void test_r9_air_compiler_idle_teardown(void) {
+     const char *origEnv = getenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS");
+@@ -4926,6 +4978,7 @@ int main() {
+         NMV2_RUN_TEST(test_gbo_memory_pressure_trims_idle_bo_pools, dev);
+         NMV2_RUN_TEST(test_prst_pool_reinit_zeroes_recycled_textures, dev);
+         NMV2_RUN_TEST(test_nmx_rb_drain_counts_render_barriers, dev);
++        NMV2_RUN_TEST(test_nmx_seal_writes_before_render_pass, dev);
+ #if !defined(NM_V2_NO_AIR_COMPILER)
+         NMV2_RUN_TEST(test_r9_air_compiler_idle_teardown);
+ #endif
+-- 
+2.43.0
+

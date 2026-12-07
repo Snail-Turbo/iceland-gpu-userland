@@ -1,0 +1,234 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 10:45:04 +0200
+Subject: [PATCH 39/40] objc: on the Adreno 840 every render-encoder memory
+ barrier is a full drain
+
+With NativeMetal drawing WindowServer on the Adreno 840, closed menus
+leave patches behind, window moves leave dark trails and a black bar
+stays under Finder (lanes TRAIL / TRAIL2 / NMUP / SURV7). SURV7's lead
+2 / test T4: RenderBox reads back, inside one render encoder, coverage
+an earlier draw wrote into the render target, with a fragment ->
+fragment render-target barrier (-memoryBarrierWithScope:
+MTLBarrierScopeRenderTargets afterStages:Fragment beforeStages:
+Fragment, or -textureBarrier) between the draws, also in WindowServer's
+full-screen IOSurface passes. Upstream's OPT-NM1 sends exactly that
+barrier as a framebuffer-fetch-only one: the pass may stay in GMEM,
+where the barrier is only WFI + UCHE invalidate + WFI (a shader that
+samples the attachment as a texture reads memory the tile has not
+written yet), and in sysmem it cleans and invalidates the colour CCU
+but not the depth CCU.
+
+Ported method: lenzhang/UniXNU-xiaomipad8pro, file
+tooling/metal/turnip-a830/frontend/0002-frontend-render-barrier-policy.patch
+at main f51637c958803f52154330481d36028d84bba618 (commit ed90a049 by
+leozhang, "frontend 0002: the barrier switch"; the frontend's LICENSE
+is MIT, "Copyright (c) 2026 NativeMetal contributors"): its policy
+"all" keeps every render-pass memory barrier, panel-sized IOSurface
+passes included, natively all in sysmem. Here: on the Adreno 840 every
+render-encoder barrier goes to nm_v2_batch_barrier as a general barrier
+(flush_cache 1), so the planner downgrades the pass to sysmem
+("gmem downgraded: mid-pass barrier") and the emitter's
+emit_a740_barrier cleans the colour and depth CCU and the blit cache,
+cleans UCHE, waits for the writes and for idle, then invalidates the
+CCU and UCHE. No text of the patch is carried (it splits passes in a
+different front end).
+
+- Adreno 840 only (nm_v2_desc_chip() == NM_ADRENO840_CHIP_ID); other
+  chips unchanged. Built in and on. Off for one process:
+  NATIVE_METAL_DISABLE_RB_DRAIN=1 (exec_env=WindowServer:
+  NATIVE_METAL_DISABLE_RB_DRAIN=1 for WindowServer). Off for every
+  process: the boot word nm-rb-drain=0 (kern.bootargs, read once, whole
+  word, as nm-bo-trim=0 / nm-pool-reinit=0). Off is upstream's
+  behaviour exactly.
+- Cost: passes with such a barrier render in sysmem, and each barrier
+  is a full clean / wait / invalidate.
+- The switch reader is one helper, nm_v2_nmx_switch_on(env, word),
+  the code of 0029's / 0037's readers.
+- Counted on the A840 whether on or off, and logged at the 1st, 8th,
+  64th, 512th, then every 1024th render-encoder barrier of a process:
+    nmv2-rb-drain on=<0|1> barriers=<render-encoder barriers> rt=<of them fragment -> fragment RT barriers>
+  (with the switch off the line says whether WindowServer asks for
+  such barriers at all).
+No PM4, Rust or compiler change.
+
+Host test test_nmx_rb_drain_counts_render_barriers (ObjC runtime test):
+a pass with -textureBarrier, a buffer barrier and a fragment ->
+fragment render-target barrier completes without error; with
+NM_V2_MOCK_DEVICE=a840 three barriers and two RT barriers are counted,
+on the A740 mock none; the switch reads as NATIVE_METAL_DISABLE_RB_DRAIN
+says. Hook nm_v2_host_test_rb_drain_stats (host test build only). The
+switch reader and the flush_cache choice were compiled out of the .mm
+and run on the project PC (g++ / clang++ -Werror, ASan / UBSan; boot
+line words matched whole, the environment wins); the ObjC parts were
+not compiled there (no macOS SDK): the CI job does. Not run on a GPU.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../NativeAdrenoMetalV2.mm                    | 64 ++++++++++++++++++-
+ .../tests/nmv2_objc_runtime_test.mm           | 46 +++++++++++++
+ 2 files changed, 109 insertions(+), 1 deletion(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index f489880..f0e1a1c 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2567,6 +2567,47 @@ static inline void nm_v2_pool_reinit_clean_lines(const void *ptr, uint64_t len)
+     (void)len;
+ #endif
+ }
++// iceland NMX (patches 0039-): a built-in switch read the way nm-bo-trim=0 / nm-pool-reinit=0 are. Off for one
++// process with `env`=1 in its environment, off for every process with the whole word `offWord` on the boot line
++// (kern.bootargs, a named sysctl; each caller reads it once). A process that may not read the boot line keeps it on.
++static bool nm_v2_nmx_switch_on(const char *env, const char *offWord) {
++    const char *e = getenv(env);
++    if (e && e[0] == '1') return false;
++    char args[2048];
++    size_t len = sizeof(args) - 1;
++    if (sysctlbyname("kern.bootargs", args, &len, nullptr, 0) != 0) return true;
++    args[(len < sizeof(args)) ? len : (sizeof(args) - 1)] = '\0';
++    const size_t wordLen = strlen(offWord);
++    for (const char *w = strstr(args, offWord); w; w = strstr(w + 1, offWord)) {
++        const bool startsWord = (w == args) || (w[-1] == ' ');
++        const char after = w[wordLen];
++        if (startsWord && (after == '\0' || after == ' ')) return false;
++    }
++    return true;
++}
++// iceland NMX (patch 0039): on the Adreno 840 every render-encoder memory barrier is a full drain. Upstream's OPT-NM1
++// sends a fragment -> fragment render-target barrier (RenderBox's in-encoder coverage read-back, -textureBarrier) as a
++// framebuffer-fetch-only barrier: the pass may stay in GMEM, where only WFI + UCHE invalidate run (a shader that
++// samples the attachment as a texture reads memory the tile has not written), and in sysmem the depth CCU is neither
++// cleaned nor invalidated. With the drain it is a general barrier like the others: the pass is downgraded to sysmem
++// ("gmem downgraded: mid-pass barrier") and the barrier cleans the colour and depth CCU and the blit cache, cleans
++// UCHE, waits for the writes and for idle, then invalidates the CCU and UCHE (emit_a740_barrier). Method: the render
++// barrier policy of lenzhang/UniXNU-xiaomipad8pro tooling/metal/turnip-a830/frontend 0002 (MIT; "all": every barrier
++// kept in panel-sized IOSurface passes, natively all sysmem). Built in and on; off for one process with
++// NATIVE_METAL_DISABLE_RB_DRAIN=1, off for every process with the boot word nm-rb-drain=0 (upstream's behaviour).
++static bool nm_v2_rb_drain_enabled(void) {
++    static const bool enabled = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_RB_DRAIN", "nm-rb-drain=0");
++    return enabled;
++}
++// nm_v2_batch_barrier's flush_cache for a render-encoder barrier: 2 (framebuffer-fetch only) for a fragment ->
++// fragment render-target barrier unless drained, else 1 (a general barrier: clean, wait, invalidate).
++static inline uint32_t nm_v2_render_barrier_flush_arg(bool fbFetchOnly, bool drain) {
++    return (fbFetchOnly && !drain) ? 2u : 1u;
++}
++// 0039's counters (per process, A840 only): render-encoder barriers, and of them the fragment -> fragment
++// render-target ones (drained when on, framebuffer-fetch only when off).
++static std::atomic<uint64_t> g_nmv2RbBarriers{0ULL};
++static std::atomic<uint64_t> g_nmv2RbRtBarriers{0ULL};
+ static constexpr uint64_t kNMV2TransientPoolMaxBoBytes = 4ULL * 1024ULL * 1024ULL;
+ static constexpr NSUInteger kNMV2TransientPoolMaxCount = 256u;
+ static constexpr size_t kNMV2PendingSharedTransientMax = 64u;
+@@ -26345,7 +26386,21 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+             (after == MTLRenderStageFragment) &&
+             (before == MTLRenderStageFragment);
+         if (![self _flushPendingIndexedDraws]) return;
+-        const int32_t rc = nm_v2_batch_barrier(_cmdBuf->_batch, fbFetchOnly ? 2u : 1u, 1u);
++        // iceland NMX (0039): on the Adreno 840 every render-encoder barrier is a full drain (see
++        // nm_v2_rb_drain_enabled). Counted, and logged at the 1st, 8th, 64th, 512th, then every 1024th barrier as
++        //   nmv2-rb-drain on=<0|1> barriers=<render-encoder barriers> rt=<of them fragment -> fragment RT barriers>
++        bool drain = false;
++        if (nm_v2_desc_chip() == NM_ADRENO840_CHIP_ID) {
++            drain = nm_v2_rb_drain_enabled();
++            const uint64_t nb = g_nmv2RbBarriers.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
++            const uint64_t nrt = fbFetchOnly ? (g_nmv2RbRtBarriers.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL)
++                                             : g_nmv2RbRtBarriers.load(std::memory_order_relaxed);
++            if (nb == 1ULL || nb == 8ULL || nb == 64ULL || nb == 512ULL || (nb & 1023ULL) == 0ULL) {
++                os_log(nm_v2_os_log(), "nmv2-rb-drain on=%u barriers=%llu rt=%llu", drain ? 1u : 0u,
++                       (unsigned long long)nb, (unsigned long long)nrt);
++            }
++        }
++        const int32_t rc = nm_v2_batch_barrier(_cmdBuf->_batch, nm_v2_render_barrier_flush_arg(fbFetchOnly, drain), 1u);
+         if (rc != NM_V2_OK) {
+             [self _recordError:rc message:@"render memoryBarrier failed"];
+             return;
+@@ -35614,6 +35669,13 @@ extern "C" void *nm_v2_host_test_texture_bo_bytes(id<MTLTexture> tex, uint64_t *
+     if (outLen) *outLen = len;
+     return t->_res.cpu_ptr;
+ }
++
++// iceland NMX (0039): the render-encoder barrier counters (A840 only) and the drain switch as this process reads it.
++extern "C" void nm_v2_host_test_rb_drain_stats(uint64_t *outBarriers, uint64_t *outRt, BOOL *outOn) {
++    if (outBarriers) *outBarriers = g_nmv2RbBarriers.load(std::memory_order_relaxed);
++    if (outRt) *outRt = g_nmv2RbRtBarriers.load(std::memory_order_relaxed);
++    if (outOn) *outOn = nm_v2_rb_drain_enabled() ? YES : NO;
++}
+ #endif
+ 
+ #pragma clang diagnostic pop
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 6f1ba32..c9fdbae 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -99,6 +99,7 @@ extern "C" void nm_v2_host_test_owned_pool_stats(id<MTLDevice> device,
+ extern "C" void nm_v2_host_test_pool_reinit_stats(id<MTLDevice> device, uint64_t *outN, uint64_t *outUbwc,
+                                                   uint64_t *outBytes, uint64_t *outStale);
+ extern "C" void *nm_v2_host_test_texture_bo_bytes(id<MTLTexture> tex, uint64_t *outLen);
++extern "C" void nm_v2_host_test_rb_drain_stats(uint64_t *outBarriers, uint64_t *outRt, BOOL *outOn);
+ extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names(MTLLinkedFunctions *lf,
+                                                                              uint32_t *outMissing,
+                                                                              uint64_t *outHashXor);
+@@ -3413,6 +3414,50 @@ static void test_prst_pool_reinit_zeroes_recycled_textures(id<MTLDevice> dev) {
+            (unsigned long long)(u1 - u0), (unsigned long long)(b1 - b0), (unsigned long long)(s1 - s0));
+ }
+ 
++// iceland NMX (0039): on the A840 (NM_V2_MOCK_DEVICE=a840) every render-encoder memory barrier is counted, and the
++// fragment -> fragment render-target ones (-textureBarrier, RenderBox's read-back barrier) are counted as RT barriers;
++// built in they are sent as full drains, with NATIVE_METAL_DISABLE_RB_DRAIN=1 as upstream's framebuffer-fetch-only
++// barrier. The command buffer completes either way. Other chips: nothing counted.
++static void test_nmx_rb_drain_counts_render_barriers(id<MTLDevice> dev) {
++    const char *offEnv = getenv("NATIVE_METAL_DISABLE_RB_DRAIN");
++    const bool off = (offEnv != nullptr && offEnv[0] == '1');
++    uint64_t b0 = 0, r0 = 0;
++    BOOL on = NO;
++    nm_v2_host_test_rb_drain_stats(&b0, &r0, &on);
++    assert((on == YES) == !off);
++    id<MTLCommandQueue> q = [dev newCommandQueue];
++    assert(q != nil);
++    id<MTLTexture> rt = make_private_rgba8_64(dev);
++    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++    rp.colorAttachments[0].texture = rt;
++    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
++    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++    id<MTLCommandBuffer> cb = [q commandBuffer];
++    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
++    assert(enc != nil);
++    [enc textureBarrier];
++    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers
++                    afterStages:MTLRenderStageVertex
++                   beforeStages:MTLRenderStageFragment];
++    [enc memoryBarrierWithScope:MTLBarrierScopeRenderTargets
++                    afterStages:MTLRenderStageFragment
++                   beforeStages:MTLRenderStageFragment];
++    [enc endEncoding];
++    [cb commit];
++    [cb waitUntilCompleted];
++    assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
++    uint64_t b1 = 0, r1 = 0;
++    nm_v2_host_test_rb_drain_stats(&b1, &r1, nullptr);
++    if (nmv2_mock_is_a840()) {
++        assert(b1 == b0 + 3 && r1 == r0 + 2);
++    } else {
++        assert(b1 == b0 && r1 == r0);
++    }
++    printf("PASS: test_nmx_rb_drain_counts_render_barriers (%s, %s: barriers %llu, rt %llu)\n",
++           nmv2_mock_is_a840() ? "a840" : "a740", off ? "NATIVE_METAL_DISABLE_RB_DRAIN=1" : "built-in",
++           (unsigned long long)(b1 - b0), (unsigned long long)(r1 - r0));
++}
++
+ #if !defined(NM_V2_NO_AIR_COMPILER)
+ static void test_r9_air_compiler_idle_teardown(void) {
+     const char *origEnv = getenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS");
+@@ -4880,6 +4925,7 @@ int main() {
+         NMV2_RUN_TEST(test_r7_single_sample_and_staging_pool, dev);
+         NMV2_RUN_TEST(test_gbo_memory_pressure_trims_idle_bo_pools, dev);
+         NMV2_RUN_TEST(test_prst_pool_reinit_zeroes_recycled_textures, dev);
++        NMV2_RUN_TEST(test_nmx_rb_drain_counts_render_barriers, dev);
+ #if !defined(NM_V2_NO_AIR_COMPILER)
+         NMV2_RUN_TEST(test_r9_air_compiler_idle_teardown);
+ #endif
+-- 
+2.43.0
+
