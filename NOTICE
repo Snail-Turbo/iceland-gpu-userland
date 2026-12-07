@@ -186,7 +186,7 @@ LICENSE-BASIS.md.
     line. MIT licence (objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm: "SPDX-License-Identifier: MIT").
     Copyright (c) its author (Jelly10086) and the NativeMetal contributors. MIT licence (text below).
 
-Changes in patches/nativemetal-nm/0001-0043 are by the iceland project, except patches 0013 and 0036,
+Changes in patches/nativemetal-nm/0001-0044 are by the iceland project, except patches 0013 and 0036,
 which are the commits of items 5 and 14 by their own authors (patch 0001 imports item 2; patch 0025 ports
 item 6), and are offered
 under the same MIT terms.

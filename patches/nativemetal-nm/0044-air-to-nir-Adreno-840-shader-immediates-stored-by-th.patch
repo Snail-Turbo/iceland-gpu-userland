@@ -1,0 +1,256 @@
+From 7ba24276ea2d285803f84126b511d2adc4e39f6e Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 22:44:10 +0200
+Subject: [PATCH] air-to-nir: Adreno 840 shader immediates stored by the
+ preamble
+
+Lane RENDER (7 Dec). On the tablet every NativeMetal build draws the
+desktop wrong once WindowServer redraws: the wallpaper layer turns black
+inside each redrawn band, glass/translucent surfaces go flat grey, and
+woven patches stay where menus closed. Kernel copies of the scanned-out
+buffer (case split1b) already hold all of it, so it is the GPU's drawing.
+No GMEM/sysmem, UBWC, LRZ, cache-maintenance, sync or Mesa-series A/B
+changed it. What none of those touched: how the shaders get their
+immediates.
+
+- NativeMetal compiles with load_shader_consts_via_preamble forced off
+  for every chip and uploads the immediates with CP_LOAD_STATE6
+  ST6_CONSTANTS. Mesa gives the A840 (a8xx_gen2, from a7xx_gen3) the
+  preamble path, so Turnip never uploads shader consts that way on this
+  GPU: our upload is a hardware path no reference driver runs here.
+- Now, on the Adreno 840 only, the compiler sets the new Mesa option
+  ir3_compiler_options.imm_consts_via_preamble (nm/patches/0005, two
+  hunks): ir3_imm_const_to_preamble stores the immediates to their const
+  registers from the shader's preamble, and ir3_pipeline.cpp hands no
+  imm_words to the PM4 side, so nothing is uploaded for them. Driver
+  params, UBO pushes and the rest of the const layout are unchanged.
+- Same direction as filipnavara/UniXNU asteroids-resync 4b41aac01a
+  (gen8: immediates in the preamble; "noise under glass, corrupted
+  wallpapers" on an A810) and breezecz's A750 change b9c9743 (upstream
+  NativeMetal pull request 69), both MIT; written here as an A840-only
+  compiler option, no code taken from either.
+- Built in. Off: the boot word nm-imm-preamble=0 (every process, read
+  once from kern.bootargs, whole word) or
+  NATIVE_METAL_DISABLE_IMM_PREAMBLE=1 (one process). Off gives the build
+  before this patch exactly (compiler output and disk-cache keys).
+- The AIR disk-cache key gains "iceland-imm-preamble" for A840 compiles
+  while on, so on and off entries never mix.
+- Logged once per process at the first shader query:
+    nmv2-imm-preamble on=1|0 (A840; off: nm-imm-preamble=0)
+
+Host check (runs/render): macOS 27.3 corpus metallibs compiled for
+0x44050a31 against the series Mesa + nm/patches/0005 (VS/FS/CS, the
+runtime's flags). Switch off: every entry equals the build before this
+patch byte for byte (status, IR3 hash, immediates, constlen). Switch on:
+the same statuses and constlen; all 2067 compiled entries with
+immediates store them with stc from the preamble and hand none to
+CP_LOAD_STATE6; the 424 without immediates are byte-identical. Not run
+on a GPU.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../include/air_to_nir/air_to_nir_cabi.h      |  3 ++
+ cpp/air-to-nir/src/air_cache.cpp              |  5 ++
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp        | 36 ++++++++++++++
+ cpp/air-to-nir/src/ir3_pipeline.cpp           |  4 +-
+ cpp/air-to-nir/tests/test_air_cache_tag.cpp   |  3 ++
+ .../NativeAdrenoMetalV2.mm                    |  5 ++
+ ...diates-stored-by-the-preamble-option.patch | 49 +++++++++++++++++++
+ 7 files changed, 104 insertions(+), 1 deletion(-)
+ create mode 100644 patches/0005-ir3-immediates-stored-by-the-preamble-option.patch
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index dded020..f1f9b13 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -454,6 +454,9 @@ void        nm_air_compiler_destroy(NmAirCompiler *compiler);
+ int         nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler);
+ uint32_t    nm_air_compiler_chip_id(const NmAirCompiler *compiler);
+ const char *nm_air_compiler_revision(void);
++/* iceland RENDER (0044): 1 while Adreno 840 shaders store their immediates from the preamble (built in; the boot
++ * word nm-imm-preamble=0 or NATIVE_METAL_DISABLE_IMM_PREAMBLE=1 turns it off: CP_LOAD_STATE6 immediates as before). */
++int         nm_air_a840_imm_preamble_enabled(void);
+ 
+ NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,
+                                            size_t metallib_size,
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index d7d9884..8378f79 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -538,6 +538,11 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
+     put_lstr(buf, nm_air_compiler_revision());
+     const char *ir3_dbg = std::getenv("IR3_SHADER_DEBUG");
+     put_lstr(buf, ir3_dbg ? ir3_dbg : "");
++    // iceland RENDER (0044): A840 shaders compiled with preamble immediates never share an entry with the CP_LOAD_STATE6
++    // kind; with the switch off nothing is added, so the keys are those of the build before 0044.
++    if (chip_id == NM_AIR_CHIP_ADRENO_840 && nm_air_a840_imm_preamble_enabled()) {
++        put_lstr(buf, "iceland-imm-preamble");
++    }
+     put_u32(buf, req->flags & kSemanticCompileFlagsMask);
+     for (int i = 0; i < 3; ++i) put_u32(buf, req->local_size_override[i]);
+     put_u8(buf, is_standalone_stitch ? 1u : 0u);
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 4a407d7..ebfb821 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -17,6 +17,9 @@
+ #include <unistd.h>
+ #include <unordered_map>
+ #include <unordered_set>
++#if defined(__APPLE__)
++#include <sys/sysctl.h>  // kern.bootargs (iceland RENDER 0044: the boot word nm-imm-preamble=0)
++#endif
+ 
+ namespace {
+ 
+@@ -240,6 +243,14 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
+     // descriptor), so 8-bit SSBO accesses are lowered in NIR to 16/32-bit loads and 32-bit atomic RMW.
+     opts.storage_8bit = false;
+     opts.uche_trap_base = 0x0001fffffffff000ull;
++    // iceland RENDER (0044): on the Adreno 840 the shader's immediates are stored to their const registers by the
++    // preamble (Mesa ir3_imm_const_to_preamble, through nm/patches/0005's imm_consts_via_preamble) instead of a
++    // CP_LOAD_STATE6 ST6_CONSTANTS upload. Turnip never uploads shader consts with ST6_CONSTANTS on gen8 (a7xx_gen3
++    // props, inherited by a8xx: load_shader_consts_via_preamble), so the packet path above is one no reference
++    // driver exercises on this GPU. Driver params and the other consts keep NativeMetal's own upload.
++    if (is_a840 && nm_air_a840_imm_preamble_enabled()) {
++        opts.imm_consts_via_preamble = true;
++    }
+     ctx->ir3 = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info, &opts);
+     if (!ctx->ir3) {
+         std::free(ctx);
+@@ -287,6 +298,31 @@ const char *nm_air_compiler_revision(void) {
+     return kRevision;
+ }
+ 
++// iceland RENDER (0044). Built in (1). Off: the boot-line word nm-imm-preamble=0 (every process; read once from
++// kern.bootargs, whole word, as nm-sysmem-first=0; it wins) or NATIVE_METAL_DISABLE_IMM_PREAMBLE=1 (one process).
++// Off gives the compiler output and cache keys of the build before 0044, exactly.
++int nm_air_a840_imm_preamble_enabled(void) {
++    static const int on = []() -> int {
++#if defined(__APPLE__)
++        char args[2048];
++        size_t len = sizeof(args) - 1;
++        if (sysctlbyname("kern.bootargs", args, &len, nullptr, 0) == 0) {
++            args[(len < sizeof(args)) ? len : (sizeof(args) - 1)] = '\0';
++            static const char kOffWord[] = "nm-imm-preamble=0";
++            const size_t wordLen = sizeof(kOffWord) - 1;
++            for (const char *w = std::strstr(args, kOffWord); w; w = std::strstr(w + 1, kOffWord)) {
++                const bool startsWord = (w == args) || (w[-1] == ' ');
++                const char after = w[wordLen];
++                if (startsWord && (after == '\0' || after == ' ')) return 0;
++            }
++        }
++#endif
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_IMM_PREAMBLE");
++        return (e && e[0] == '1') ? 0 : 1;
++    }();
++    return on;
++}
++
+ uint32_t nm_air_compiler_chip_id(const NmAirCompiler *compiler) {
+     return compiler ? compiler->chip_id : 0u;
+ }
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index eca47ff..ee22dc2 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -1111,8 +1111,10 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+ 
+     // Exact Turnip tu_xs_get_immediates_packet_size_dwords() formula (tu_shader.cc:1836-1850):
+     // On A740 (a7xx_gen2, load_shader_consts_via_preamble=false), immediates are uploaded via CP_LOAD_STATE6_*.
++    // iceland RENDER (0044): with imm_consts_via_preamble (Adreno 840, built in) the preamble stores them: no upload.
+     if (cs && v->imm_state.values && v->imm_state.count > 0 &&
+-        !compiler->info->props.load_shader_consts_via_preamble) {
++        !compiler->info->props.load_shader_consts_via_preamble &&
++        !compiler->options.imm_consts_via_preamble) {
+         const uint32_t base = cs->allocs.max_const_offset_vec4;
+         const int32_t raw_vec4s = static_cast<int32_t>((v->imm_state.count + 3u) / 4u);
+         const int32_t clamped_vec4s = std::max<int32_t>(
+diff --git a/cpp/air-to-nir/tests/test_air_cache_tag.cpp b/cpp/air-to-nir/tests/test_air_cache_tag.cpp
+index 32b8645..c4d8d36 100644
+--- a/cpp/air-to-nir/tests/test_air_cache_tag.cpp
++++ b/cpp/air-to-nir/tests/test_air_cache_tag.cpp
+@@ -17,6 +17,9 @@
+ #include <string>
+ 
+ extern "C" const char *nm_air_compiler_revision(void) { return NM_AIR_COMPILER_REVISION; }
++// iceland RENDER (0044): the cache key reads the A840 preamble-immediates switch (air_to_nir_cabi.cpp's); the keys
++// this test compares are A740 keys, which never contain it.
++extern "C" int nm_air_a840_imm_preamble_enabled(void) { return 1; }
+ 
+ extern "C" void nm_air_shader_free(NmAirCompiledShader *shader) {   // = air_to_nir_cabi.cpp's
+     if (!shader) return;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 487da07..1196c92 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -15643,6 +15643,11 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+             const char *airRev = nm_air_compiler_revision();
+             const char *airTag = airRev ? strstr(airRev, "+iceland-") : nullptr;
+             airTag = airTag ? airTag + 9 : "none";
++            if (q == 1u) {
++                // iceland RENDER (0044): the run's proof of the preamble-immediates switch (A840 compiles only).
++                os_log(nm_v2_os_log(), "nmv2-imm-preamble on=%d (A840; off: nm-imm-preamble=0)",
++                       nm_air_a840_imm_preamble_enabled());
++            }
+             if ((q == 1u || (q & 31u) == 0u) && nm_v2_disk_cache_off_by_boot_word()) {
+                 // iceland NOCACHE: the boot word nm-disk-cache=0 is seen (the run's proof, every process that compiles)
+                 os_log(nm_v2_os_log(),
+diff --git a/patches/0005-ir3-immediates-stored-by-the-preamble-option.patch b/patches/0005-ir3-immediates-stored-by-the-preamble-option.patch
+new file mode 100644
+index 0000000..694509f
+--- /dev/null
++++ b/patches/0005-ir3-immediates-stored-by-the-preamble-option.patch
+@@ -0,0 +1,49 @@
++From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
++Subject: [PATCH 5/5] ir3: option to store the immediates from the preamble
++
++ir3_compiler_options.imm_consts_via_preamble runs ir3_imm_const_to_preamble
++(the load_shader_consts_via_preamble path for immediates only) for a driver
++that keeps uploading its other consts itself. NativeMetal sets it on the
++Adreno 840 (iceland RENDER, nativemetal-nm 0044): Turnip never uploads shader
++consts with CP_LOAD_STATE6 ST6_CONSTANTS on gen8, where Mesa's a7xx_gen3 /
++a8xx props load them from the preamble.
++
++Same direction as filipnavara/UniXNU asteroids-resync 4b41aac01a (gen >= 8
++runs ir3_imm_const_to_preamble; Mesa ir3_preamble.c, MIT), written here as an
++opt-in compiler option so other drivers and chips are unchanged.
++
++Pinned Mesa commit: 8f28923772f1f1909f2c84eb42feb0889d95392d (mesa-iceland-nm)
++---
++
++diff --git a/src/freedreno/ir3/ir3_compiler.h b/src/freedreno/ir3/ir3_compiler.h
++index 5bc4302b62b..745adc68b5f 100644
++--- a/src/freedreno/ir3/ir3_compiler.h
+++++ b/src/freedreno/ir3/ir3_compiler.h
++@@ -59,6 +59,13 @@ struct ir3_compiler_options {
++ 
++    /* If draw_id should be lowered in nir */
++    bool lower_draw_id;
+++
+++   /* Store the shader's immediates to their const registers from the
+++    * preamble (as load_shader_consts_via_preamble does), while the driver
+++    * keeps uploading its other consts itself. For a driver that cannot take
+++    * the whole load_shader_consts_via_preamble contract.
+++    */
+++   bool imm_consts_via_preamble;
++ };
++ 
++ struct ir3_compiler {
++diff --git a/src/freedreno/ir3/ir3_preamble.c b/src/freedreno/ir3/ir3_preamble.c
++index 475d77c792d..8b77ebe8801 100644
++--- a/src/freedreno/ir3/ir3_preamble.c
+++++ b/src/freedreno/ir3/ir3_preamble.c
++@@ -11,7 +11,8 @@
++ bool
++ ir3_imm_const_to_preamble(struct ir3 *ir, struct ir3_shader_variant *so)
++ {
++-   if (!ir->compiler->info->props.load_shader_consts_via_preamble) {
+++   if (!ir->compiler->info->props.load_shader_consts_via_preamble &&
+++       !ir->compiler->options.imm_consts_via_preamble) {
++       return false;
++    }
++ 
+-- 
+2.43.0
+
