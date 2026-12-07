@@ -10,7 +10,9 @@
 #                                 NATIVE_METAL_DISABLE_BO_TRIM=1 the off side of the memory-pressure test (patch 0029),
 #                                 NATIVE_METAL_DISABLE_POOL_REINIT=1 the off side of the pool re-init test (patch 0037),
 #                                 NATIVE_METAL_DISABLE_RB_DRAIN=1 the off side of the A840 barrier drain test (0039),
-#                                 NATIVE_METAL_DISABLE_SEAL_WRITES=1 the off side of the buffer-write seal test (0040)
+#                                 NATIVE_METAL_DISABLE_SEAL_WRITES=1 the off side of the buffer-write seal test (0040);
+#                                 0041 (A840 sysmem-first) and 0042 (commit CPU time) add no ObjC test of their own:
+#                                 0041's rule is tested by a8xx_perf_rules_test, 0042's switch reader is 0039's
 #
 # Inputs: ./nm (NativeMetal with the patch series), $RUST, $SDK_PATH (scripts/select-xcode.sh). Logs: artifacts/nm.
 set -euo pipefail

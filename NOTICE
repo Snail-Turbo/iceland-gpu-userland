@@ -171,7 +171,13 @@ LICENSE-BASIS.md.
     this project's, names the file and commit in its message and in the code, and carries no text of it.
     Copyright (c) its author (Leo Zhang) and the NativeMetal contributors. MIT licence (text below).
 
-Changes in patches/nativemetal-nm/0001-0040 are by the iceland project, except patches 0013 and 0036,
+18. Patches 0041 (the Adreno 840 sysmem-first rule) and 0042 (the commit CPU time) carry no third-party
+    text. 0041 follows Mesa's Turnip driver (item 3; tu_autotune.cc, merge requests 37802 and 15106) and
+    NativeMetal's Adreno 750 rule (item 1, upstream pull request 64), and keeps framebuffer-fetch passes in
+    GMEM as yzddmr6/onepluspad-2pro-macos (https://github.com/yzddmr6/onepluspad-2pro-macos) patch 0046
+    (MIT) does; they are named in comments, no text is copied.
+
+Changes in patches/nativemetal-nm/0001-0042 are by the iceland project, except patches 0013 and 0036,
 which are the commits of items 5 and 14 by their own authors (patch 0001 imports item 2; patch 0025 ports
 item 6), and are offered
 under the same MIT terms.

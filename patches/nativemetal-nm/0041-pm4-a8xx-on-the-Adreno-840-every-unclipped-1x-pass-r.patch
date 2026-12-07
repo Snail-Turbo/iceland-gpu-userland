@@ -1,0 +1,436 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 11:49:26 +0200
+Subject: [PATCH 41/42] pm4-a8xx: on the Adreno 840 every unclipped 1x pass
+ renders in sysmem
+
+Lane NMPERF (7 Dec): where NativeMetal loses time drawing WindowServer
+on our tablet. WindowServer emits about 30 render passes per submit
+(t2ctl: 2304 submits, 40519 GMEM + 27541 sysmem passes). This emitter
+has no hardware VSC tile-visibility culling, so a GMEM pass replays
+every draw in every tile and loads and stores each tile. With every
+WindowServer pass in sysmem (case t2sys, NATIVE_METAL_FORCE_SYSMEM=1,
+same boot as t2ctl) the GPU was busy 20.1 s instead of 28.4 s over the
+run (dcvs 10 s windows summed), and 184 direct swaps waited 8 ms or
+more on their GPU fence instead of 541 (t2ctl; 497-599 in the other
+runs of that boot). The panel showed no new kind of damage.
+
+- Adreno 840 only. After the compositor and small-pass rules, the
+  early pass-mode block sends to sysmem every 1x pass it may take
+  (no framebuffer fetch, no raster-order feedback, can fall back to
+  sysmem) with a persistent colour target and no transient colour or
+  memoryless depth attachment. Framebuffer-fetch passes keep GMEM.
+- Mode 1 (built in): only passes that set no viewport or scissor,
+  the owner's 6 Dec rule for A840 sysmem rules (as upstream's rule).
+  Scissored passes it would take stay in GMEM and are counted.
+  NATIVE_METAL_A840_SYSMEM_FIRST=2 takes them too (the t2sys shape
+  without fetch / MSAA passes); =0 is the stream before this patch,
+  exactly. The boot word nm-sysmem-first=0 turns it off for every
+  process (kern.bootargs, read once, whole word, as
+  nm-fbfetch-drain=0) and wins over the environment.
+- Method: Turnip's default for a pass it has no reason to bin
+  (Mesa src/freedreno/vulkan/tu_autotune.cc, MIT; merge request 37802,
+  passes of fewer than 5 draws go to sysmem) and UniXNU-caihong's A750
+  rule (upstream NativeMetal pull request 64, MIT), widened from UBWC
+  targets to every persistent target; fetch passes in GMEM as Mesa
+  merge request 15106 and yzddmr6/onepluspad-2pro-macos patch 0046
+  (MIT). No code of them is carried.
+- Counted: nm_pm4_a8xx_get_a840_sysmem_first (mode, passes taken,
+  scissored passes kept in GMEM), logged by the ObjC front end at the
+  nmv2-pass-emit cadence on its own line:
+    nmv2-sysmem-first mode= passes= scissor_gmem= gmem= sysmem= submits=
+  (the nmv2-pass-emit line is unchanged, so rules anchored at its end
+  stay valid).
+
+Host test a8xx_perf_rules_test: the pass-mode table expects the
+5-draw, 528 x 512, 1024 x 768 and linear 3392 x 2400 A840 passes in
+sysmem by the new rule with the defaults, scissored ones in GMEM and
+counted; new cases test_sysmem_first (large linear, depth, scissored,
+framebuffer-fetch unscissored and scissored, sysmem asked, A830) in
+modes 0, 1 and 2; new modes first-off and first-2; "off" sets
+NATIVE_METAL_A840_SYSMEM_FIRST=0 too. Built and run on the project PC
+(g++ and clang++, -Werror, ASan / UBSan). Not run on a GPU.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cpp/pm4-a740/src/emitter.cpp                  |  74 ++++++++++
+ cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h |  12 ++
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   | 137 +++++++++++++++---
+ .../NativeAdrenoMetalV2.mm                    |  11 ++
+ 4 files changed, 217 insertions(+), 17 deletions(-)
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index e76b61b..6cd9988 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -97,6 +97,52 @@ bool a840_sysmem_clear_area_enabled() {
+     return on;
+ }
+ 
++// iceland NMPERF (0041): Adreno 840 sysmem-first. The early block of emit_batch_impl sends every 1x pass it may
++// take (no framebuffer fetch, no raster-order feedback, not MSAA, no transient colour or memoryless depth, a
++// persistent colour target) to sysmem, after the compositor and small-pass rules had their turn. Without hardware
++// VSC tile-visibility culling a GMEM pass replays every draw in every tile and loads / stores each tile; on our
++// tablet WindowServer with every pass in sysmem (case t2sys, NATIVE_METAL_FORCE_SYSMEM=1, 7 Dec) had 184 swaps late
++// by 8 ms or more against 541 (t2ctl) and 20.1 against 28.4 GPU-busy seconds, with no new kind of damage. The method
++// is Turnip's default for a pass it has no reason to bin (Mesa src/freedreno/vulkan/tu_autotune.cc, MIT: passes of
++// fewer than 5 draws, merge request 37802) and UniXNU-caihong's A750 rule (upstream pull request 64, MIT), widened
++// from UBWC targets to every persistent target. Framebuffer-fetch passes keep GMEM (Mesa merge request 15106:
++// feedback loops use GMEM; yzddmr6/onepluspad-2pro-macos patch 0046, MIT).
++//   NATIVE_METAL_A840_SYSMEM_FIRST unset or 1  passes that set no viewport or scissor (the owner's 6 Dec rule: an
++//                                              A840 sysmem rule takes only unclipped passes, as upstream's does)
++//   NATIVE_METAL_A840_SYSMEM_FIRST=2           scissored passes too (the t2sys shape without fetch / MSAA passes)
++//   NATIVE_METAL_A840_SYSMEM_FIRST=0           off: the stream before 0041, exactly
++// The boot-line word nm-sysmem-first=0 turns it off for every process (read once from kern.bootargs, whole word, as
++// nm-fbfetch-drain=0) and wins over the environment. Any other value of the variable is 1.
++uint32_t a840_sysmem_first_mode() {
++    static const uint32_t mode = []() -> uint32_t {
++#if defined(__APPLE__)
++        char args[2048];
++        size_t len = sizeof(args) - 1;
++        if (sysctlbyname("kern.bootargs", args, &len, nullptr, 0) == 0) {
++            args[(len < sizeof(args)) ? len : (sizeof(args) - 1)] = '\0';
++            static const char kOffWord[] = "nm-sysmem-first=0";
++            const size_t wordLen = sizeof(kOffWord) - 1;
++            for (const char *w = std::strstr(args, kOffWord); w; w = std::strstr(w + 1, kOffWord)) {
++                const bool startsWord = (w == args) || (w[-1] == ' ');
++                const char after = w[wordLen];
++                if (startsWord && (after == '\0' || after == ' ')) return 0u;
++            }
++        }
++#endif
++        const char *e = std::getenv("NATIVE_METAL_A840_SYSMEM_FIRST");
++        if (e && e[0] == '0' && e[1] == '\0') return 0u;
++        if (e && e[0] == '2' && e[1] == '\0') return 2u;
++        return 1u;
++    }();
++    return mode;
++}
++
++// Passes the sysmem-first rule took (not those the compositor or small-pass rule took first), and scissored passes
++// it would take with NATIVE_METAL_A840_SYSMEM_FIRST=2 but left in GMEM (counted in every mode except 0, so the line
++// says how much GMEM work the scissored passes still are).
++std::atomic<uint64_t> g_pm4_a840_sysmem_first{0};
++std::atomic<uint64_t> g_pm4_a840_scissor_gmem{0};
++
+ // iceland FBF (0038): Adreno 840 sysmem passes whose draws read the attachments they render to (Metal framebuffer
+ // fetch / programmable blending: Core Animation's glass, backdrop and vibrancy, RenderBox's clips, blend modes and
+ // shadows). The method is lenzhang/UniXNU-xiaomipad8pro's Turnip patch 0007 (tooling/metal/turnip-a830/mesa/
+@@ -894,6 +940,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+     uint64_t batch_a840_fbd_draws = 0ULL;
+     uint64_t batch_a840_fbd_fetch_draws = 0ULL;
+     uint64_t batch_a840_fbd_passes = 0ULL;
++    uint64_t batch_a840_sysmem_first = 0ULL;
++    uint64_t batch_a840_scissor_gmem = 0ULL;
+     const uint32_t fbd_mode = a840_fb_fetch_drain_mode();
+ #endif
+     // iceland FBF (0038): whether a draw of an emitted (not GMEM-recorded) Adreno 840 sysmem pass waits behind the
+@@ -2375,6 +2423,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 } else if (a840_small_pass) {
+                                     batch_a840_small_sysmem += 1ULL;
+                                     rp.render_mode = NM_RENDER_MODE_SYSMEM;
++                                } else if (limits.chip_id == NM_ADRENO840_CHIP_ID && a840_sysmem_first_mode() != 0u &&
++                                           !has_transient_color && !has_memoryless_ds && any_persistent_color) {
++                                    // iceland NMPERF (0041): sysmem-first, see a840_sysmem_first_mode. A scissored
++                                    // pass is taken only in mode 2; in mode 1 it keeps GMEM and is counted.
++                                    if (!has_scissor_cmd || a840_sysmem_first_mode() == 2u) {
++                                        batch_a840_sysmem_first += 1ULL;
++                                        rp.render_mode = NM_RENDER_MODE_SYSMEM;
++                                    } else {
++                                        batch_a840_scissor_gmem += 1ULL;
++                                    }
+                                 } else
+ #endif
+                                 if ((is_a750_chip || sPreferSysmem1xA740) &&
+@@ -6211,6 +6269,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         if (batch_a840_fbd_passes > 0ULL) {
+             g_pm4_a840_fbd_passes.fetch_add(batch_a840_fbd_passes, std::memory_order_relaxed);
+         }
++        if (batch_a840_sysmem_first > 0ULL) {
++            g_pm4_a840_sysmem_first.fetch_add(batch_a840_sysmem_first, std::memory_order_relaxed);
++        }
++        if (batch_a840_scissor_gmem > 0ULL) {
++            g_pm4_a840_scissor_gmem.fetch_add(batch_a840_scissor_gmem, std::memory_order_relaxed);
++        }
+ #endif
+     }
+     return st;
+@@ -6742,6 +6806,8 @@ void nm_pm4_a740_reset_pass_emit_stats(void) {
+     nm::pm4::g_pm4_a840_fbd_draws.store(0ULL, std::memory_order_relaxed);
+     nm::pm4::g_pm4_a840_fbd_fetch_draws.store(0ULL, std::memory_order_relaxed);
+     nm::pm4::g_pm4_a840_fbd_passes.store(0ULL, std::memory_order_relaxed);
++    nm::pm4::g_pm4_a840_sysmem_first.store(0ULL, std::memory_order_relaxed);
++    nm::pm4::g_pm4_a840_scissor_gmem.store(0ULL, std::memory_order_relaxed);
+ #endif
+ }
+ 
+@@ -6774,6 +6840,14 @@ void nm_pm4_a8xx_get_a840_fb_fetch_drain(NmPm4A840FbFetchDrainStats *out_stats)
+     out_stats->fetch_draws = nm::pm4::g_pm4_a840_fbd_fetch_draws.load(std::memory_order_relaxed);
+     out_stats->passes = nm::pm4::g_pm4_a840_fbd_passes.load(std::memory_order_relaxed);
+ }
++
++void nm_pm4_a8xx_get_a840_sysmem_first(NmPm4A840SysmemFirstStats *out_stats) {
++    if (!out_stats) return;
++    out_stats->mode = nm::pm4::a840_sysmem_first_mode();
++    out_stats->reserved = 0u;
++    out_stats->passes = nm::pm4::g_pm4_a840_sysmem_first.load(std::memory_order_relaxed);
++    out_stats->scissor_gmem = nm::pm4::g_pm4_a840_scissor_gmem.load(std::memory_order_relaxed);
++}
+ #endif
+ 
+ int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap, uint32_t *cmd_index_out,
+diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+index 356641a..daa8892 100644
+--- a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
++++ b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+@@ -83,6 +83,18 @@ typedef struct NmPm4A840FbFetchDrainStats {
+     uint64_t passes;
+ } NmPm4A840FbFetchDrainStats;
+ void nm_pm4_a8xx_get_a840_fb_fetch_drain(NmPm4A840FbFetchDrainStats *out_stats);
++/* iceland NMPERF (0041): the Adreno 840 sysmem-first rule. mode: 0 off (NATIVE_METAL_A840_SYSMEM_FIRST=0 or the boot
++ * word nm-sysmem-first=0), 1 unscissored passes (default), 2 scissored passes too (NATIVE_METAL_A840_SYSMEM_FIRST=2).
++ * passes: passes the rule sent to sysmem (also counted in sysmem_emitted; not those the compositor or small-pass rule
++ * took first); scissor_gmem: scissored passes the rule would take in mode 2 that kept GMEM (mode 1 only).
++ * Reset by nm_pm4_a8xx_reset_pass_emit_stats. */
++typedef struct NmPm4A840SysmemFirstStats {
++    uint32_t mode;
++    uint32_t reserved;
++    uint64_t passes;
++    uint64_t scissor_gmem;
++} NmPm4A840SysmemFirstStats;
++void nm_pm4_a8xx_get_a840_sysmem_first(NmPm4A840SysmemFirstStats *out_stats);
+ void nm_pm4_a8xx_reset_pass_emit_stats(void);
+ 
+ #ifdef __cplusplus
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index cc3e25c..0cbd3d5 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -41,8 +41,15 @@
+ // GMEM scissor clip (upstream code; iceland 0034): a GMEM pass scissored to a corner replays only the tiles that
+ // touch the scissor on the A840. NATIVE_METAL_DISABLE_GMEM_SCISSOR_CLIP=1 turns the clip off.
+ //
++// Sysmem-first (iceland 0041): an A840 1x pass the planner asked for in GMEM that neither rule above takes, without
++// framebuffer fetch, transient colour or memoryless depth, goes to sysmem when it sets no viewport or scissor (mode
++// 1, built in), scissored ones too with NATIVE_METAL_A840_SYSMEM_FIRST=2; =0 is the stream before 0041. Counted by
++// nm_pm4_a8xx_get_a840_sysmem_first (passes, and scissored passes it left in GMEM in mode 1).
++//
+ // usage: a8xx_perf_rules_test on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fbd-off|fbd-all|fbd-spm
+-//        [batch-dir]
++//        |first-off|first-2 [batch-dir]
++//   first-off the caller has set only NATIVE_METAL_A840_SYSMEM_FIRST=0; first-2 only NATIVE_METAL_A840_SYSMEM_FIRST=2
++//   (off: the caller has also set NATIVE_METAL_A840_SYSMEM_FIRST=0)
+ //   batch-dir: the A840 UBWC cases' batches are also written there (<case>.batch), for pm4_batch_to_rd and cffdump
+ //   on        built-in defaults (no switch in the environment)
+ //   comp-off  the caller has set only NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM=1
+@@ -488,8 +495,10 @@ struct ModeCase {
+     bool scissored = false;           // the pass sets a viewport and scissor (a partial repaint): never an A840 rule's
+ };
+ 
+-// on: no switch set. comp_off: only NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM=1 is set.
+-void test_pass_mode_rules(bool on, bool comp_off, const char *batch_dir) {
++// on: no switch set. comp_off: only NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM=1 is set. sf_mode: the sysmem-first
++// mode of this run (iceland 0041: 1 built in, 0 with NATIVE_METAL_A840_SYSMEM_FIRST=0 or in "off", 2 with =2): an
++// A840 pass neither rule above takes goes to sysmem by it, unscissored in mode 1, every one in mode 2.
++void test_pass_mode_rules(bool on, bool comp_off, uint32_t sf_mode, const char *batch_dir) {
+     constexpr uint32_t kA840 = 0x44050a31u, kA830 = NM_ADRENO830_CHIP_ID, kA740 = 0x43050a01u;
+     const ModeCase cases[] = {
+         {"A840 256x256 1 draw load", kA840, true, {NM_RENDER_MODE_GMEM, 256, 256, 1, NM_LOAD_ACTION_LOAD}, true},
+@@ -543,19 +552,29 @@ void test_pass_mode_rules(bool on, bool comp_off, const char *batch_dir) {
+         const uint64_t ubwc = nm_pm4_a8xx_get_a840_ubwc_passes();
+         const bool want_comp = on && k.comp_when_on;
+         const bool want_small = (on && k.small_when_on) || (comp_off && (k.small_when_on || k.small_when_comp_off));
+-        const bool want_sysmem = want_comp || want_small;
++        const bool first_cand = k.chip == kA840 && sf_mode != 0u && !want_comp && !want_small;
++        const bool want_first = first_cand && (!k.scissored || sf_mode == 2u);
++        const bool want_scis = first_cand && k.scissored && sf_mode == 1u;
++        const bool want_sysmem = want_comp || want_small || want_first;
+         const bool want_ubwc = k.pass.ubwc && k.chip == kA840;
++        NmPm4A840SysmemFirstStats sf{};
++        nm_pm4_a8xx_get_a840_sysmem_first(&sf);
+         CHECK(ps.gmem_emitted == (want_sysmem ? 0u : 1u) && ps.sysmem_emitted == (want_sysmem ? 1u : 0u) &&
+-                  small == (want_small ? 1u : 0u) && comp == (want_comp ? 1u : 0u) && ubwc == (want_ubwc ? 1u : 0u),
+-              "%s: gmem=%llu sysmem=%llu a840_small=%llu a840_comp=%llu a840_ubwc=%llu, want %s", k.name,
++                  small == (want_small ? 1u : 0u) && comp == (want_comp ? 1u : 0u) && ubwc == (want_ubwc ? 1u : 0u) &&
++                  sf.mode == sf_mode && sf.passes == (want_first ? 1u : 0u) && sf.scissor_gmem == (want_scis ? 1u : 0u),
++              "%s: gmem=%llu sysmem=%llu a840_small=%llu a840_comp=%llu a840_ubwc=%llu sysmem_first mode=%u passes=%llu "
++              "scissor_gmem=%llu, want %s (mode %u)", k.name,
+               static_cast<unsigned long long>(ps.gmem_emitted), static_cast<unsigned long long>(ps.sysmem_emitted),
+               static_cast<unsigned long long>(small), static_cast<unsigned long long>(comp),
+-              static_cast<unsigned long long>(ubwc),
+-              want_comp ? "sysmem by the compositor rule" : want_small ? "sysmem by the small-pass rule" : "GMEM");
+-        std::printf("%-30s gmem=%llu sysmem=%llu a840_small=%llu a840_comp=%llu a840_ubwc=%llu\n", k.name,
+-                    static_cast<unsigned long long>(ps.gmem_emitted), static_cast<unsigned long long>(ps.sysmem_emitted),
+-                    static_cast<unsigned long long>(small), static_cast<unsigned long long>(comp),
+-                    static_cast<unsigned long long>(ubwc));
++              static_cast<unsigned long long>(ubwc), sf.mode, static_cast<unsigned long long>(sf.passes),
++              static_cast<unsigned long long>(sf.scissor_gmem),
++              want_comp ? "sysmem by the compositor rule" : want_small ? "sysmem by the small-pass rule"
++              : want_first ? "sysmem by the sysmem-first rule" : "GMEM", sf_mode);
++        std::printf("%-30s gmem=%llu sysmem=%llu a840_small=%llu a840_comp=%llu a840_ubwc=%llu first=%llu scis=%llu\n",
++                    k.name, static_cast<unsigned long long>(ps.gmem_emitted),
++                    static_cast<unsigned long long>(ps.sysmem_emitted), static_cast<unsigned long long>(small),
++                    static_cast<unsigned long long>(comp), static_cast<unsigned long long>(ubwc),
++                    static_cast<unsigned long long>(sf.passes), static_cast<unsigned long long>(sf.scissor_gmem));
+     }
+ }
+ 
+@@ -1191,20 +1210,98 @@ void test_fb_fetch_drain(uint32_t want_mode, bool spm) {
+     }
+ }
+ 
++// iceland NMPERF (0041): the A840 sysmem-first rule beyond the pass-mode table: a large linear pass and a depth pass
++// the planner asked for in GMEM go to sysmem (mode 1 and 2), a scissored one only in mode 2 (counted as scissor_gmem
++// in mode 1), a framebuffer-fetch pass keeps GMEM in every mode, the A830 on the same instance keeps GMEM, a pass the
++// planner asked for in sysmem is not counted. sf_mode: this run's mode (0, 1, 2).
++void test_sysmem_first(uint32_t sf_mode) {
++    constexpr uint32_t kA840 = 0x44050a31u, kA830 = NM_ADRENO830_CHIP_ID;
++    constexpr uint32_t G = NM_RENDER_MODE_GMEM, Y = NM_RENDER_MODE_SYSMEM, L = NM_LOAD_ACTION_LOAD;
++    struct {
++        const char *name;
++        uint32_t chip;
++        int kind; // 0 make_batch, 1 make_fbf_batch with a reading pipeline
++        Pass pass;
++        bool scissored;
++        bool want_first[3]; // taken by the rule in modes 0, 1, 2
++        bool want_scis[3];  // counted as a scissored pass kept in GMEM in modes 0, 1, 2
++        bool asked_sysmem;
++    } const cases[] = {
++        {"A840 linear 3392x2400 9 draws", kA840, 0, {G, 3392, 2400, 9, L}, false, {false, true, true},
++         {false, false, false}, false},
++        {"A840 linear 3392x2400 scissored", kA840, 0, {G, 3392, 2400, 9, L}, true, {false, false, true},
++         {false, true, false}, false},
++        {"A840 depth 1024x768 6 draws", kA840, 0, {G, 1024, 768, 6, NM_LOAD_ACTION_CLEAR, false, true}, false,
++         {false, true, true}, {false, false, false}, false},
++        {"A840 fetch pass unscissored", kA840, 1, {G, 0, 0, 0, L}, false, {false, false, false}, {false, false, false},
++         false},
++        {"A840 fetch pass scissored", kA840, 1, {G, 0, 0, 0, L}, true, {false, false, false}, {false, false, false},
++         false},
++        {"A840 sysmem asked 3392x2400", kA840, 0, {Y, 3392, 2400, 9, L}, false, {false, false, false},
++         {false, false, false}, true},
++        {"A830 linear 3392x2400 9 draws", kA830, 0, {G, 3392, 2400, 9, L}, false, {false, false, false},
++         {false, false, false}, false},
++    };
++    for (const auto &k : cases) {
++        nm_pm4_a8xx_reset_pass_emit_stats();
++        std::vector<uint32_t> words;
++        const std::vector<uint8_t> batch =
++            k.kind == 1 ? make_fbf_batch(k.pass.mode, true, k.scissored) : make_batch(k.pass, k.scissored);
++        const NmEmitStatus st = emit(k.chip, true, batch, &words);
++        CHECK(st == NM_EMIT_OK && !words.empty(), "%s: emit rc=%d [%s]", k.name, static_cast<int>(st),
++              nm_pm4_a8xx_last_error_detail());
++        NmPm4PassEmitStats ps{};
++        nm_pm4_a8xx_get_pass_emit_stats(&ps);
++        NmPm4A840SysmemFirstStats sf{};
++        nm_pm4_a8xx_get_a840_sysmem_first(&sf);
++        const bool first = k.want_first[sf_mode];
++        const bool scis = k.want_scis[sf_mode];
++        const bool sysmem = first || k.asked_sysmem;
++        CHECK(sf.mode == sf_mode && sf.passes == (first ? 1u : 0u) && sf.scissor_gmem == (scis ? 1u : 0u) &&
++                  ps.sysmem_emitted == (sysmem ? 1u : 0u) && ps.gmem_emitted == (sysmem ? 0u : 1u),
++              "%s: mode=%u passes=%llu scissor_gmem=%llu gmem=%llu sysmem=%llu; want mode %u, %s%s", k.name, sf.mode,
++              static_cast<unsigned long long>(sf.passes), static_cast<unsigned long long>(sf.scissor_gmem),
++              static_cast<unsigned long long>(ps.gmem_emitted), static_cast<unsigned long long>(ps.sysmem_emitted),
++              sf_mode, sysmem ? "sysmem" : "GMEM", first ? " by the rule" : scis ? ", counted scissored" : "");
++        std::printf("%-34s mode=%u first=%llu scis=%llu gmem=%llu sysmem=%llu words=%u\n", k.name, sf.mode,
++                    static_cast<unsigned long long>(sf.passes), static_cast<unsigned long long>(sf.scissor_gmem),
++                    static_cast<unsigned long long>(ps.gmem_emitted), static_cast<unsigned long long>(ps.sysmem_emitted),
++                    static_cast<unsigned>(words.size()));
++    }
++}
++
+ } // namespace
+ 
+ int main(int argc, char **argv) {
+     static const char *const kModes[] = {"on",       "off",          "comp-off", "lrz-off", "clear-off", "clip-off",
+-                                         "fsync-on", "fsync-refused", "fbd-off",  "fbd-all", "fbd-spm"};
++                                         "fsync-on", "fsync-refused", "fbd-off",  "fbd-all", "fbd-spm",
++                                         "first-off", "first-2"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+         std::fprintf(stderr,
+                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fbd-off|fbd-all|"
+-                     "fbd-spm [batch-dir]\n",
++                     "fbd-spm|first-off|first-2 [batch-dir]\n",
+                      argv[0]);
+         return 2;
+     }
++    // iceland NMPERF (0041). first-off: the caller has set only NATIVE_METAL_A840_SYSMEM_FIRST=0 (every other test
++    // as "on", the stream before 0041); first-2: only NATIVE_METAL_A840_SYSMEM_FIRST=2 (the pass-mode table and the
++    // sysmem-first cases only: scissored passes go to sysmem, which the clip / FastSync / clear cases do not model).
++    const bool first_off = std::strcmp(argv[1], "first-off") == 0;
++    const bool first_2 = std::strcmp(argv[1], "first-2") == 0;
++    const uint32_t sf_mode = (first_off || std::strcmp(argv[1], "off") == 0) ? 0u : first_2 ? 2u : 1u;
++    if (first_2) {
++        test_pass_mode_rules(true, false, sf_mode, nullptr);
++        test_sysmem_first(sf_mode);
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: A840 sysmem-first first-2: every A840 pass no other rule takes goes to sysmem, scissored "
++                    "ones too; fetch passes and the A830 keep GMEM\n");
++        return 0;
++    }
+     const bool comp_off = std::strcmp(argv[1], "comp-off") == 0;
+     const bool lrz_off = std::strcmp(argv[1], "lrz-off") == 0;
+     const bool clear_off = std::strcmp(argv[1], "clear-off") == 0;
+@@ -1215,8 +1312,9 @@ int main(int argc, char **argv) {
+     const bool fbd_all = std::strcmp(argv[1], "fbd-all") == 0;
+     const bool fbd_spm = std::strcmp(argv[1], "fbd-spm") == 0;
+     const bool on = std::strcmp(argv[1], "on") == 0 || lrz_off || clear_off || clip_off || fsync_on || fsync_refused ||
+-                    fbd_off || fbd_all || fbd_spm;
+-    test_pass_mode_rules(on, comp_off, argc == 3 ? argv[2] : nullptr);
++                    fbd_off || fbd_all || fbd_spm || first_off;
++    test_pass_mode_rules(on, comp_off, sf_mode, argc == 3 ? argv[2] : nullptr);
++    test_sysmem_first(sf_mode);
+     test_fast_sync(fsync_on);
+     test_lrz((on || comp_off) && !lrz_off);
+     test_clear_area(on || comp_off, (on || comp_off) && !clear_off);
+@@ -1233,6 +1331,10 @@ int main(int argc, char **argv) {
+                                  : "each A840 sysmem draw of a reading pipeline is drained, no other",
+                 fbd_spm ? "; sysmem feedback passes use FLUSH_PER_OVERLAP"
+                         : "; GMEM passes, plain passes and the A830 never; FLUSH_PER_OVERLAP_AND_OVERWRITE kept");
++    std::printf("PASS: A840 sysmem-first %s: %s\n", argv[1],
++                sf_mode == 1u ? "unscissored A840 passes no other rule takes go to sysmem (large, depth, 5-draw), "
++                                "scissored ones keep GMEM and are counted; fetch passes and the A830 keep GMEM"
++                              : "off: no pass is taken by it (NATIVE_METAL_A840_SYSMEM_FIRST=0, the stream before 0041)");
+     std::printf("PASS: GMEM scissor clip %s: %s\n", argv[1],
+                 ((on || comp_off) && !clip_off) ? "a corner-scissored A840 GMEM pass replays fewer tiles"
+                                                 : "every GMEM pass replays every tile");
+@@ -1243,7 +1345,8 @@ int main(int argc, char **argv) {
+                     : "every sysmem pass clears the whole target (the upstream stream)");
+     std::printf("PASS: A840 pass-mode rules %s: %s; FastSync: %s; LRZ: %s\n", argv[1],
+                 on ? "unscissored UBWC colour passes go to sysmem by the compositor rule, unscissored small few-draw "
+-                     "passes by the small-pass rule, both counted; scissored, 5-draw, A830 and A740 passes keep GMEM"
++                     "passes by the small-pass rule, both counted; the other unscissored A840 passes by sysmem-first "
++                     "unless it is off; scissored, A830 and A740 passes keep GMEM"
+                    : comp_off ? "no pass is taken by the compositor rule; unscissored small few-draw passes (UBWC "
+                                 "too) go to sysmem; scissored passes keep GMEM"
+                               : "no pass is taken by an A840 rule",
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index d357239..d607d3a 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -7074,6 +7074,17 @@ nmv2_ios_root_unlocked:
+                    (unsigned long long)poolRiB,
+                    (unsigned long long)poolStale,
+                    (unsigned long long)a840Fbd.drained_draws);
++            // iceland NMPERF (0041): the Adreno 840 sysmem-first rule (emitter.cpp a840_sysmem_first_mode), on its
++            // own line at the nmv2-pass-emit cadence so the rules anchored at that line's end stay valid:
++            //   nmv2-sysmem-first mode=<0|1|2> passes=<taken by the rule> scissor_gmem=<scissored, kept GMEM>
++            //                     gmem=<all GMEM passes> sysmem=<all sysmem passes> submits=<n>
++            if (statsGen8) {
++                NmPm4A840SysmemFirstStats sf{};
++                nm_pm4_a8xx_get_a840_sysmem_first(&sf);
++                os_log(nm_v2_os_log(), "nmv2-sysmem-first mode=%u passes=%llu scissor_gmem=%llu gmem=%llu sysmem=%llu submits=%u",
++                       sf.mode, (unsigned long long)sf.passes, (unsigned long long)sf.scissor_gmem,
++                       (unsigned long long)ps.gmem_emitted, (unsigned long long)ps.sysmem_emitted, n);
++            }
+         }
+     };
+     if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
+-- 
+2.43.0
+

@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 11:49:27 +0200
+Subject: [PATCH 42/42] objc: count the CPU time of each commit and log it
+
+Lane NMPERF (7 Dec): the tablet logs give the GPU side of a
+WindowServer frame (dcvs busy, late direct swaps) and the kernel's
+import clean (kfix1: mean 3.7 ms, longest 13.7 ms per WindowServer
+submission), but not what the front end itself costs per command
+buffer: import seeds, the plan, the PM4 emit and the kernel submit.
+That decides whether leads on the CPU side (submit batching, plan
+arenas, the emitter's scratch reuse) are worth a run.
+
+- Every chip. -_commitBatchWithLiveSeeds:outFence: reads the uptime
+  clock on entry and after a successful commit call and keeps, per
+  process, the count, the sum, the longest, and how many took 2 ms or
+  more and 8 ms or more. Logged with the nmv2-pass-emit cadence (16th,
+  64th, then every 256th commit):
+    nmv2-commit-time on=1 commits= mean_us= max_us= over2ms= over8ms=
+- Built in and on (two clock reads per commit). Off for one process:
+  NATIVE_METAL_DISABLE_COMMIT_TIME=1; for every process: the boot word
+  nm-commit-time=0 (nm_v2_nmx_switch_on, as 0039's switches). Off, the
+  line says on=0 with zeros. No PM4, Rust or compiler change.
+
+The switch reader was compiled out of the .mm and run on the project
+PC (g++ / clang++ -Werror, ASan / UBSan); the ObjC parts were not
+compiled there (no macOS SDK): the CI job does. Not run on a GPU.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../NativeAdrenoMetalV2.mm                    | 32 +++++++++++++++++++
+ 1 file changed, 32 insertions(+)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index d607d3a..ed29572 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -6955,6 +6955,28 @@ nmv2_ios_root_unlocked:
+ - (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
+                             outFence:(uint64_t *)outFence {
+     if (!_dev || !batch) return NM_V2_ERR_BACKEND;
++    // iceland NMPERF (0042): the CPU time of a commit, from here to the return of the commit call (import seeds,
++    // the plan, the PM4 emit and the kernel submit; not the GPU's work), per process: commits, mean, longest, and
++    // how many took 2 ms or more and 8 ms or more. Logged with the nmv2-pass-emit cadence as
++    //   nmv2-commit-time on=1 commits=<n> mean_us=<us> max_us=<us> over2ms=<n> over8ms=<n>
++    // NATIVE_METAL_DISABLE_COMMIT_TIME=1 (one process) or the boot word nm-commit-time=0 (every process) turn the
++    // two clock reads off; the line then says on=0 once with zeros.
++    static const bool sCommitTimeOn = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_COMMIT_TIME", "nm-commit-time=0");
++    static std::atomic<uint64_t> sCommitTimeN{0ULL}, sCommitTimeSumNs{0ULL}, sCommitTimeMaxNs{0ULL};
++    static std::atomic<uint64_t> sCommitTimeOver2{0ULL}, sCommitTimeOver8{0ULL};
++    const uint64_t commitT0Ns = sCommitTimeOn ? nm_v2_uptime_ns() : 0ULL;
++    auto recordCommitTime = [commitT0Ns]() {
++        if (!sCommitTimeOn) return;
++        const uint64_t t1 = nm_v2_uptime_ns();
++        const uint64_t dt = (t1 > commitT0Ns) ? (t1 - commitT0Ns) : 0ULL;
++        sCommitTimeN.fetch_add(1ULL, std::memory_order_relaxed);
++        sCommitTimeSumNs.fetch_add(dt, std::memory_order_relaxed);
++        uint64_t cur = sCommitTimeMaxNs.load(std::memory_order_relaxed);
++        while (dt > cur && !sCommitTimeMaxNs.compare_exchange_weak(cur, dt, std::memory_order_relaxed)) {
++        }
++        if (dt >= 2000000ULL) sCommitTimeOver2.fetch_add(1ULL, std::memory_order_relaxed);
++        if (dt >= 8000000ULL) sCommitTimeOver8.fetch_add(1ULL, std::memory_order_relaxed);
++    };
+     _cpuDirtyEpoch.fetch_add(1ULL, std::memory_order_acq_rel);
+     static dispatch_once_t cpuTagOnce;
+     static BOOL cpuTagDisabled = NO;
+@@ -7085,11 +7107,20 @@ nmv2_ios_root_unlocked:
+                        sf.mode, (unsigned long long)sf.passes, (unsigned long long)sf.scissor_gmem,
+                        (unsigned long long)ps.gmem_emitted, (unsigned long long)ps.sysmem_emitted, n);
+             }
++            // iceland NMPERF (0042): the commit CPU time (see recordCommitTime above).
++            const uint64_t ctN = sCommitTimeN.load(std::memory_order_relaxed);
++            os_log(nm_v2_os_log(), "nmv2-commit-time on=%u commits=%llu mean_us=%llu max_us=%llu over2ms=%llu over8ms=%llu",
++                   sCommitTimeOn ? 1u : 0u, (unsigned long long)ctN,
++                   (unsigned long long)(ctN ? (sCommitTimeSumNs.load(std::memory_order_relaxed) / ctN / 1000ULL) : 0ULL),
++                   (unsigned long long)(sCommitTimeMaxNs.load(std::memory_order_relaxed) / 1000ULL),
++                   (unsigned long long)sCommitTimeOver2.load(std::memory_order_relaxed),
++                   (unsigned long long)sCommitTimeOver8.load(std::memory_order_relaxed));
+         }
+     };
+     if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
+         const int32_t crc = nm_v2_batch_commit(_dev, batch, outFence);
+         if (crc == NM_V2_OK) {
++            recordCommitTime();
+             logPassEmitPeriodic();
+             const uint64_t nowNs = nm_v2_uptime_ns();
+             const uint64_t deadlineNs = (nowNs <= UINT64_MAX - 3000ULL * 1000ULL * 1000ULL)
+@@ -7154,6 +7185,7 @@ nmv2_ios_root_unlocked:
+     const uint32_t count = !heapSeeds.empty() ? (uint32_t)heapSeeds.size() : stackCount;
+     const int32_t crc = nm_v2_batch_commit_with_seeds(_dev, batch, ptr, count, outFence);
+     if (crc == NM_V2_OK) {
++        recordCommitTime();
+         logPassEmitPeriodic();
+         const uint64_t nowNs = nm_v2_uptime_ns();
+         const uint64_t deadlineNs = (nowNs <= UINT64_MAX - 3000ULL * 1000ULL * 1000ULL)
+-- 
+2.43.0
+

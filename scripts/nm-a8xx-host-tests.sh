@@ -16,7 +16,10 @@
 #                         NATIVE_METAL_DISABLE_FAST_SYNC=1 (fsync-refused); patch 0038: the framebuffer-fetch
 #                         drain before the reading draws of an A840 sysmem pass (every mode), before every draw of
 #                         it with NATIVE_METAL_FB_FETCH_DRAIN=2 (fbd-all), FLUSH_PER_OVERLAP with
-#                         NATIVE_METAL_FB_FETCH_SPM=1 (fbd-spm); =0 (fbd-off) is the next step of nm.yml
+#                         NATIVE_METAL_FB_FETCH_SPM=1 (fbd-spm); =0 (fbd-off) is the next step of nm.yml;
+#                         patch 0041: the A840 sysmem-first rule (unclipped passes no other rule takes go to
+#                         sysmem; scissored ones too with NATIVE_METAL_A840_SYSMEM_FIRST=2, first-2; =0, first-off,
+#                         is a step of nm.yml; the "off" run sets it to 0 with the other off switches)
 #   air_tag_a / _b        patch 0032: the build tag in the AIR disk cache's key and file header (two tags, real
 #                         air_cache.cpp: different keys, MISMATCH across tags, HIT within one; no tag = no compile)
 # Nothing runs on a GPU. Inputs: ./nm (NativeMetal with the patch series), $RUST, $SDK_PATH. Logs: artifacts/nm.
@@ -50,7 +53,7 @@ src=("$pm4/src/ib_writer.cpp" "$pm4/src/emitter.cpp" "$pm4/src/sysmem_3d.cpp" "$
 "$W/a8xx_perf_rules_test" on 2>&1 | tee -a "$log"
 NATIVE_METAL_A840_SMALL_PASS_PIXELS=0 NATIVE_METAL_DISABLE_FAST_SYNC=1 NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM=1 \
     NATIVE_METAL_DISABLE_LRZ=1 NATIVE_METAL_DISABLE_A840_SYSMEM_CLEAR_AREA=1 NATIVE_METAL_DISABLE_GMEM_SCISSOR_CLIP=1 \
-    "$W/a8xx_perf_rules_test" off 2>&1 | tee -a "$log"
+    NATIVE_METAL_A840_SYSMEM_FIRST=0 "$W/a8xx_perf_rules_test" off 2>&1 | tee -a "$log"
 NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM=1 "$W/a8xx_perf_rules_test" comp-off 2>&1 | tee -a "$log"
 NATIVE_METAL_DISABLE_LRZ=1 "$W/a8xx_perf_rules_test" lrz-off 2>&1 | tee -a "$log"
 NATIVE_METAL_DISABLE_A840_SYSMEM_CLEAR_AREA=1 "$W/a8xx_perf_rules_test" clear-off 2>&1 | tee -a "$log"
@@ -60,6 +63,7 @@ NATIVE_METAL_ENABLE_FAST_SYNC=1 NATIVE_METAL_DISABLE_FAST_SYNC=1 "$W/a8xx_perf_r
     | tee -a "$log"
 NATIVE_METAL_FB_FETCH_DRAIN=2 "$W/a8xx_perf_rules_test" fbd-all 2>&1 | tee -a "$log"
 NATIVE_METAL_FB_FETCH_SPM=1 "$W/a8xx_perf_rules_test" fbd-spm 2>&1 | tee -a "$log"
+NATIVE_METAL_A840_SYSMEM_FIRST=2 "$W/a8xx_perf_rules_test" first-2 2>&1 | tee -a "$log"
 
 # Patch 0032: the build tag in the AIR compiler revision (the disk shader cache's key and file header). air-to-nir's
 # real air_cache.cpp, built twice with two tags: the keys differ, a file written under tag A is refused (MISMATCH)
