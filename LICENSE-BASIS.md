@@ -6,7 +6,7 @@ job of `.github/workflows/nm.yml` may be published here. Attribution and the MIT
 ## Why patch series and not vendored trees
 
 The job fetches UniXNU/NativeMetal at its public commit `e6fc48081f8ccf01c17d11fe4aabb98128549158` and applies
-`patches/nativemetal-nm/0001-0054` (no 0013 and 0023, see below) with `git am`, and it fetches Mesa at the public commit
+`patches/nativemetal-nm/0001-0055` (no 0013 and 0023, see below) with `git am`, and it fetches Mesa at the public commit
 `64d51cb791a6b34f1eea277bf64fda9483cee065` (branch `staging/26.3`) and applies `patches/mesa-iceland-nm/0001-0103`
 with `git am`, as this repository already does for Mesa and AdrenoMetal in its other workflows (fixed public commits
 plus patches). This repository therefore carries only the changes, not the 194 upstream NativeMetal files or the Mesa
@@ -35,6 +35,7 @@ sheng / Jelly10086), all MIT. The series is re-made on it, every patch number ke
 | 0052 | new, ours: on gen8 the purge of Volatile / Empty backing (buffers, textures, empty heaps) stays built in as in f884d7e, `NATIVE_METAL_ENABLE_VOLATILE_PURGE=0` turns it off; bd92010 made it opt-in on every chip and other chips keep that; the runtime test checks per configuration; `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm`, `objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm` (SPDX MIT) |
 | 0053 | new, ours: on gen8 `NATIVE_METAL_SINGLE_SAMPLE` stays on by default as in f884d7e (bd92010 made it opt-in on every chip; `=0` gives real 2x/4x MSAA); on gen8 a slab-backed texture (bd92010's small linear textures) is not purged on Empty, as slab buffers are not; runtime test: test_r4 uses a texture above the slab limit, test_r7 checks the default on the A840 mock; `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm`, `objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm` (SPDX MIT) |
 | 0054 | new, ours: gen8 turns on six of the A840's own features, each a switch read once (on by default on gen8, `=0` off; A7XX unchanged): NM_A840_D24S8, NM_A840_ASTC, NM_A840_ETC2, NM_A840_XR10 (BGR10_XR only), NM_A840_A2D_COPY, NM_A840_UBWC_DEPTH / NM_A840_UBWC_TEX; methods from Mesa Turnip (MIT) in the pinned mesa-iceland-nm tree (fd6_format_table.c, tu_image.cc, tu_clear_blit.cc, tu_cmd_buffer.cc); schema, Rust, C++ pm4 and `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` (SPDX MIT) |
+| 0055 | new, ours: gen8 offers 8x MSAA behind NM_A840_MSAA8 (on by default on gen8, `=0` off; A7XX unchanged): sample-count answer, creation gates for <=64 bpp, UBWC / TILED_6_3 layouts, MSAA_EIGHT, sysmem resolve, GMEM planner; methods from Mesa Turnip (MIT) in the pinned mesa-iceland-nm tree (tu_formats.cc, fd6_layout.c); C++ pm4, Rust metal-plan and `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` (SPDX MIT) |
 | 0031 (8 Dec fix) | the boot-word reader also serves upstream's new MSL library cache (078fad7), so it is built wherever that cache is (AIR compiler or host test) |
 
 ## The series from 6 to 7 Dec 2026 (rebase onto NativeMetal f884d7e, Mesa pin mesa-iceland-nm)

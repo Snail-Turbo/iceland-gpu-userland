@@ -1,0 +1,464 @@
+From 24f03b2b9b7b1c44f305765eb97860e2905b12df Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 22:10:37 +0200
+Subject: [PATCH] objc/pm4: the A840 offers 8x MSAA, behind a switch (iceland
+ NMF2)
+
+Gen8 only (A830/A840); A7XX behaves as before. NM_A840_MSAA8 is read once, on by default on gen8, `=0` off:
+supportsTextureSampleCount:8 answers YES and the heap / owned / linear / pipeline creation paths accept 8
+samples for formats of 64 bpp or less (Turnip tu_formats.cc:654-657). The UBWC / TILED_6_3 layouts, map_samples
+(MSAA_EIGHT), the sysmem resolve and the GMEM planner take 8 samples on gen8 only (UBWC block sizes from Mesa
+fd6_layout.c fdl6_get_ubwc_blockwidth, <=2 cpp at 8x = {4,2}). Gen8's single-sample default (0053) still applies
+unless NATIVE_METAL_SINGLE_SAMPLE=0. The ObjC runtime test expects 8x on the A840 mock and not on A7XX / =0.
+
+Methods from Mesa Turnip (MIT) in the pinned mesa-iceland-nm tree. Host tests 102/102; example streams unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cpp/pm4-a740/src/gmem_a740.cpp                | 26 +++++++-
+ cpp/pm4-a740/src/sysmem_3d.cpp                | 21 ++++++-
+ cpp/pm4-a740/src/ubwc_a740.cpp                | 14 ++++-
+ cpp/pm4-a8xx/tests/a8xx_desc_route_test.cpp   | 39 ++++++++++++
+ .../NativeAdrenoMetalV2.mm                    | 60 +++++++++++++++----
+ .../tests/nmv2_objc_runtime_test.mm           |  9 ++-
+ rust/metal-plan/src/layout.rs                 | 12 +++-
+ rust/metal-plan/src/lib.rs                    |  9 +++
+ 8 files changed, 169 insertions(+), 21 deletions(-)
+
+diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
+index 82c1f9b..004c282 100644
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -11,6 +11,7 @@
+ #include <algorithm>
+ #include <bit>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <utility>
+ #include <vector>
+@@ -199,10 +200,28 @@ enum a6xx_depth_format map_gmem_depth_format(uint16_t fmt) {
+     }
+ }
+ 
++// iceland NMF2 (NM_A840_MSAA8): 8x only on gen8 with the switch on (Mesa tu_formats.cc:654-657;
++// NM creation gates keep A7XX at 1/2/4 so A7XX streams stay byte-identical).
++static bool a840_msaa8_env_on() {
++    static const bool sOn = []() {
++        const char *e = getenv("NM_A840_MSAA8");
++        return !(e && e[0] == '0');
++    }();
++    return sOn;
++}
++
+ enum a3xx_msaa_samples map_gmem_samples(uint32_t sample_count, bool &msaa_disable) {
+     switch (sample_count) {
+         case 2: msaa_disable = false; return MSAA_TWO;
+         case 4: msaa_disable = false; return MSAA_FOUR;
++        case 8:
++            if constexpr (nm::kPm4Gen8) {
++                if (a840_msaa8_env_on()) {
++                    msaa_disable = false;
++                    return MSAA_EIGHT;
++                }
++            }
++            [[fallthrough]];
+         default: msaa_disable = true; return MSAA_ONE;
+     }
+ }
+@@ -1391,7 +1410,12 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
+     const uint32_t samples = rp->sample_count ? rp->sample_count : 1u;
+-    if (samples != 1u && samples != 2u && samples != 4u) {
++    // iceland NMF2 (NM_A840_MSAA8): accept 8 only on gen8 chips with the switch on.
++    const bool chip_gen8 = nm::kPm4Gen8 || chip_id == NM_ADRENO830_CHIP_ID ||
++                           chip_id == NM_ADRENO830_CHIP_ID_KGSL ||
++                           chip_id == NM_ADRENO840_CHIP_ID;
++    if (samples != 1u && samples != 2u && samples != 4u &&
++        !(samples == 8u && chip_gen8 && a840_msaa8_env_on())) {
+         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+     }
+ 
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index 8fdd528..e7596ab 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -428,6 +428,16 @@ void extract_sysmem_stencil_actions(const NmRenderPassAttachmentDesc &ds,
+     }
+ }
+ 
++// iceland NMF2 (NM_A840_MSAA8): 8x MSAA exists only on gen8 (A830/A840) with the switch on
++// (Mesa tu_formats.cc:654-657, CHIP >= A7XX in Turnip; NM creation gates keep A7XX at 1/2/4).
++static bool a840_msaa8_env_on() {
++    static const bool sOn = []() {
++        const char *e = getenv("NM_A840_MSAA8");
++        return !(e && e[0] == '0');
++    }();
++    return sOn;
++}
++
+ enum a3xx_msaa_samples map_samples(uint32_t sample_count, bool &msaa_disable_out) {
+     switch (sample_count) {
+         case 2:
+@@ -436,6 +446,14 @@ enum a3xx_msaa_samples map_samples(uint32_t sample_count, bool &msaa_disable_out
+         case 4:
+             msaa_disable_out = false;
+             return MSAA_FOUR;
++        case 8:
++            if constexpr (nm::kPm4Gen8) {
++                if (a840_msaa8_env_on()) {
++                    msaa_disable_out = false;
++                    return MSAA_EIGHT;
++                }
++            }
++            [[fallthrough]];
+         default:
+             msaa_disable_out = true;
+             return MSAA_ONE;
+@@ -1666,7 +1684,8 @@ NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
+                                       const NmRenderPassAttachmentDesc &dst_1x,
+                                       uint32_t render_w, uint32_t render_h,
+                                       uint32_t sample_count) {
+-    if ((sample_count != 2u && sample_count != 4u) ||
++    if ((sample_count != 2u && sample_count != 4u &&
++         !(sample_count == 8u && nm::kPm4Gen8 && a840_msaa8_env_on())) ||
+         render_w == 0 || render_h == 0 ||
+         src_msaa.width < render_w || src_msaa.height < render_h ||
+         dst_1x.width < render_w || dst_1x.height < render_h ||
+diff --git a/cpp/pm4-a740/src/ubwc_a740.cpp b/cpp/pm4-a740/src/ubwc_a740.cpp
+index 5dbf3b5..fb5d16a 100644
+--- a/cpp/pm4-a740/src/ubwc_a740.cpp
++++ b/cpp/pm4-a740/src/ubwc_a740.cpp
+@@ -213,6 +213,10 @@ bool get_ubwc_blocksize(uint16_t fmt, uint32_t base_cpp, uint32_t samples,
+         if (samples == 4u) {
+             bw_out = 4u; bh_out = 4u; return true;
+         }
++        if (samples == 8u) {
++            // Mesa fd6_layout.c fdl6_get_ubwc_blockwidth (pinned tree): <=2cpp @8x is {4,2}.
++            bw_out = 4u; bh_out = 2u; return true;
++        }
+         return false;
+     }
+     const uint32_t cpp = base_cpp * samples;
+@@ -259,7 +263,11 @@ NmEmitStatus nm_a740_compute_ubwc4_layout(uint32_t width,
+         return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+     }
+     const uint32_t samples = sample_count ? sample_count : 1u;
+-    if (samples != 1u && samples != 2u && samples != 4u) {
++    // 8x MSAA (iceland NMF2, NM_A840_MSAA8): Mesa fd6_layout.c fdl6_get_ubwc_blockwidth has the
++    // cpp<=32 blocksize table for nr_samples==8 (and the <=2cpp@8 special case above); the A840
++    // chain advertises 8x for <=64bpp formats (tu_formats.cc:654-657). Creation gates in the
++    // ObjC layer keep A7XX at 1/2/4 exactly as before.
++    if (samples != 1u && samples != 2u && samples != 4u && samples != 8u) {
+         return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+     }
+     const uint32_t mips = mip_levels ? mip_levels : 1u;
+@@ -420,7 +428,9 @@ NmEmitStatus nm_a740_compute_tiled63_layout(uint32_t width,
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
+     const uint32_t samples = sample_count ? sample_count : 1u;
+-    if (samples != 1u && samples != 2u && samples != 4u) {
++    // 8x accepted (iceland NMF2, NM_A840_MSAA8; Mesa tu_formats.cc:654-657 <=64bpp gate is
++    // enforced by the ObjC creation paths, A7XX stays at 1/2/4 there).
++    if (samples != 1u && samples != 2u && samples != 4u && samples != 8u) {
+         return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+     }
+     const uint32_t nlayers = layers ? layers : 1u;
+diff --git a/cpp/pm4-a8xx/tests/a8xx_desc_route_test.cpp b/cpp/pm4-a8xx/tests/a8xx_desc_route_test.cpp
+index 0a9ea91..53b7189 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_desc_route_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_desc_route_test.cpp
+@@ -475,6 +475,45 @@ int main(int argc, char **argv) {
+         }
+     }
+ 
++    // ---- Batch 2 (iceland NMF2): 8x MSAA ----
++    {
++        NmA740Ubwc4Layout u{};
++        // 8x MSAA layouts (NM_A840_MSAA8): Mesa fd6_layout.c blocksize table at cpp 32 / the
++        // <=2cpp@8 special case {4,2}; 128bpp formats stay unsupported at the layout layer.
++        CHECK(nm_a740_compute_ubwc4_layout(256, 256, NM_FMT_BGRA8_UNORM, 8, 1, 1, &u) == NM_EMIT_OK &&
++                  u.cpp == 32u && u.block_width == 4u && u.block_height == 2u && u.pixel_pitch == 8192u &&
++                  u.pixel_layer_size == 2097152u && u.flag_layer_size == 8192u &&
++                  u.flag_pitch_reg_val == 0x00008001u,
++              "UBWC 8x BGRA8 cpp=%u bw=%u bh=%u pitch=%u pix=%u flag=%u reg=%x", u.cpp, u.block_width,
++              u.block_height, u.pixel_pitch, u.pixel_layer_size, u.flag_layer_size, u.flag_pitch_reg_val);
++        CHECK(nm_a740_compute_ubwc4_layout(256, 256, NM_FMT_RG8_UNORM, 8, 1, 1, &u) == NM_EMIT_OK &&
++                  u.cpp == 16u && u.block_width == 4u && u.block_height == 2u && u.pixel_pitch == 4096u &&
++                  u.total_bo_bytes == 1056768u,
++              "UBWC 8x RG8 bw=%u bh=%u pitch=%u total=%llu", u.block_width, u.block_height, u.pixel_pitch,
++              static_cast<unsigned long long>(u.total_bo_bytes));
++        CHECK(nm_a740_compute_ubwc4_layout(256, 256, NM_FMT_RGBA16_FLOAT, 8, 1, 1, &u) != NM_EMIT_OK,
++              "UBWC 8x RGBA16F (cpp 64) unsupported");
++        NmA740Tiled63Layout t{};
++        CHECK(nm_a740_compute_tiled63_layout(256, 256, NM_FMT_BGRA8_UNORM, 8, 1, &t) == NM_EMIT_OK &&
++                  t.cpp == 32u,
++              "tiled63 8x BGRA8 cpp=%u", t.cpp);
++        // An 8x descriptor packs MSAA_EIGHT in the SAMPLES field on the gen8 route.
++        {
++            NmA740TextureDescParams p = tex2d(NM_FMT_BGRA8_UNORM, 256, 256, 32, 0x1'6900'0000ULL);
++            p.sample_count = 8;
++            tiled(p, 1);
++            CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO840_CHIP_ID, &p, a) == NM_EMIT_OK, "MSAA8 pack");
++            CHECK(((a[2] & A8XX_TEX_MEMOBJ_2_SAMPLES__MASK) >> A8XX_TEX_MEMOBJ_2_SAMPLES__SHIFT) ==
++                      static_cast<uint32_t>(MSAA_EIGHT),
++                  "MSAA8 samples field %u",
++                  (a[2] & A8XX_TEX_MEMOBJ_2_SAMPLES__MASK) >> A8XX_TEX_MEMOBJ_2_SAMPLES__SHIFT);
++            rd_tex.insert(rd_tex.end(), a, a + 16);
++        }
++        if (!g_fail) {
++            std::printf("PASS: batch2 8x MSAA layouts/descriptor (gen8 route)\n");
++        }
++    }
++
+     // ---- 3. samplers / UBO / SSBO are the pm4-a830 packers ----
+     {
+         NmA740SamplerDescParams sp{};
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index aed5812..4b90da6 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1003,8 +1003,22 @@ NM_V2_A840_FEATURE_ENV(etc2, "NM_A840_ETC2")
+ NM_V2_A840_FEATURE_ENV(xr10, "NM_A840_XR10")
+ NM_V2_A840_FEATURE_ENV(ubwc_depth, "NM_A840_UBWC_DEPTH")
+ NM_V2_A840_FEATURE_ENV(ubwc_tex, "NM_A840_UBWC_TEX")
++// iceland NMF2 (Batch 2): same read-once pattern; the pm4 emitter reads NM_A840_MSAA8 too.
++NM_V2_A840_FEATURE_ENV(msaa8, "NM_A840_MSAA8")
+ #undef NM_V2_A840_FEATURE_ENV
+ 
++// iceland NMF2 (NM_A840_MSAA8): 1/2/4 always; 8 only on gen8 with the switch on and only for
++// formats of at most 64bpp (Mesa tu_formats.cc:654-657: CHIP >= A7XX and blocksizebits <= 64;
++// NM keeps A7XX at 1/2/4 exactly as before).
++static inline BOOL nm_v2_a840_sample_count_allowed(uint32_t chip_id, uint16_t fmt, NSUInteger req) {
++    if (req == 1 || req == 2 || req == 4) return YES;
++    if (req == 8 && nm_v2_a840_msaa8_enabled(chip_id)) {
++        const uint32_t bpp = nm_v2_bytes_per_pixel(fmt);
++        return (bpp != 0u && bpp <= 8u) ? YES : NO;
++    }
++    return NO;
++}
++
+ // Format classifiers for the gated A840 features above (the NM_FMT values are the MTL numbers
+ // for the ASTC/ETC2/XR10/Depth24 families; see nm_v2_map_mtl_pixel_format in the Rust FFI).
+ static inline BOOL nm_v2_is_astc_format(uint16_t fmt) {
+@@ -14637,10 +14651,11 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+     if (!dev || !desc || desc.width == 0 || desc.height == 0 || _res.token_id == 0) return nil;
+     const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
+-    if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) return nil;
+     const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, nm_v2_device_chip_id(_device));
+     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+-    if (fmt == NM_FMT_NONE || !nm_v2_a840_format_allowed(nm_v2_device_chip_id(_device), fmt)) return nil;
++    // iceland NMF2 (NM_A840_MSAA8): 8 allowed on gen8 for <=64bpp formats (helper).
++    if (fmt == NM_FMT_NONE || !nm_v2_a840_format_allowed(nm_v2_device_chip_id(_device), fmt) ||
++        !nm_v2_a840_sample_count_allowed(nm_v2_device_chip_id(_device), fmt, reqSampleCount)) return nil;
+     const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
+     const BOOL is3D = (desc.textureType == MTLTextureType3D);
+     const NSUInteger slices = is3D ? (desc.depth ? desc.depth : 1) : nm_v2_total_slices_for_desc(desc);
+@@ -22870,7 +22885,7 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+         const uint32_t apiSamples = tex->_descPodValid
+             ? (uint32_t)tex->_cachedSampleCount
+             : (tex->_desc.sampleCount ? (uint32_t)tex->_desc.sampleCount : 1u);
+-        if (apiSamples != 1u && apiSamples != 2u && apiSamples != 4u) {
++        if (!nm_v2_a840_sample_count_allowed(nm_v2_device_chip_id(tex->_device), tex->_nmPixelFormat, apiSamples)) {
+             NMV2_LOCK(self) {
+                 _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                        @"color attachment MSAA sampleCount only supports 1, 2, or 4 on Adreno 740");
+@@ -23111,7 +23126,7 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+             return nil;
+         }
+         const uint32_t dApiSamples = dtex->_desc.sampleCount ? (uint32_t)dtex->_desc.sampleCount : 1u;
+-        if (dApiSamples != 1u && dApiSamples != 2u && dApiSamples != 4u) {
++        if (!nm_v2_a840_sample_count_allowed(nm_v2_device_chip_id(dtex->_device), dtex->_nmPixelFormat, dApiSamples)) {
+             NMV2_LOCK(self) {
+                 _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                        @"depth attachment MSAA sampleCount only supports 1, 2, or 4 on Adreno 740");
+@@ -23299,7 +23314,7 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+             return nil;
+         }
+         const uint32_t sApiSamples = stex->_desc.sampleCount ? (uint32_t)stex->_desc.sampleCount : 1u;
+-        if (sApiSamples != 1u && sApiSamples != 2u && sApiSamples != 4u) {
++        if (!nm_v2_a840_sample_count_allowed(nm_v2_device_chip_id(stex->_device), stex->_nmPixelFormat, sApiSamples)) {
+             NMV2_LOCK(self) {
+                 _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                        @"stencil attachment MSAA sampleCount only supports 1, 2, or 4 on Adreno 740");
+@@ -31491,7 +31506,10 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
+ }
+ 
+ - (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount {
+-    return sampleCount == 1 || sampleCount == 2 || sampleCount == 4;
++    // iceland NMF2 (NM_A840_MSAA8): device-level answer for 8 on gen8 with the switch on;
++    // the <=64bpp format gate is enforced at texture creation (Mesa tu_formats.cc:654-657).
++    return sampleCount == 1 || sampleCount == 2 || sampleCount == 4 ||
++           (sampleCount == 8 && nm_v2_a840_msaa8_enabled(nm_v2_device_chip_id(self)));
+ }
+ 
+ - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format {
+@@ -31954,7 +31972,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+         return nil;
+     }
+     const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
+-    if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) {
++    if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4 && reqSampleCount != 8) {
+         nm_v2_log_nil_tex("newTextureWithDescriptor:", "unsupported_sample_count", desc, 0, 0);
+         return nil;
+     }
+@@ -31972,7 +31990,9 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+     });
+ 
+     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+-    if (fmt == NM_FMT_NONE || !nm_v2_a840_format_allowed(nm_v2_device_chip_id(self), fmt)) {
++    // iceland NMF2 (NM_A840_MSAA8): format-dependent 8x gate (<=64bpp, gen8 + switch).
++    if (fmt == NM_FMT_NONE || !nm_v2_a840_format_allowed(nm_v2_device_chip_id(self), fmt) ||
++        !nm_v2_a840_sample_count_allowed(nm_v2_device_chip_id(self), fmt, reqSampleCount)) {
+         nm_v2_log_nil_tex("newTextureWithDescriptor:", "unmapped_fmt", desc, fmt, 0);
+         return nil;
+     }
+@@ -32316,12 +32336,13 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+                                    bytesPerImage:(NSUInteger)bytesPerImage {
+     NMV2DeviceState *st = nm_v2_state(self);
+     if (!st || !st->_dev || !desc || desc.width == 0 || desc.height == 0) return nil;
+-    // Phase 3 Layer 5: allow 1x/2x/4x MSAA; Contract 7 rejects unsupported sample counts (e.g. 3/8).
++    // Phase 3 Layer 5: allow 1x/2x/4x MSAA (8x on gen8 per NM_A840_MSAA8); Contract 7 rejects
++    // unsupported sample counts (e.g. 3).
+     const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
+-    if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) return nil;
+     const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, nm_v2_device_chip_id(self));
+     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+     if (fmt == NM_FMT_NONE || !nm_v2_a840_format_allowed(nm_v2_device_chip_id(self), fmt) ||
++        !nm_v2_a840_sample_count_allowed(nm_v2_device_chip_id(self), fmt, reqSampleCount) ||
+         (nm_v2_is_bc_format(fmt) != 0u && sampleCount > 1)) {
+         nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "unmapped_fmt", desc, fmt, 0);
+         return nil;
+@@ -33282,12 +33303,14 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+         return MTLSizeAndAlign{ 0, 256u };
+     }
+     const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
+-    if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) {
++    if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4 && reqSampleCount != 8) {
+         return MTLSizeAndAlign{ 0, 4096u };
+     }
+     const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, nm_v2_device_chip_id(self));
+     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+-    if (fmt == NM_FMT_NONE) return MTLSizeAndAlign{ 0, 4096u };
++    if (fmt == NM_FMT_NONE ||
++        !nm_v2_a840_sample_count_allowed(nm_v2_device_chip_id(self), fmt, reqSampleCount))
++        return MTLSizeAndAlign{ 0, 4096u };
+     const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
+     const BOOL is3D = (desc.textureType == MTLTextureType3D);
+     if (is3D && mips > 1) {
+@@ -36466,7 +36489,18 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+     attFmts[8] = nm_v2_map_mtl_pixel_format((uint64_t)descriptor.depthAttachmentPixelFormat);
+     attFmts[9] = nm_v2_map_mtl_pixel_format((uint64_t)descriptor.stencilAttachmentPixelFormat);
+     const uint32_t reqSampleCount = descriptor.rasterSampleCount ? (uint32_t)descriptor.rasterSampleCount : 1u;
+-    if (reqSampleCount != 1u && reqSampleCount != 2u && reqSampleCount != 4u) {
++    // iceland NMF2 (NM_A840_MSAA8): 8 requires gen8 + switch and every present attachment
++    // format at <=64bpp (Mesa tu_formats.cc:654-657).
++    BOOL sampleCountOk = (reqSampleCount == 1u || reqSampleCount == 2u || reqSampleCount == 4u);
++    if (reqSampleCount == 8u && nm_v2_a840_msaa8_enabled(nm_v2_device_chip_id(self))) {
++        sampleCountOk = YES;
++        for (int i = 0; i < 10; ++i) {
++            if (attFmts[i] == NM_FMT_NONE) continue;
++            const uint32_t fbpp = nm_v2_bytes_per_pixel(attFmts[i]);
++            if (fbpp == 0u || fbpp > 8u) sampleCountOk = NO;
++        }
++    }
++    if (!sampleCountOk) {
+         nm_v2_diag_logf("newRenderPipelineState -> nil (unsupported sampleCount=%u vs=%s fs=%s)",
+                         reqSampleCount, vsFn->_name.UTF8String ?: "", fsFn->_name.UTF8String ?: "");
+         if (error) {
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 62d3ddb..76ee2aa 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -67,6 +67,12 @@ static bool nmv2_d24s8_expected(void) {
+     if (e != nullptr && e[0] == '0') return false;
+     return nmv2_mock_is_a840();
+ }
++// iceland NMF2: gen8 answers 8x MSAA (NM_A840_MSAA8, built in; =0 turns it off); A7XX has none.
++static bool nmv2_msaa8_expected(void) {
++    const char *e = getenv("NM_A840_MSAA8");
++    if (e != nullptr && e[0] == '0') return false;
++    return nmv2_mock_is_a840();
++}
+ static const char *nmv2_expected_product_name(void) {
+     return nmv2_mock_is_a840() ? "Qualcomm Adreno 840" : "Qualcomm Adreno 740";
+ }
+@@ -3022,7 +3028,8 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
+     assert([dev supportsTextureSampleCount:1]);
+     assert([dev supportsTextureSampleCount:2]);
+     assert([dev supportsTextureSampleCount:4]);
+-    assert(![dev supportsTextureSampleCount:8]);
++    // iceland NMF2: 8x on gen8 with NM_A840_MSAA8 (built in); A7XX (and gen8 with =0) says no.
++    assert([dev supportsTextureSampleCount:8] == nmv2_msaa8_expected());
+ 
+     MTLTextureDescriptor *msDesc = [[MTLTextureDescriptor alloc] init];
+     msDesc.textureType = MTLTextureType2DMultisample;
+diff --git a/rust/metal-plan/src/layout.rs b/rust/metal-plan/src/layout.rs
+index 871deed..fe297b0 100644
+--- a/rust/metal-plan/src/layout.rs
++++ b/rust/metal-plan/src/layout.rs
+@@ -174,6 +174,8 @@ const fn ubwc_blocksize(pixel_format: u16, base_cpp: u32, samples: u32) -> Optio
+         return match samples {
+             2 => Some((8, 4)),
+             4 => Some((4, 4)),
++            // iceland NMF2 (NM_A840_MSAA8): Mesa fd6_layout.c <=2cpp@8x special case {4,2}.
++            8 => Some((4, 2)),
+             _ => None,
+         };
+     }
+@@ -203,7 +205,9 @@ pub fn compute_ubwc4_layout(
+         return None;
+     }
+     let samples = if sample_count == 0 { 1 } else { sample_count };
+-    if !matches!(samples, 1 | 2 | 4) {
++    // iceland NMF2 (NM_A840_MSAA8): 8 accepted here (Mesa fd6_layout.c cpp table covers it);
++    // the ObjC creation layer keeps A7XX at 1/2/4 and gen8 <=64bpp-only.
++    if !matches!(samples, 1 | 2 | 4 | 8) {
+         return None;
+     }
+     let mips = if mip_levels == 0 { 1 } else { mip_levels };
+@@ -423,7 +427,8 @@ pub fn compute_tiled63_layout(
+         return None;
+     }
+     let samples = if sample_count == 0 { 1 } else { sample_count };
+-    if !matches!(samples, 1 | 2 | 4) {
++    // iceland NMF2 (NM_A840_MSAA8): 8 accepted (creation gates keep A7XX at 1/2/4).
++    if !matches!(samples, 1 | 2 | 4 | 8) {
+         return None;
+     }
+     let (bw, bh, bpb) = format_block_info(pixel_format);
+@@ -967,7 +972,8 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
+         };
+     }
+     let samples = sample_count.max(1);
+-    if !matches!(samples, 1 | 2 | 4) {
++    // iceland NMF2 (NM_A840_MSAA8): 8 is a supported sample count on this path.
++    if !matches!(samples, 1 | 2 | 4 | 8) {
+         return RenderModeDecision::Sysmem {
+             reason: "unsupported_sample_count",
+         };
+diff --git a/rust/metal-plan/src/lib.rs b/rust/metal-plan/src/lib.rs
+index 0a4d39c..ecfec31 100644
+--- a/rust/metal-plan/src/lib.rs
++++ b/rust/metal-plan/src/lib.rs
+@@ -1308,6 +1308,15 @@ mod tests {
+         assert!(compute_ubwc4_layout(256, 256, PixelFormat::Bgra8Unorm as u16, 1, 4, 1).is_none());
+         assert!(compute_ubwc4_layout(256, 256, PixelFormat::Depth32FloatStencil8 as u16, 1, 1, 1).is_none());
+ 
++        // iceland NMF2 (NM_A840_MSAA8): Mesa fd6_layout.c blocksize table at cpp 32 / <=2cpp@8.
++        let x8 = compute_ubwc4_layout(256, 256, PixelFormat::Bgra8Unorm as u16, 8, 1, 1).unwrap();
++        assert_eq!(x8.cpp, 32);
++        assert_eq!((x8.block_width, x8.block_height), (4, 2));
++        assert_eq!(x8.pixel_pitch, 8192);
++        let x8r = compute_ubwc4_layout(256, 256, PixelFormat::Rg8Unorm as u16, 8, 1, 1).unwrap();
++        assert_eq!((x8r.block_width, x8r.block_height), (4, 2));
++        assert!(compute_ubwc4_layout(256, 256, PixelFormat::Rgba16Float as u16, 8, 1, 1).is_none());
++
+         // 2. GMEM + UBWC 4.0 combined pass + LINEAR <-> UBWC_4 transitions + strict Contract-7 negatives
+         let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+         let mut cache = CacheOwnershipTracker::default();
+-- 
+2.43.0
+
