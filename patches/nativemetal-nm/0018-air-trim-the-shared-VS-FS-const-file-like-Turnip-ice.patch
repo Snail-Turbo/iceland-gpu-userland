@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 08:00:01 +0200
-Subject: [PATCH 17/46] air: trim the shared VS+FS const file like Turnip
+Subject: [PATCH 17/47] air: trim the shared VS+FS const file like Turnip
  (iceland WSNM 0014)
 
 On the A840 every WindowServer render pipeline failed with

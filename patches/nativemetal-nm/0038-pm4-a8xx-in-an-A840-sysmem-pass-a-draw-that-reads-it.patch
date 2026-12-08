@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 10:17:55 +0200
-Subject: [PATCH 36/46] pm4-a8xx: in an A840 sysmem pass a draw that reads its
+Subject: [PATCH 36/47] pm4-a8xx: in an A840 sysmem pass a draw that reads its
  attachments waits behind a CCU clean and a UCHE invalidate
 
 With NativeMetal drawing WindowServer on the Adreno 840, closed menus and
@@ -834,10 +834,10 @@ index 6e03f96..cc3e25c 100644
                  ((on || comp_off) && !clip_off) ? "a corner-scissored A840 GMEM pass replays fewer tiles"
                                                  : "every GMEM pass replays every tile");
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 1697cce..713edbe 100644
+index 684469c..7f32107 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -7053,6 +7053,28 @@ nmv2_ios_root_unlocked:
+@@ -7055,6 +7055,28 @@ nmv2_ios_root_unlocked:
      });
      static std::atomic<uint32_t> sPassEmitLogSubmits{0u};
      auto logPassEmitPeriodic = [self]() {
@@ -866,7 +866,7 @@ index 1697cce..713edbe 100644
          const uint32_t n = sPassEmitLogSubmits.fetch_add(1u, std::memory_order_relaxed) + 1u;
          if (n == 16u || n == 64u || (n & 255u) == 0u) {
              NmPm4PassEmitStats ps{};
-@@ -7072,6 +7094,8 @@ nmv2_ios_root_unlocked:
+@@ -7074,6 +7096,8 @@ nmv2_ios_root_unlocked:
              const uint64_t a840Ubwc = statsGen8 ? nm_pm4_a8xx_get_a840_ubwc_passes() : 0ULL;
              const uint64_t a840Comp = statsGen8 ? nm_pm4_a8xx_get_a840_compositor_sysmem() : 0ULL;
              const uint64_t a840Lrz = statsGen8 ? nm_pm4_a8xx_get_a840_lrz_passes() : 0ULL;
@@ -875,7 +875,7 @@ index 1697cce..713edbe 100644
              const uint64_t boTrimN = self->_diagBoTrimEvents.load(std::memory_order_relaxed);
              const uint64_t boTrimB = self->_diagBoTrimBytes.load(std::memory_order_relaxed);
              const uint64_t poolRi = self->_diagPoolReinitN.load(std::memory_order_relaxed);
-@@ -7104,7 +7128,7 @@ nmv2_ios_root_unlocked:
+@@ -7106,7 +7130,7 @@ nmv2_ios_root_unlocked:
                     "fb_gmem=%llu fb_sysmem=%llu pool_h=%llu pool_m=%llu stage_a=%llu "
                     "ios_h=%llu ios_ah=%llu ios_m=%llu ios_e=%llu ios_rej=%llu/%llu/%llu/%llu nc_h=%llu nc_m=%llu th=%llu tm=%llu sa=%llu "
                     "a840_small=%llu a840_fsync=%llu a840_ubwc=%llu a840_comp=%llu a840_lrz=%llu bo_trim_n=%llu bo_trim_b=%llu "
@@ -884,7 +884,7 @@ index 1697cce..713edbe 100644
                     n,
                     (unsigned long long)ps.gmem_emitted,
                     (unsigned long long)ps.sysmem_emitted,
-@@ -7137,7 +7161,8 @@ nmv2_ios_root_unlocked:
+@@ -7139,7 +7163,8 @@ nmv2_ios_root_unlocked:
                     (unsigned long long)boTrimB,
                     (unsigned long long)poolRi,
                     (unsigned long long)poolRiB,

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 10:45:04 +0200
-Subject: [PATCH 37/46] objc: on the Adreno 840 every render-encoder memory
+Subject: [PATCH 37/47] objc: on the Adreno 840 every render-encoder memory
  barrier is a full drain
 
 With NativeMetal drawing WindowServer on the Adreno 840, closed menus
@@ -70,10 +70,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 109 insertions(+), 1 deletion(-)
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 713edbe..95607c0 100644
+index 7f32107..86ee3ad 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -2659,6 +2659,47 @@ static inline void nm_v2_pool_reinit_clean_lines(const void *ptr, uint64_t len)
+@@ -2661,6 +2661,47 @@ static inline void nm_v2_pool_reinit_clean_lines(const void *ptr, uint64_t len)
      (void)len;
  #endif
  }
@@ -121,7 +121,7 @@ index 713edbe..95607c0 100644
  static constexpr uint64_t kNMV2TransientPoolMaxBoBytes = 4ULL * 1024ULL * 1024ULL;
  static constexpr NSUInteger kNMV2TransientPoolMaxCount = 256u;
  static constexpr size_t kNMV2PendingSharedTransientMax = 64u;
-@@ -27371,7 +27412,21 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -27373,7 +27414,21 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
              (after == MTLRenderStageFragment) &&
              (before == MTLRenderStageFragment);
          if (![self _flushPendingIndexedDraws]) return;
@@ -144,7 +144,7 @@ index 713edbe..95607c0 100644
          if (rc != NM_V2_OK) {
              [self _recordError:rc message:@"render memoryBarrier failed"];
              return;
-@@ -37280,6 +37335,13 @@ extern "C" void *nm_v2_host_test_texture_bo_bytes(id<MTLTexture> tex, uint64_t *
+@@ -37282,6 +37337,13 @@ extern "C" void *nm_v2_host_test_texture_bo_bytes(id<MTLTexture> tex, uint64_t *
      if (outLen) *outLen = len;
      return t->_res.cpu_ptr;
  }

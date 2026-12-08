@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 11:49:27 +0200
-Subject: [PATCH 40/46] objc: count the CPU time of each commit and log it
+Subject: [PATCH 40/47] objc: count the CPU time of each commit and log it
 
 Lane NMPERF (7 Dec): the tablet logs give the GPU side of a
 WindowServer frame (dcvs busy, late direct swaps) and the kernel's
@@ -32,10 +32,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  1 file changed, 32 insertions(+)
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 2ea757b..f83d12b 100644
+index f047bc7..1cf0e11 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -7119,6 +7119,28 @@ nmv2_ios_root_unlocked:
+@@ -7121,6 +7121,28 @@ nmv2_ios_root_unlocked:
  - (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
                              outFence:(uint64_t *)outFence {
      if (!_dev || !batch) return NM_V2_ERR_BACKEND;
@@ -64,7 +64,7 @@ index 2ea757b..f83d12b 100644
      _cpuDirtyEpoch.fetch_add(1ULL, std::memory_order_acq_rel);
      static dispatch_once_t cpuTagOnce;
      static BOOL cpuTagDisabled = NO;
-@@ -7249,11 +7271,20 @@ nmv2_ios_root_unlocked:
+@@ -7251,11 +7273,20 @@ nmv2_ios_root_unlocked:
                         sf.mode, (unsigned long long)sf.passes, (unsigned long long)sf.scissor_gmem,
                         (unsigned long long)ps.gmem_emitted, (unsigned long long)ps.sysmem_emitted, n);
              }
@@ -85,7 +85,7 @@ index 2ea757b..f83d12b 100644
              logPassEmitPeriodic();
              const uint64_t nowNs = nm_v2_uptime_ns();
              const uint64_t deadlineNs = (nowNs <= UINT64_MAX - 3000ULL * 1000ULL * 1000ULL)
-@@ -7318,6 +7349,7 @@ nmv2_ios_root_unlocked:
+@@ -7320,6 +7351,7 @@ nmv2_ios_root_unlocked:
      const uint32_t count = !heapSeeds.empty() ? (uint32_t)heapSeeds.size() : stackCount;
      const int32_t crc = nm_v2_batch_commit_with_seeds(_dev, batch, ptr, count, outFence);
      if (crc == NM_V2_OK) {

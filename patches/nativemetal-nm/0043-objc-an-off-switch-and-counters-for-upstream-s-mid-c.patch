@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 12:23:10 +0200
-Subject: [PATCH 41/46] objc: an off switch and counters for upstream's
+Subject: [PATCH 41/47] objc: an off switch and counters for upstream's
  mid-command-buffer signal FIFO
 
 Lane A740ALIGN (7 Dec), re-made in lane NMUP7 (8 Dec) on e6fc480.
@@ -39,10 +39,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 98 insertions(+), 2 deletions(-)
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index f83d12b..f4f894f 100644
+index 1cf0e11..62595cb 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -2691,6 +2691,25 @@ static bool nm_v2_rb_drain_enabled(void) {
+@@ -2693,6 +2693,25 @@ static bool nm_v2_rb_drain_enabled(void) {
      static const bool enabled = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_RB_DRAIN", "nm-rb-drain=0");
      return enabled;
  }
@@ -68,7 +68,7 @@ index f83d12b..f4f894f 100644
  // nm_v2_batch_barrier's flush_cache for a render-encoder barrier: 2 (framebuffer-fetch only) for a fragment ->
  // fragment render-target barrier unless drained, else 1 (a general barrier: clean, wait, invalidate).
  static inline uint32_t nm_v2_render_barrier_flush_arg(bool fbFetchOnly, bool drain) {
-@@ -7279,6 +7298,12 @@ nmv2_ios_root_unlocked:
+@@ -7281,6 +7300,12 @@ nmv2_ios_root_unlocked:
                     (unsigned long long)(sCommitTimeMaxNs.load(std::memory_order_relaxed) / 1000ULL),
                     (unsigned long long)sCommitTimeOver2.load(std::memory_order_relaxed),
                     (unsigned long long)sCommitTimeOver8.load(std::memory_order_relaxed));
@@ -81,7 +81,7 @@ index f83d12b..f4f894f 100644
          }
      };
      if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
-@@ -21565,7 +21590,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -21567,7 +21592,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                              NSArray<NMV2PendingEventOp *> *asyncSigs = [seg->_signals copy];
                              const uint64_t waitSegFence = segFence;
                              NMV2BackendBox *sigBox = st->_backendBox;
@@ -90,7 +90,7 @@ index f83d12b..f4f894f 100644
                                  NmV2Device *sigDev = sigBox ? sigBox->_dev : nullptr;
                                  if (sigDev && nm_v2_wait_fence(sigDev, waitSegFence, nm_v2_fence_wait_timeout_ns()) == NM_V2_OK) {
                                      for (NMV2PendingEventOp *sig in asyncSigs) {
-@@ -21574,7 +21599,16 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -21576,7 +21601,16 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                                          }
                                      }
                                  }
@@ -108,7 +108,7 @@ index f83d12b..f4f894f 100644
                          } else {
                              for (NMV2PendingEventOp *sig in seg->_signals) {
                                  if (sig->_event) {
-@@ -37534,6 +37568,12 @@ extern "C" void nm_v2_host_test_seal_writes_stats(uint64_t *outSeals, uint64_t *
+@@ -37536,6 +37570,12 @@ extern "C" void nm_v2_host_test_seal_writes_stats(uint64_t *outSeals, uint64_t *
      if (outRsCommit) *outRsCommit = g_nmv2SealRsCommit.load(std::memory_order_relaxed);
      if (outOn) *outOn = nm_v2_seal_writes_enabled() ? YES : NO;
  }

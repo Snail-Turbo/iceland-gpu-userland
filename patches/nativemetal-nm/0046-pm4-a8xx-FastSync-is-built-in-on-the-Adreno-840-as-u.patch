@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Tue, 8 Dec 2026 01:50:16 +0200
-Subject: [PATCH 44/46] pm4-a8xx: FastSync is built in on the Adreno 840, as
+Subject: [PATCH 44/47] pm4-a8xx: FastSync is built in on the Adreno 840, as
  upstream runs it
 
 Lane I76S (8 Dec). 0025 ported pull request 69's FastSync barrier to
@@ -274,10 +274,10 @@ index 847a001..261a6a3 100644
                      ? "A840 sysmem depth passes run with LRZ in the 3-slice layout and are counted, a loaded depth "
                        "target reuses its slot; the A830, colour-only passes and targets too large for a slot do not"
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 61d8642..5c8855e 100644
+index 4ba1c0a..8bdfc86 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -7339,6 +7339,9 @@ nmv2_ios_root_unlocked:
+@@ -7341,6 +7341,9 @@ nmv2_ios_root_unlocked:
              if (self->_devInfo.chip_id == NM_ADRENO840_CHIP_ID) {
                  os_log(nm_v2_os_log(), "nmv2-force-sysmem on=%u (A840 WindowServer default; off: nm-force-sysmem=0)",
                         nm_v2_force_sysmem() ? 1u : 0u);

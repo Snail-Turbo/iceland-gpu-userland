@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 16:57:47 +0200
-Subject: [PATCH 06/46] pm4: template b17c4b7's new emit sites for A8XX; gen8
+Subject: [PATCH 06/47] pm4: template b17c4b7's new emit sites for A8XX; gen8
  first-light switches in the emitter
 
 Rebase follow-up of NM0's templated emitter onto b17c4b77be:

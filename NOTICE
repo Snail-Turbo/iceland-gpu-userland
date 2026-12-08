@@ -197,11 +197,14 @@ LICENSE-BASIS.md.
     restores two FFI functions of item 1 as f884d7e had them (nm_v2_batch_write_timestamp, 8af4aeb, and
     nm_v2_host_test_copy_last_frozen_batch, 11518e0, both by huanmeng; rust/native-metal-v2-ffi, crate licence
     MIT), which bd92010 dropped while the header, the ObjC++ front end and the tests still use them.
+    Patch 0049 puts back the two "#if defined(__EXCEPTIONS) && __EXCEPTIONS" guards of item 1's b9dfece
+    (huanmeng, "allow building the emitter with -fno-exceptions"; cpp/pm4-a740/src/emitter.cpp, SPDX MIT)
+    around the emitter's try blocks, which bd92010 dropped.
     Copyright (c) their authors and the NativeMetal contributors. MIT licence (text below).
 
-Changes in patches/nativemetal-nm/0001-0048 (no 0013 and 0023 since 8 Dec 2026) are by the iceland project,
+Changes in patches/nativemetal-nm/0001-0049 (no 0013 and 0023 since 8 Dec 2026) are by the iceland project,
 except patch 0036, which is the commit of item 14 by its own author (patch 0001 imports item 2; patch 0025
-ports item 6; patch 0048 restores item 20's code of item 1), and are offered
+ports item 6; patches 0048 and 0049 restore item 20's code of item 1), and are offered
 under the same MIT terms.
 
 --------------------------------------------------------------------------------------------------

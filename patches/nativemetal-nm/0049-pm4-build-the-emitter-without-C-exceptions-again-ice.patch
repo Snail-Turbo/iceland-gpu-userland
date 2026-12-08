@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 15:43:39 +0200
+Subject: [PATCH 47/47] pm4: build the emitter without C++ exceptions again
+ (iceland NMUP7)
+
+The bundle compiles the pm4 sources with -fno-exceptions -fno-cxx-exceptions, as sheng's
+build-native-metal-plugin.py does. Upstream huanmeng's b9dfece ("build(pm4-a740): allow building the
+emitter with -fno-exceptions") wrapped the emitter's two try / catch blocks in
+"#if defined(__EXCEPTIONS) && __EXCEPTIONS"; upstream bd92010 (breezecz) re-wrote both entry points
+without the guards, so at e6fc480 clang stops with "cannot use 'try' with exceptions disabled" in
+nm_pm4_a740_emit_batch and nm_pm4_a740_compile_pso_draw_state (CI run 48071170487).
+
+This puts b9dfece's guards back, unchanged (MIT, credit huanmeng). With exceptions on (the host
+tests) the code is upstream's; with them off an allocation failure ends the process, as before
+e6fc480. The emitted stream is the same either way.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cpp/pm4-a740/src/emitter.cpp | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 3f15cbe..c689c78 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -7230,7 +7230,9 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
+     g_pm4_last_tag = "none";
+     g_pm4_has_rp = false;
+ 
++#if defined(__EXCEPTIONS) && __EXCEPTIONS
+     try {
++#endif
+         nm::pm4::IbLimits limits{};
+         if (config) {
+             if (config->max_dwords_per_ib > 0) limits.max_dwords_per_ib = config->max_dwords_per_ib;
+@@ -7342,6 +7344,7 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
+         }
+         trim_tls_emit_batch(batch);
+         return NM_EMIT_OK;
++#if defined(__EXCEPTIONS) && __EXCEPTIONS
+     } catch (const std::bad_alloc &) {
+         if (!borrow_tls) nm_pm4_a740_result_free(out_result);
+         return NM_EMIT_ERR_OUT_OF_CAPACITY;
+@@ -7349,6 +7352,7 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
+         if (!borrow_tls) nm_pm4_a740_result_free(out_result);
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
++#endif
+ }
+ 
+ } // namespace
+@@ -7468,7 +7472,9 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
+     *out_word_count = 0u;
++#if defined(__EXCEPTIONS) && __EXCEPTIONS
+     try {
++#endif
+         nm::pm4::IbLimits lim{};
+         lim.max_segments = 1;
+         lim.emit_ib1_preamble = false;
+@@ -7492,11 +7498,13 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
+         std::memcpy(out_words, batch.words.data(), static_cast<size_t>(cnt) * sizeof(uint32_t));
+         *out_word_count = cnt;
+         return NM_EMIT_OK;
++#if defined(__EXCEPTIONS) && __EXCEPTIONS
+     } catch (const std::bad_alloc &) {
+         return NM_EMIT_ERR_OUT_OF_CAPACITY;
+     } catch (...) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
++#endif
+ }
+ 
+ void nm_pm4_a740_get_fb_guard_stats(NmPm4FbGuardStats *out_stats) {
+-- 
+2.43.0
+

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Tue, 8 Dec 2026 01:47:39 +0200
-Subject: [PATCH 43/46] objc: on the Adreno 840 WindowServer asks every render
+Subject: [PATCH 43/47] objc: on the Adreno 840 WindowServer asks every render
  pass in sysmem
 
 Lane I76S (8 Dec). Upstream NativeMetal has a per-process diagnostic
@@ -68,10 +68,10 @@ index 0cbd3d5..847a001 100644
          {"A830 linear, sysmem asked", kA830, true, {Y, 31, 29, 1, C, false, false, false, 64, 64}, true},
          {"A740 linear, sysmem asked", kA740, false, {Y, 31, 29, 1, C, false, false, false, 64, 64}, true},
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 80174ef..61d8642 100644
+index 679f9cd..4ba1c0a 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -2691,6 +2691,37 @@ static bool nm_v2_rb_drain_enabled(void) {
+@@ -2693,6 +2693,37 @@ static bool nm_v2_rb_drain_enabled(void) {
      static const bool enabled = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_RB_DRAIN", "nm-rb-drain=0");
      return enabled;
  }
@@ -109,7 +109,7 @@ index 80174ef..61d8642 100644
  // iceland A740ALIGN (patch 0043): the event signals of a split segment (-encodeSignalEvent: in the middle of a
  // command buffer) go to the queue's completion executor (-_dispatchCompletion:), as upstream NativeMetal 6a24ac4
  // (Jelly10086, "route mid-CB async event signals through _dispatchCompletion for FIFO ordering", MIT) does. Before,
-@@ -7304,6 +7335,11 @@ nmv2_ios_root_unlocked:
+@@ -7306,6 +7337,11 @@ nmv2_ios_root_unlocked:
                     (unsigned long long)g_nmv2SignalFifoRouted.load(std::memory_order_relaxed),
                     (unsigned long long)g_nmv2SignalFifoDirect.load(std::memory_order_relaxed),
                     g_nmv2SignalFifoRt.load(std::memory_order_relaxed));
@@ -121,7 +121,7 @@ index 80174ef..61d8642 100644
          }
      };
      if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
-@@ -22459,13 +22495,8 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+@@ -22461,13 +22497,8 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
      // Rust metal-plan safely auto-downgrades individual passes to SYSMEM ONLY when genuinely
      // ineligible (real self-feedback loop, unpadded external IOSurface, or missing approval).
      // Diagnostic override: NATIVE_METAL_FORCE_SYSMEM=1.

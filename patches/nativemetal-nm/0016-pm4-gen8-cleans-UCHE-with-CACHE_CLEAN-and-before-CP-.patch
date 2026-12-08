@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 05:01:47 +0200
-Subject: [PATCH 15/46] pm4: gen8 cleans UCHE with CACHE_CLEAN and before CP
+Subject: [PATCH 15/47] pm4: gen8 cleans UCHE with CACHE_CLEAN and before CP
  reads (iceland M5 0012)
 
 On the A840 (gen8) the barrier cleaned UCHE with CACHE_FLUSH7; Turnip on the

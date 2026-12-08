@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 10:49:09 +0200
-Subject: [PATCH 38/46] objc: GPU buffer writes are sealed before later render
+Subject: [PATCH 38/47] objc: GPU buffer writes are sealed before later render
  passes, residency-set leases applied at commit
 
 With NativeMetal drawing WindowServer on the Adreno 840, closed menus
@@ -76,10 +76,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 207 insertions(+), 5 deletions(-)
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 95607c0..9fa1b2b 100644
+index 86ee3ad..9c67c0a 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -2700,6 +2700,40 @@ static inline uint32_t nm_v2_render_barrier_flush_arg(bool fbFetchOnly, bool dra
+@@ -2702,6 +2702,40 @@ static inline uint32_t nm_v2_render_barrier_flush_arg(bool fbFetchOnly, bool dra
  // render-target ones (drained when on, framebuffer-fetch only when off).
  static std::atomic<uint64_t> g_nmv2RbBarriers{0ULL};
  static std::atomic<uint64_t> g_nmv2RbRtBarriers{0ULL};
@@ -120,7 +120,7 @@ index 95607c0..9fa1b2b 100644
  static constexpr uint64_t kNMV2TransientPoolMaxBoBytes = 4ULL * 1024ULL * 1024ULL;
  static constexpr NSUInteger kNMV2TransientPoolMaxCount = 256u;
  static constexpr size_t kNMV2PendingSharedTransientMax = 64u;
-@@ -10229,6 +10263,7 @@ struct NMV2RenderSlotTable {
+@@ -10231,6 +10265,7 @@ struct NMV2RenderSlotTable {
      NSMutableArray<NMV2PendingPresent *> *_presentedDrawables;
      NSMutableArray<NMV2PendingEventOp *> *_pendingEventWaits;
      NSMutableArray<NMV2PendingEventOp *> *_pendingEventSignals;
@@ -128,7 +128,7 @@ index 95607c0..9fa1b2b 100644
      NSMutableArray<NMV2CmdSegment *> *_segments;
      NSMutableArray<NMV2ShadowSyncEntry *> *_curBatchShadowSyncs; // #510: explicit shadow entries for unsealed batch
      std::vector<NMV2DirectAccessRecord> _curBatchDirectAccesses; // #510 P1 #4/#5: direct accesses for unsealed batch
-@@ -10285,6 +10320,7 @@ struct NMV2RenderSlotTable {
+@@ -10287,6 +10322,7 @@ struct NMV2RenderSlotTable {
      BOOL _finished;
      BOOL _countedDeferredPresent;
      BOOL _hasGpuCommands;
@@ -136,7 +136,7 @@ index 95607c0..9fa1b2b 100644
      BOOL _hasEventWaits;
      BOOL _retainedReferences;
      uint32_t _diagDrawCount;
-@@ -10341,6 +10377,8 @@ struct NMV2RenderSlotTable {
+@@ -10343,6 +10379,8 @@ struct NMV2RenderSlotTable {
                                       outOffset:(uint64_t *)outOffset;
  - (void)_executeCommitOnSubmitQueue;
  - (void)_runCommitTimeUboCopies;
@@ -145,7 +145,7 @@ index 95607c0..9fa1b2b 100644
  - (void)_completeWithWaitCode:(int32_t)wrc
                   fenceRetired:(BOOL)fenceRetired
                    deviceState:(NMV2DeviceState *)capturedState
-@@ -19271,9 +19309,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
+@@ -19273,9 +19311,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
      NMV2_LOCK(self) {
          if (_residencySets.count > 0) queueSets = [_residencySets copy];
      }
@@ -156,7 +156,7 @@ index 95607c0..9fa1b2b 100644
      // #510 P1 #6: Register committed shadow write counts BEFORE returning from `commit`
      // (and outside `_queueCond` to maintain strict lock hierarchy!).
      [cb _registerCommittedShadowWritesIfNeeded];
-@@ -19623,9 +19659,67 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
+@@ -19625,9 +19661,67 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
      (void)group; (void)dashboard; (void)values; (void)indices; (void)count;
  }
  - (void)encodeConditionalAbortEvent:(id<MTLEvent>)event { (void)event; }
@@ -224,7 +224,7 @@ index 95607c0..9fa1b2b 100644
      NSArray<id<MTLAllocation>> *allocs = [rs _snapshotAllocations];
      if (allocs.count == 0) return;
      if (_batch) nm_v2_apply_residency_allocs_to_batch(_batch, allocs);
-@@ -20005,6 +20099,7 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
+@@ -20007,6 +20101,7 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
          _descArenaMarkedForBatch = NO;
      }
      _hasGpuCommands = NO;
@@ -232,7 +232,7 @@ index 95607c0..9fa1b2b 100644
      return YES;
  }
  - (NMV2TransientBO *)_ensureOqScratchBo {
-@@ -21352,11 +21447,19 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -21354,11 +21449,19 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                      // strictly when `segFence` retires on GPU!
                      const BOOL nextSegIsCpuBlit =
                          (segIdx + 1u < segs.count && segs[segIdx + 1u]->_kind == kNMV2SegCpuBlit);
@@ -254,7 +254,7 @@ index 95607c0..9fa1b2b 100644
                          (seg->_signals.count > 0 && !canAsyncSegSignals);
                      BOOL segRetired = YES;
                      int32_t segWaitRc = NM_V2_OK;
-@@ -21951,6 +22054,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -21953,6 +22056,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
          return;
      }
      [self _runCommitTimeUboCopies];
@@ -262,7 +262,7 @@ index 95607c0..9fa1b2b 100644
      [self _registerCommittedShadowWritesIfNeeded];
      BOOL shouldRun = NO;
      NMV2_LOCK(self) {
-@@ -23229,6 +23333,17 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+@@ -23231,6 +23335,17 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
          hasVisDesc = YES;
      }
  
@@ -280,7 +280,7 @@ index 95607c0..9fa1b2b 100644
      // #510 P1 #2/#4 + P5-8: Collect ALL render pass attachment accesses atomically and record via
      // `_recordCommandAccesses:allowSplit:YES` BEFORE beginning the render pass, sealing any
      // conflicting prior batch segment (including direct writes encoded before a shadow existed!).
-@@ -23538,6 +23653,7 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
+@@ -23540,6 +23655,7 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
          return;
      }
      _cmdBuf->_hasGpuCommands = YES;
@@ -288,7 +288,7 @@ index 95607c0..9fa1b2b 100644
  }
  static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBlitOption options, BOOL *outUnsupported) {
      if (outUnsupported) *outUnsupported = NO;
-@@ -23695,6 +23811,7 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
+@@ -23697,6 +23813,7 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
              return;
          }
          _cmdBuf->_hasGpuCommands = YES;
@@ -296,7 +296,7 @@ index 95607c0..9fa1b2b 100644
          return;
      }
  
-@@ -23838,6 +23955,7 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
+@@ -23840,6 +23957,7 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
          return;
      }
      _cmdBuf->_hasGpuCommands = YES;
@@ -304,7 +304,7 @@ index 95607c0..9fa1b2b 100644
  }
  // Geometry of one 2D level/slice of `t` as the A2D texture<->buffer blits address it. Tiled/UBWC textures
  // are handled at level 0 (slices by layer stride for sources, slice 0 for destinations) like the
-@@ -25289,6 +25407,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
+@@ -25291,6 +25409,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
              }
          }
          _cmdBuf->_hasGpuCommands = YES;
@@ -312,7 +312,7 @@ index 95607c0..9fa1b2b 100644
          return;
      }
  
-@@ -26023,6 +26142,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -26025,6 +26144,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
              if (b->_res.token_id != 0) {
                  nm_v2_batch_use_resource(_cmdBuf->_batch, b->_res.token_id, b->_res.token_generation,
                                           b->_res.token_kind, b->_res.token_flags, isWrite);
@@ -322,7 +322,7 @@ index 95607c0..9fa1b2b 100644
              }
          } else if ([entry->_resource isKindOfClass:[NMV2Texture class]]) {
              NMV2Texture *t = (NMV2Texture *)entry->_resource;
-@@ -26156,6 +26278,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -26158,6 +26280,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
          NMV2Buffer *b = (NMV2Buffer *)resource;
          nm_v2_batch_use_resource(_cmdBuf->_batch, b->_res.token_id, b->_res.token_generation,
                                   b->_res.token_kind, b->_res.token_flags, isWrite);
@@ -332,7 +332,7 @@ index 95607c0..9fa1b2b 100644
      } else if ([resource isKindOfClass:[NMV2Texture class]]) {
          NMV2Texture *t = (NMV2Texture *)resource;
          const int32_t rc = nm_v2_batch_use_resource(
-@@ -27055,6 +27180,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -27057,6 +27182,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
              _cmdBuf->_diagMaxCsRegs = _pipeline->_fullRegs;
          }
      }
@@ -348,7 +348,7 @@ index 95607c0..9fa1b2b 100644
      _cmdBuf->_hasGpuCommands = YES;
  }
  - (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid
-@@ -28527,6 +28661,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -28529,6 +28663,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                          if (chosenBuf && chosenBuf->_physRange.byteExtent != 0ULL) {
                              nm_v2_append_buffer_subrange_access(_scratchPhysAcc, chosenBuf, chosenOff, sz, (slotIsWrite != 0u));
                          }
@@ -358,7 +358,7 @@ index 95607c0..9fa1b2b 100644
                          pushRef(chosenResVal, slotIsWrite);
                      }
                  }
-@@ -29251,6 +29388,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -29253,6 +29390,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                  }
                  return;
              }
@@ -368,7 +368,7 @@ index 95607c0..9fa1b2b 100644
              nm_v2_cb_retain_fast(_cmdBuf, b);
              if (memoSafe) {
                  const BOOL sameKey = (_useMemo[memoIdx].ptr == rPtr &&
-@@ -37342,6 +37482,15 @@ extern "C" void nm_v2_host_test_rb_drain_stats(uint64_t *outBarriers, uint64_t *
+@@ -37344,6 +37484,15 @@ extern "C" void nm_v2_host_test_rb_drain_stats(uint64_t *outBarriers, uint64_t *
      if (outRt) *outRt = g_nmv2RbRtBarriers.load(std::memory_order_relaxed);
      if (outOn) *outOn = nm_v2_rb_drain_enabled() ? YES : NO;
  }

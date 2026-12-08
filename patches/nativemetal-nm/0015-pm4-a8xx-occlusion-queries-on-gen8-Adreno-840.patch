@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 01:57:26 +0200
-Subject: [PATCH 14/46] pm4-a8xx: occlusion queries on gen8 (Adreno 840)
+Subject: [PATCH 14/47] pm4-a8xx: occlusion queries on gen8 (Adreno 840)
 
 Upstream's occlusion-query path (NmPm4OqConfig scratch slots, the *_with_oq
 entry points) now also exists for the A8XX instance:
