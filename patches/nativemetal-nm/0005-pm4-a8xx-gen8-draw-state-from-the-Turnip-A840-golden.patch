@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 07:07:42 +0200
-Subject: [PATCH 05/47] pm4 a8xx: gen8 draw state from the Turnip A840 golden
+Subject: [PATCH 05/48] pm4 a8xx: gen8 draw state from the Turnip A840 golden
  diff; descriptor decode test
 
 A token diff of our 7 A8XX streams against Turnip's own A840 trace that

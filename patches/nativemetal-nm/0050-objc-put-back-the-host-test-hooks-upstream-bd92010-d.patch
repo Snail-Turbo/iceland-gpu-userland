@@ -1,0 +1,179 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 15:59:54 +0200
+Subject: [PATCH 48/48] objc: put back the host-test hooks upstream bd92010
+ dropped (iceland NMUP7)
+
+Upstream bd92010 (breezecz) removed nine extern "C" hooks from NativeAdrenoMetalV2.mm while
+upstream's own ObjC++ runtime test (tests/nmv2_objc_runtime_test.mm, unchanged since f884d7e)
+still calls them, so the host test does not link at e6fc480 (undefined symbols in CI run
+48073932175):
+  nm_v2_host_test_set_registry_id, _collect_linked_function_names(_ex),
+  _compute_linked_function_names, _library_spec_cache_roundtrip, _clone_compiled_function,
+  _adopt_compile_options, _install_inspected_reflection, _hold_air_compiler_lock.
+bd92010 kept what they call (nm_v2_library_spec_cache_key and nm_v2_library_adopt_compile_options
+are now [[maybe_unused]]), but it also dropped the host-test branch of
+NM_V2_HAS_AIR_REFLECTION_TYPES, which install_inspected_reflection needs.
+
+This puts all nine back verbatim from f884d7e (huanmeng, Jelly10086; MIT), and the host-test
+branch of NM_V2_HAS_AIR_REFLECTION_TYPES as f884d7e had it. All of it is inside NM_V2_HOST_TEST
+or only changes the host-test configuration; the bundle build is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../NativeAdrenoMetalV2.mm                    | 125 ++++++++++++++++++
+ 1 file changed, 125 insertions(+)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 8bdfc86..af8c668 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -403,6 +403,9 @@ static inline uint64_t nm_v2_fence_wait_timeout_ns(void) {
+ // reflection objects.
+ #if NM_V2_HAS_AIR_COMPILER
+ #define NM_V2_HAS_AIR_REFLECTION_TYPES 1
++#elif defined(NM_V2_HOST_TEST) && __has_include("../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h")
++#include "../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h"
++#define NM_V2_HAS_AIR_REFLECTION_TYPES 1
+ #else
+ #define NM_V2_HAS_AIR_REFLECTION_TYPES 0
+ #endif
+@@ -37234,6 +37237,15 @@ static id nm_v2_make_metal_device(NMV2DeviceState *state) {
+ @end
+ 
+ #ifdef NM_V2_HOST_TEST
++// iceland NMUP7: the host-test hooks of upstream f884d7e that bd92010 dropped while the runtime test still calls
++// them; verbatim (huanmeng, Jelly10086; MIT).
++// Shared texture handles resolve their device from the registry ID stored on the IOSurface among the devices
++// Metal enumerates. The host test device is not one of them; a test points it at the registry ID of one that is.
++extern "C" void nm_v2_host_test_set_registry_id(id<MTLDevice> device, uint64_t registryID) {
++    NMV2DeviceState *state = nm_v2_state(device);
++    if (state) state->_registryID = registryID;
++}
++
+ extern "C" id<MTLDevice> nm_v2_create_host_test_device(void) {
+     NMV2DeviceState *state = [[NMV2DeviceState alloc] initWithAcceleratorPort:0];
+     if (!state) return nil;
+@@ -37250,6 +37262,119 @@ extern "C" id<MTLDevice> nm_v2_create_host_test_device(void) {
+     return (id<MTLDevice>)deviceObj;
+ }
+ 
++// Names of the functions nm_v2_collect_linked_functions() resolves from `lf`, in order, plus its missing
++// count and a fold of the per-function hashes (what pipeline cache keys are built from).
++extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names_ex(MTLLinkedFunctions *lf,
++                                                                                NSArray *preloadedLibraries,
++                                                                                uint32_t *outMissing,
++                                                                                uint64_t *outHashXor);
++extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names(MTLLinkedFunctions *lf,
++                                                                             uint32_t *outMissing,
++                                                                             uint64_t *outHashXor) {
++    return nm_v2_host_test_collect_linked_function_names_ex(lf, nil, outMissing, outHashXor);
++}
++
++// As above, with preloaded libraries.
++extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names_ex(MTLLinkedFunctions *lf,
++                                                                                NSArray *preloadedLibraries,
++                                                                                uint32_t *outMissing,
++                                                                                uint64_t *outHashXor) {
++    std::vector<uint8_t> hashes;
++    uint32_t missing = 0u;
++    NSArray<NMV2Function *> *fns = nm_v2_collect_linked_functions(lf, &hashes, &missing, preloadedLibraries);
++    if (outMissing) *outMissing = missing;
++    if (outHashXor) {
++        uint64_t acc = 0ULL;
++        for (size_t i = 0; i + 8 <= hashes.size(); i += 8) {
++            uint64_t w = 0ULL;
++            memcpy(&w, hashes.data() + i, 8);
++            acc = (acc * 1099511628211ULL) ^ w;
++        }
++        *outHashXor = acc;
++    }
++    NSMutableArray<NSString *> *names = [[NSMutableArray alloc] initWithCapacity:fns.count];
++    for (NMV2Function *f in fns) [names addObject:(f.name ?: @"")];
++    return names;
++}
++
++// The functions a compute pipeline built from `desc` links into `fn` (what
++// _newComputePipelineStateWithFunction:... collects).
++extern "C" NSArray<NSString *> *nm_v2_host_test_compute_linked_function_names(id<MTLFunction> fn,
++                                                                             MTLComputePipelineDescriptor *desc,
++                                                                             uint32_t *outMissing) {
++    NMV2Function *nfn = [fn isKindOfClass:[NMV2Function class]] ? (NMV2Function *)fn : nil;
++    NSArray *preloaded = nm_v2_effective_preloaded_libraries(desc.preloadedLibraries, nfn);
++    return nm_v2_host_test_collect_linked_function_names_ex(desc.linkedFunctions, preloaded, outMissing, nullptr);
++}
++
++// Store a stand-in compiled `fnName` under `fcHash` in `lib`'s specialization cache, then look it up
++// twice. YES when the first lookup missed and both later ones returned distinct clones (not the stored
++// function) carrying its IR3 and reflection; reports the cache's hit / miss counters.
++extern "C" BOOL nm_v2_host_test_library_spec_cache_roundtrip(id<MTLLibrary> lib, NSString *fnName,
++                                                            const uint8_t fcHash[32], uint64_t *outHits,
++                                                            uint64_t *outMisses) {
++    if (![lib isKindOfClass:[NMV2Library class]] || !fnName || !fcHash) return NO;
++    NMV2Library *nvLib = (NMV2Library *)lib;
++    NSString *key = nm_v2_library_spec_cache_key(fnName, fcHash);
++    if (!key || [nvLib _newCachedSpecializedFunctionForKey:key] != nil) return NO;
++    NMV2Function *proto = nvLib->_functions[fnName];
++    if (!proto) return NO;
++    NMV2Function *compiled = nm_v2_clone_compiled_function(proto);
++    const uint32_t fakeIr3[4] = {0x11223344u, 0x03000000u, 0u, 0u};
++    compiled->_ir3Bytecode = [NSData dataWithBytes:fakeIr3 length:sizeof(fakeIr3)];
++    compiled->_constlenVec4s = 12u;
++    compiled->_fullRegs = 8u;
++    memcpy(compiled->_fcHash, fcHash, 32);
++    [nvLib _storeCachedSpecializedFunction:compiled forKey:key];
++    NMV2Function *c1 = [nvLib _newCachedSpecializedFunctionForKey:key];
++    NMV2Function *c2 = [nvLib _newCachedSpecializedFunctionForKey:key];
++    if (!c1 || !c2 || c1 == c2 || c1 == compiled || c2 == compiled) return NO;
++    c1->_specializedName = @"spec_alias_A";
++    c2.label = @"clone label";
++    if (c1->_ir3Bytecode != compiled->_ir3Bytecode || c2->_constlenVec4s != 12u || c2->_fullRegs != 8u ||
++        memcmp(c1->_fcHash, fcHash, 32) != 0 || compiled->_specializedName != nil || compiled.label != nil) {
++        return NO;
++    }
++    if (outHits) *outHits = nvLib->_diagSpecCacheHits;
++    if (outMisses) *outMisses = nvLib->_diagSpecCacheMisses;
++    return YES;
++}
++
++// nm_v2_clone_compiled_function() on an arbitrary function object (the test fills every ivar first).
++extern "C" id<MTLFunction> nm_v2_host_test_clone_compiled_function(id<MTLFunction> fn) {
++    return [fn isKindOfClass:[NMV2Function class]] ? nm_v2_clone_compiled_function((NMV2Function *)fn) : nil;
++}
++
++// What -newLibraryWithSource:options:error: records from `options` on the library it returns.
++extern "C" void nm_v2_host_test_adopt_compile_options(id<MTLLibrary> lib, MTLCompileOptions *options) {
++    if ([lib isKindOfClass:[NMV2Library class]]) nm_v2_library_adopt_compile_options((NMV2Library *)lib, options);
++}
++
++// Host builds have no AIR compiler, so nm_air_metallib_inspect_reflection cannot run; install `refl` (a
++// hand-built table in the C-ABI layout) as `fn`'s reflection through the same object builder.
++extern "C" BOOL nm_v2_host_test_install_inspected_reflection(id<MTLFunction> fn, const NmAirInspectedReflection *refl) {
++    if (!refl || ![(id)fn isKindOfClass:[NMV2Function class]]) return NO;
++    NMV2Function *nvFn = (NMV2Function *)fn;
++    NSArray<NMV2Argument *> *args = NMV2ReflectionObjectBuilder(*refl).arguments();
++    NMV2_LOCK(nvFn) {
++        nvFn->_airReflectionArguments = args;
++        nvFn->_hasAirReflectionArguments = YES;
++    }
++    return YES;
++}
++
++// Holds the lock nm_air_compile() runs under for `holdUs` microseconds, as a cold shader compile on
++// another thread would; `acquired` runs once the lock is held.
++extern "C" void nm_v2_host_test_hold_air_compiler_lock(id<MTLDevice> device, uint32_t holdUs,
++                                                       void (^acquired)(void)) {
++    NMV2DeviceState *st = nm_v2_state(device);
++    if (!st) return;
++    NMV2_AIR_COMPILER_LOCK(st) {
++        if (acquired) acquired();
++        usleep(holdUs);
++    }
++}
++
+ extern "C" uint64_t nm_v2_host_test_buffer_tracking_root_token(id<MTLBuffer> buf) {
+     if (![buf isKindOfClass:[NMV2Buffer class]]) return 0ULL;
+     return nm_v2_buffer_root_token((NMV2Buffer *)buf);
+-- 
+2.43.0
+

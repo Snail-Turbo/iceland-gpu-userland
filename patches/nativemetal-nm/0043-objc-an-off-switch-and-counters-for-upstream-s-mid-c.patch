@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 12:23:10 +0200
-Subject: [PATCH 41/47] objc: an off switch and counters for upstream's
+Subject: [PATCH 41/48] objc: an off switch and counters for upstream's
  mid-command-buffer signal FIFO
 
 Lane A740ALIGN (7 Dec), re-made in lane NMUP7 (8 Dec) on e6fc480.

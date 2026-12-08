@@ -6,7 +6,7 @@ job of `.github/workflows/nm.yml` may be published here. Attribution and the MIT
 ## Why patch series and not vendored trees
 
 The job fetches UniXNU/NativeMetal at its public commit `e6fc48081f8ccf01c17d11fe4aabb98128549158` and applies
-`patches/nativemetal-nm/0001-0049` (no 0013 and 0023, see below) with `git am`, and it fetches Mesa at the public commit
+`patches/nativemetal-nm/0001-0050` (no 0013 and 0023, see below) with `git am`, and it fetches Mesa at the public commit
 `64d51cb791a6b34f1eea277bf64fda9483cee065` (branch `staging/26.3`) and applies `patches/mesa-iceland-nm/0001-0103`
 with `git am`, as this repository already does for Mesa and AdrenoMetal in its other workflows (fixed public commits
 plus patches). This repository therefore carries only the changes, not the 194 upstream NativeMetal files or the Mesa
@@ -30,6 +30,7 @@ sheng / Jelly10086), all MIT. The series is re-made on it, every patch number ke
 | 0047 | new, ours: gen8 keeps the f884d7e command stream under upstream's A7XX changes (HW VSC binning, UBWC sysmem demotion, A2D buffer copy, USE_VISIBILITY draws, GMEM epilogue IB2-skip / VPC_SO_OVERRIDE, per-pipeline SP_PS_OUTPUT_CONST, end-of-segment invalidate); files `cpp/pm4-a740/src/emitter.cpp`, `gmem_a740.cpp`, `ib_writer.cpp`, `sysmem_3d.cpp`, `cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp` (each SPDX MIT) |
 | 0048 | new: restores upstream's own `nm_v2_batch_write_timestamp` (8af4aeb) and `nm_v2_host_test_copy_last_frozen_batch` (11518e0), both by huanmeng, which bd92010 dropped; `rust/native-metal-v2-ffi/src/lib.rs` (crate licence MIT) |
 | 0049 | new: puts back upstream's own `-fno-exceptions` guards around the emitter's two try blocks (b9dfece, huanmeng), which bd92010 dropped; the bundle builds the emitter without C++ exceptions; `cpp/pm4-a740/src/emitter.cpp` (SPDX MIT) |
+| 0050 | new: puts back nine host-test hooks of f884d7e (huanmeng, Jelly10086) that bd92010 dropped while upstream's ObjC++ runtime test still calls them, and the host-test branch of `NM_V2_HAS_AIR_REFLECTION_TYPES`; `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` (SPDX MIT) |
 | 0031 (8 Dec fix) | the boot-word reader also serves upstream's new MSL library cache (078fad7), so it is built wherever that cache is (AIR compiler or host test) |
 
 ## The series from 6 to 7 Dec 2026 (rebase onto NativeMetal f884d7e, Mesa pin mesa-iceland-nm)

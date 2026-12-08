@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 02:01:04 +0200
-Subject: [PATCH 09/47] M3b gen8: A8XX bindless descriptors + per-chip routing;
+Subject: [PATCH 09/48] M3b gen8: A8XX bindless descriptors + per-chip routing;
  emitter fb-fetch / GMEM read / PC_VS_INPUT_CNTL
 
 - pm4-a8xx descriptors_a8xx: textures packed by the pm4-a740 packer and re-encoded in the

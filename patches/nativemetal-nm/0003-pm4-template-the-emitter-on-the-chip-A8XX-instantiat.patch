@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 07:07:42 +0200
-Subject: [PATCH 03/47] pm4: template the emitter on the chip; A8XX
+Subject: [PATCH 03/48] pm4: template the emitter on the chip; A8XX
  instantiation for A830 / A840
 
 pm4-a740 already built 177 registers through Mesa 85fda3b's per-chip pack
