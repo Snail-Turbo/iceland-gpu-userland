@@ -1,4 +1,4 @@
-From 9f7889ee567d5949a216044aab1a4657827e5cb8 Mon Sep 17 00:00:00 2001
+From 9cbc6825cef99fd988914a0085ed92ee0bc5aff7 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Tue, 8 Dec 2026 21:25:38 +0200
 Subject: [PATCH] objc/pm4: the A840 turns on six more of its own features,
@@ -30,13 +30,14 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  cpp/pm4-a8xx/tests/a8xx_desc_route_test.cpp   | 118 +++++
  cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   |  46 +-
  .../NativeAdrenoMetalV2.mm                    | 319 ++++++++++--
+ .../tests/nmv2_objc_runtime_test.mm           |  14 +-
  rust/metal-plan/src/layout.rs                 | 114 ++++-
  rust/native-metal-v2-ffi/src/lib.rs           |  56 +++
  .../include/native_metal/resource_contract.h  |  56 +++
  schema/resource_contract.schema               |  58 ++-
  schema/rust/src/resource.rs                   |  56 +++
  schema/tests/schema_layout_test.cpp           |   9 +
- 14 files changed, 1519 insertions(+), 83 deletions(-)
+ 15 files changed, 1530 insertions(+), 86 deletions(-)
 
 diff --git a/cpp/pm4-a740/src/descriptors_a740.cpp b/cpp/pm4-a740/src/descriptors_a740.cpp
 index 73bf20e..bca50cd 100644
@@ -1996,6 +1997,41 @@ index bc04b4e..aed5812 100644
  // sampleTimestamps:gpuTimestamp: reports nanoseconds.
  - (uint64_t)queryTimestampFrequency { return 1000000000ULL; }
  - (NSUInteger)maxArgumentBufferSamplerCount { return nm_v2_device_is_gen8(self) ? 0u : 2048u; }
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 24994c8..62d3ddb 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -61,6 +61,12 @@ static bool nmv2_backing_purge_on(void) {
+     if (e != nullptr && e[0] != '\0') return e[0] != '0';
+     return nmv2_mock_is_a840();
+ }
++// iceland NMF1 (0054): gen8 answers Depth24Stencil8 (NM_A840_D24S8, built in; =0 turns it off); A7XX has none.
++static bool nmv2_d24s8_expected(void) {
++    const char *e = getenv("NM_A840_D24S8");
++    if (e != nullptr && e[0] == '0') return false;
++    return nmv2_mock_is_a840();
++}
+ static const char *nmv2_expected_product_name(void) {
+     return nmv2_mock_is_a840() ? "Qualcomm Adreno 840" : "Qualcomm Adreno 740";
+ }
+@@ -315,12 +321,14 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
+         return ((BOOL (*)(id, SEL))objc_msgSend)(dev, sel);
+     };
+ 
+-    // Adreno 740 has no packed D24S8; Metal clients must fall back to Depth32Float_Stencil8.
++    // Adreno 740 has no packed D24S8 (clients fall back to Depth32Float_Stencil8); the A840 answers it
++    // (iceland NMF1, NM_A840_D24S8 built in, =0 off).
++    const BOOL d24s8 = nmv2_d24s8_expected() ? YES : NO;
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+-    NMV2_CAP_CHECK(![dev isDepth24Stencil8PixelFormatSupported]);
++    NMV2_CAP_CHECK([dev isDepth24Stencil8PixelFormatSupported] == d24s8);
+ #pragma clang diagnostic pop
+-    NMV2_CAP_CHECK(!getBool("depth24Stencil8PixelFormatSupported"));
++    NMV2_CAP_CHECK(getBool("depth24Stencil8PixelFormatSupported") == d24s8);
+     // QuartzCore takes the bufferless client-storage path when this says YES; it is not implemented.
+     NMV2_CAP_CHECK(!getBool("supportsBufferlessClientStorageTexture"));
+     const char *const unsupported[] = {
 diff --git a/rust/metal-plan/src/layout.rs b/rust/metal-plan/src/layout.rs
 index aac2635..871deed 100644
 --- a/rust/metal-plan/src/layout.rs
