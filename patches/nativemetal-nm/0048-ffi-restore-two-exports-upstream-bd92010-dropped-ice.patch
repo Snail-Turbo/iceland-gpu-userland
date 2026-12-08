@@ -25,13 +25,20 @@ stage_b_run9_followup, phase3_layer6_and_layer7, r14 draw-indexed multi,
 r15 managed nocopy) and ffi_oq_render_pass_visibility aborts on both
 (misaligned pointer); nothing else fails. The CI job does not run these.
 
+The host-mock capture that nm_v2_host_test_copy_last_frozen_batch reads (last_frozen_batch_bytes /
+last_frozen_as_gen, filled in batch_commit_impl before the mock submit; 11518e0, huanmeng) is put
+back too: bd92010 dropped it with the export, so the copy was always empty and every host test
+that re-emits the last batch (nm_v2_host_test_emit_last_batch_pm4) got NO (CI run 48089629086).
+With it, test_r14_draw_indexed_multi_wire_pool_and_last_use_fences and
+ffi_oq_render_pass_visibility_and_zero_overhead_contract pass again.
+
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- rust/native-metal-v2-ffi/src/lib.rs | 65 +++++++++++++++++++++++++++++
- 1 file changed, 65 insertions(+)
+ rust/native-metal-v2-ffi/src/lib.rs | 74 +++++++++++++++++++++++++++++
+ 1 file changed, 74 insertions(+)
 
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index 9cb7057..640768e 100644
+index 9cb7057..68f71ec 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
 @@ -6104,6 +6104,32 @@ pub extern "C" fn nm_v2_batch_signal_event(
@@ -67,7 +74,23 @@ index 9cb7057..640768e 100644
  #[unsafe(no_mangle)]
  #[allow(clippy::too_many_arguments)]
  pub extern "C" fn nm_v2_batch_wait_event(
-@@ -8823,6 +8849,43 @@ fn batch_commit_impl(
+@@ -8744,6 +8770,15 @@ fn batch_commit_impl(
+ 
+         #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
+         let fence = {
++            // iceland NMUP7: the capture nm_v2_host_test_copy_last_frozen_batch reads (upstream 11518e0,
++            // huanmeng), dropped by bd92010 together with the export; verbatim from f884d7e.
++            #[cfg(any(test, feature = "host-mock"))]
++            {
++                g.last_frozen_batch_bytes.clear();
++                g.last_frozen_batch_bytes
++                    .extend_from_slice(&frozen.batch_bytes);
++                g.last_frozen_as_gen = as_gen;
++            }
+             let nop = [0x7010_0001u32, 0u32];
+             match g
+                 .backend
+@@ -8823,6 +8858,43 @@ fn batch_commit_impl(
      })
  }
  
@@ -111,7 +134,7 @@ index 9cb7057..640768e 100644
  #[unsafe(no_mangle)]
  pub extern "C" fn nm_v2_wait_fence(
      dev: *mut NmV2Device,
-@@ -14403,6 +14466,8 @@ mod tests {
+@@ -14403,6 +14475,8 @@ mod tests {
              draw_idx_offset: 0,
              draw_prim_restart_flags: 0,
              draw_prim_restart_index: 0,

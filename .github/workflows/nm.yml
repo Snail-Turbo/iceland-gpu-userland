@@ -424,14 +424,13 @@ jobs:
           set -euo pipefail
           mkdir -p artifacts/nm
           export CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-host"
-          # NMUP7: these tests fail on upstream e6fc480 itself (with or without the series; the last one aborts the
-          # test binary on a misaligned pointer), so they are skipped by name; every other test still gates the job.
+          # NMUP7: these tests fail on upstream e6fc480 itself (with or without the series), so they are skipped by
+          # name; every other test still gates the job. test_r14 and ffi_oq pass again since patch 0048 restores the
+          # host-mock last-batch capture bd92010 dropped.
           up_fail_plan="--skip tests::bc1_to_bc7_block_layouts_and_blit_validation"
           up_fail_ffi="--skip tests::bc1_to_bc7_ffi_mapping_validation_and_views --skip tests::stage_b_run9_followup_regressions"
           up_fail_ffi="$up_fail_ffi --skip tests::test_phase3_layer6_and_layer7_ffi_heap_indirect_mipgen_events_mrt4"
-          up_fail_ffi="$up_fail_ffi --skip tests::test_r14_draw_indexed_multi_wire_pool_and_last_use_fences"
           up_fail_ffi="$up_fail_ffi --skip tests::test_r15_managed_nocopy_dcache_skip_compute_bundle_and_lease_pool"
-          up_fail_ffi="$up_fail_ffi --skip tests::ffi_oq_render_pass_visibility_and_zero_overhead_contract"
           # shellcheck disable=SC2086
           cargo "+$RUST" test --manifest-path nm/Cargo.toml -p native-metal-schema -p metal-plan -p backend-xnu-adreno \
             -- $up_fail_plan 2>&1 | tee artifacts/nm/cargo-test.txt

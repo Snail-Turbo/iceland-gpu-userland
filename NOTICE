@@ -196,7 +196,8 @@ LICENSE-BASIS.md.
     third-party text; it holds code of item 1 (bd92010, pull request 69, breezecz) to the A7XX. Patch 0048
     restores two FFI functions of item 1 as f884d7e had them (nm_v2_batch_write_timestamp, 8af4aeb, and
     nm_v2_host_test_copy_last_frozen_batch, 11518e0, both by huanmeng; rust/native-metal-v2-ffi, crate licence
-    MIT), which bd92010 dropped while the header, the ObjC++ front end and the tests still use them.
+    MIT), which bd92010 dropped while the header, the ObjC++ front end and the tests still use them, and
+    the host-mock last-batch capture the second one reads (11518e0).
     Patch 0049 puts back the two "#if defined(__EXCEPTIONS) && __EXCEPTIONS" guards of item 1's b9dfece
     (huanmeng, "allow building the emitter with -fno-exceptions"; cpp/pm4-a740/src/emitter.cpp, SPDX MIT)
     around the emitter's try blocks, which bd92010 dropped. Patch 0050 puts back nine host-test hooks of
