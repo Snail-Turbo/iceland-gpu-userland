@@ -1,0 +1,2497 @@
+From 9f7889ee567d5949a216044aab1a4657827e5cb8 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 21:25:38 +0200
+Subject: [PATCH] objc/pm4: the A840 turns on six more of its own features,
+ each behind a switch (iceland NMF1)
+
+Gen8 only (A830/A840); A7XX behaves as before. Each switch is read once, on by default on gen8, `=0` off:
+- NM_A840_D24S8: Depth24Stencil8 (+ X24S8 stencil view), one packed plane as Turnip's
+  tu6_pipe2depth / tu6_emit_zs; combined A2D clear as tu_clear_blit.cc. A840 has z24uint_s8uint
+  (freedreno_devices.py:809), so stencil sampling and MSAA stay allowed (tu_image.cc:405-426).
+- NM_A840_ASTC / NM_A840_ETC2: ASTC 4x4..12x12 LDR/sRGB/HDR and ETC2/EAC, hardware formats from
+  fd6_format_table.c:297-374, linear layouts with real block sizes; sampled only.
+- NM_A840_XR10: BGR10_XR(_sRGB) as FMT6_10_10_10_2 (fd6_format_table.c:211). BGRA10_XR has no
+  hardware format and stays unsupported.
+- NM_A840_A2D_COPY: aligned, non-overlapping buffer copies on the 2D engine (A8XX exact-VA rule,
+  tu_clear_blit.cc:614-631); the rest keeps CP_MEMCPY.
+- NM_A840_UBWC_DEPTH / NM_A840_UBWC_TEX: UBWC for D16/D32F depth and for private sampled colour
+  textures (tu_image.cc:379-398); D32F+S8 stays linear-stencil.
+
+Methods from Mesa Turnip (MIT) in the pinned mesa-iceland-nm tree. Host tests 101/101 (87 + 14 new);
+the only A840 stream that changes is emit_cp_packets_batch (CP_MEMCPY -> A2D, by design).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cpp/pm4-a740/src/descriptors_a740.cpp         | 473 +++++++++++++++++-
+ cpp/pm4-a740/src/emitter.cpp                  | 127 ++++-
+ cpp/pm4-a740/src/gmem_a740.cpp                |  86 +++-
+ cpp/pm4-a740/src/sysmem_3d.cpp                |  76 ++-
+ cpp/pm4-a740/src/ubwc_a740.cpp                |   8 +-
+ cpp/pm4-a8xx/tests/a8xx_desc_route_test.cpp   | 118 +++++
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   |  46 +-
+ .../NativeAdrenoMetalV2.mm                    | 319 ++++++++++--
+ rust/metal-plan/src/layout.rs                 | 114 ++++-
+ rust/native-metal-v2-ffi/src/lib.rs           |  56 +++
+ .../include/native_metal/resource_contract.h  |  56 +++
+ schema/resource_contract.schema               |  58 ++-
+ schema/rust/src/resource.rs                   |  56 +++
+ schema/tests/schema_layout_test.cpp           |   9 +
+ 14 files changed, 1519 insertions(+), 83 deletions(-)
+
+diff --git a/cpp/pm4-a740/src/descriptors_a740.cpp b/cpp/pm4-a740/src/descriptors_a740.cpp
+index 73bf20e..bca50cd 100644
+--- a/cpp/pm4-a740/src/descriptors_a740.cpp
++++ b/cpp/pm4-a740/src/descriptors_a740.cpp
+@@ -29,6 +29,58 @@ bool is_bc_compressed_format(uint16_t fmt) {
+         case NM_FMT_BC6H_RGB_UFLOAT:
+         case NM_FMT_BC7_RGBA_UNORM:
+         case NM_FMT_BC7_RGBA_UNORM_SRGB:
++        case NM_FMT_EAC_R11_UNORM:
++        case NM_FMT_EAC_R11_SNORM:
++        case NM_FMT_ETC2_RGB8:
++        case NM_FMT_ETC2_RGB8_SRGB:
++        case NM_FMT_ETC2_RGB8A1:
++        case NM_FMT_ETC2_RGB8A1_SRGB:
++        case NM_FMT_EAC_RG11_UNORM:
++        case NM_FMT_EAC_RG11_SNORM:
++        case NM_FMT_EAC_RGBA8:
++        case NM_FMT_EAC_RGBA8_SRGB:
++        case NM_FMT_ASTC_4x4_SRGB:
++        case NM_FMT_ASTC_5x4_SRGB:
++        case NM_FMT_ASTC_5x5_SRGB:
++        case NM_FMT_ASTC_6x5_SRGB:
++        case NM_FMT_ASTC_6x6_SRGB:
++        case NM_FMT_ASTC_8x5_SRGB:
++        case NM_FMT_ASTC_8x6_SRGB:
++        case NM_FMT_ASTC_8x8_SRGB:
++        case NM_FMT_ASTC_10x5_SRGB:
++        case NM_FMT_ASTC_10x6_SRGB:
++        case NM_FMT_ASTC_10x8_SRGB:
++        case NM_FMT_ASTC_10x10_SRGB:
++        case NM_FMT_ASTC_12x10_SRGB:
++        case NM_FMT_ASTC_12x12_SRGB:
++        case NM_FMT_ASTC_4x4_LDR:
++        case NM_FMT_ASTC_5x4_LDR:
++        case NM_FMT_ASTC_5x5_LDR:
++        case NM_FMT_ASTC_6x5_LDR:
++        case NM_FMT_ASTC_6x6_LDR:
++        case NM_FMT_ASTC_8x5_LDR:
++        case NM_FMT_ASTC_8x6_LDR:
++        case NM_FMT_ASTC_8x8_LDR:
++        case NM_FMT_ASTC_10x5_LDR:
++        case NM_FMT_ASTC_10x6_LDR:
++        case NM_FMT_ASTC_10x8_LDR:
++        case NM_FMT_ASTC_10x10_LDR:
++        case NM_FMT_ASTC_12x10_LDR:
++        case NM_FMT_ASTC_12x12_LDR:
++        case NM_FMT_ASTC_4x4_HDR:
++        case NM_FMT_ASTC_5x4_HDR:
++        case NM_FMT_ASTC_5x5_HDR:
++        case NM_FMT_ASTC_6x5_HDR:
++        case NM_FMT_ASTC_6x6_HDR:
++        case NM_FMT_ASTC_8x5_HDR:
++        case NM_FMT_ASTC_8x6_HDR:
++        case NM_FMT_ASTC_8x8_HDR:
++        case NM_FMT_ASTC_10x5_HDR:
++        case NM_FMT_ASTC_10x6_HDR:
++        case NM_FMT_ASTC_10x8_HDR:
++        case NM_FMT_ASTC_10x10_HDR:
++        case NM_FMT_ASTC_12x10_HDR:
++        case NM_FMT_ASTC_12x12_HDR:
+             return true;
+         default:
+             return false;
+@@ -36,6 +88,52 @@ bool is_bc_compressed_format(uint16_t fmt) {
+ }
+ 
+ void tex_format_block_dim(uint16_t fmt, uint32_t &bw_out, uint32_t &bh_out) {
++    switch (fmt) {
++        case NM_FMT_ASTC_4x4_SRGB: bw_out = 4u; bh_out = 4u; return;
++        case NM_FMT_ASTC_5x4_SRGB: bw_out = 5u; bh_out = 4u; return;
++        case NM_FMT_ASTC_5x5_SRGB: bw_out = 5u; bh_out = 5u; return;
++        case NM_FMT_ASTC_6x5_SRGB: bw_out = 6u; bh_out = 5u; return;
++        case NM_FMT_ASTC_6x6_SRGB: bw_out = 6u; bh_out = 6u; return;
++        case NM_FMT_ASTC_8x5_SRGB: bw_out = 8u; bh_out = 5u; return;
++        case NM_FMT_ASTC_8x6_SRGB: bw_out = 8u; bh_out = 6u; return;
++        case NM_FMT_ASTC_8x8_SRGB: bw_out = 8u; bh_out = 8u; return;
++        case NM_FMT_ASTC_10x5_SRGB: bw_out = 10u; bh_out = 5u; return;
++        case NM_FMT_ASTC_10x6_SRGB: bw_out = 10u; bh_out = 6u; return;
++        case NM_FMT_ASTC_10x8_SRGB: bw_out = 10u; bh_out = 8u; return;
++        case NM_FMT_ASTC_10x10_SRGB: bw_out = 10u; bh_out = 10u; return;
++        case NM_FMT_ASTC_12x10_SRGB: bw_out = 12u; bh_out = 10u; return;
++        case NM_FMT_ASTC_12x12_SRGB: bw_out = 12u; bh_out = 12u; return;
++        case NM_FMT_ASTC_4x4_LDR: bw_out = 4u; bh_out = 4u; return;
++        case NM_FMT_ASTC_5x4_LDR: bw_out = 5u; bh_out = 4u; return;
++        case NM_FMT_ASTC_5x5_LDR: bw_out = 5u; bh_out = 5u; return;
++        case NM_FMT_ASTC_6x5_LDR: bw_out = 6u; bh_out = 5u; return;
++        case NM_FMT_ASTC_6x6_LDR: bw_out = 6u; bh_out = 6u; return;
++        case NM_FMT_ASTC_8x5_LDR: bw_out = 8u; bh_out = 5u; return;
++        case NM_FMT_ASTC_8x6_LDR: bw_out = 8u; bh_out = 6u; return;
++        case NM_FMT_ASTC_8x8_LDR: bw_out = 8u; bh_out = 8u; return;
++        case NM_FMT_ASTC_10x5_LDR: bw_out = 10u; bh_out = 5u; return;
++        case NM_FMT_ASTC_10x6_LDR: bw_out = 10u; bh_out = 6u; return;
++        case NM_FMT_ASTC_10x8_LDR: bw_out = 10u; bh_out = 8u; return;
++        case NM_FMT_ASTC_10x10_LDR: bw_out = 10u; bh_out = 10u; return;
++        case NM_FMT_ASTC_12x10_LDR: bw_out = 12u; bh_out = 10u; return;
++        case NM_FMT_ASTC_12x12_LDR: bw_out = 12u; bh_out = 12u; return;
++        case NM_FMT_ASTC_4x4_HDR: bw_out = 4u; bh_out = 4u; return;
++        case NM_FMT_ASTC_5x4_HDR: bw_out = 5u; bh_out = 4u; return;
++        case NM_FMT_ASTC_5x5_HDR: bw_out = 5u; bh_out = 5u; return;
++        case NM_FMT_ASTC_6x5_HDR: bw_out = 6u; bh_out = 5u; return;
++        case NM_FMT_ASTC_6x6_HDR: bw_out = 6u; bh_out = 6u; return;
++        case NM_FMT_ASTC_8x5_HDR: bw_out = 8u; bh_out = 5u; return;
++        case NM_FMT_ASTC_8x6_HDR: bw_out = 8u; bh_out = 6u; return;
++        case NM_FMT_ASTC_8x8_HDR: bw_out = 8u; bh_out = 8u; return;
++        case NM_FMT_ASTC_10x5_HDR: bw_out = 10u; bh_out = 5u; return;
++        case NM_FMT_ASTC_10x6_HDR: bw_out = 10u; bh_out = 6u; return;
++        case NM_FMT_ASTC_10x8_HDR: bw_out = 10u; bh_out = 8u; return;
++        case NM_FMT_ASTC_10x10_HDR: bw_out = 10u; bh_out = 10u; return;
++        case NM_FMT_ASTC_12x10_HDR: bw_out = 12u; bh_out = 10u; return;
++        case NM_FMT_ASTC_12x12_HDR: bw_out = 12u; bh_out = 12u; return;
++        default:
++            break;
++    }
+     if (is_bc_compressed_format(fmt)) {
+         bw_out = 4u;
+         bh_out = 4u;
+@@ -140,6 +238,16 @@ bool map_tex_format(uint16_t fmt, uint16_t layout, enum a6xx_format &hw_fmt,
+         case NM_FMT_DEPTH32_FLOAT_STENCIL8:
+             hw_fmt = FMT6_32_FLOAT;
+             return true;
++        // Depth24Stencil8 (gen8 only, gated in the front end): single packed Z24+S8 plane.
++        // Turnip fd6_format_table.c:224-226 (Z24_UNORM_S8_UINT tex=rb=FMT6_Z24_UNORM_S8_UINT);
++        // the stencil-aspect view X24S8_UINT samples FMT6_Z24_UINT_S8_UINT (fd6_view.cc:252-253,
++        // has_z24uint_s8uint on the A840's a7xx_base chain, freedreno_devices.py:809,1596-1604).
++        case NM_FMT_DEPTH24_STENCIL8:
++            hw_fmt = FMT6_Z24_UNORM_S8_UINT;
++            return true;
++        case NM_FMT_X24S8_UINT:
++            hw_fmt = FMT6_Z24_UINT_S8_UINT;
++            return true;
+         case NM_FMT_RG16_UNORM:
+             hw_fmt = FMT6_16_16_UNORM;
+             return true;
+@@ -283,6 +391,195 @@ bool map_tex_format(uint16_t fmt, uint16_t layout, enum a6xx_format &hw_fmt,
+             hw_fmt = FMT6_BPTC;
+             srgb = true;
+             return true;
++        // ETC2 / EAC (Mesa fd6_format_table.c:297-306; sRGB variants share the hw format + SRGB bit).
++        case NM_FMT_EAC_R11_UNORM:
++            hw_fmt = FMT6_ETC2_R11_UNORM;
++            return true;
++        case NM_FMT_EAC_R11_SNORM:
++            hw_fmt = FMT6_ETC2_R11_SNORM;
++            return true;
++        case NM_FMT_EAC_RG11_UNORM:
++            hw_fmt = FMT6_ETC2_RG11_UNORM;
++            return true;
++        case NM_FMT_EAC_RG11_SNORM:
++            hw_fmt = FMT6_ETC2_RG11_SNORM;
++            return true;
++        case NM_FMT_ETC2_RGB8:
++            hw_fmt = FMT6_ETC2_RGB8;
++            return true;
++        case NM_FMT_ETC2_RGB8_SRGB:
++            hw_fmt = FMT6_ETC2_RGB8;
++            srgb = true;
++            return true;
++        case NM_FMT_ETC2_RGB8A1:
++            hw_fmt = FMT6_ETC2_RGB8A1;
++            return true;
++        case NM_FMT_ETC2_RGB8A1_SRGB:
++            hw_fmt = FMT6_ETC2_RGB8A1;
++            srgb = true;
++            return true;
++        case NM_FMT_EAC_RGBA8:
++            hw_fmt = FMT6_ETC2_RGBA8;
++            return true;
++        case NM_FMT_EAC_RGBA8_SRGB:
++            hw_fmt = FMT6_ETC2_RGBA8;
++            srgb = true;
++            return true;
++        // ASTC (Mesa fd6_format_table.c:331-374): LDR/HDR/sRGB of one block size share the
++        // FMT6_ASTC_WxH hw format (sRGB sets the SRGB bit, as for BC above). HDR is exposed
++        // on gen8: has_astc_hdr comes from a7xx_base (freedreno_devices.py:791), which the
++        // A840 chain inherits (:1596-1604).
++        case NM_FMT_ASTC_4x4_LDR:
++            hw_fmt = FMT6_ASTC_4x4;
++            return true;
++        case NM_FMT_ASTC_5x4_LDR:
++            hw_fmt = FMT6_ASTC_5x4;
++            return true;
++        case NM_FMT_ASTC_5x5_LDR:
++            hw_fmt = FMT6_ASTC_5x5;
++            return true;
++        case NM_FMT_ASTC_6x5_LDR:
++            hw_fmt = FMT6_ASTC_6x5;
++            return true;
++        case NM_FMT_ASTC_6x6_LDR:
++            hw_fmt = FMT6_ASTC_6x6;
++            return true;
++        case NM_FMT_ASTC_8x5_LDR:
++            hw_fmt = FMT6_ASTC_8x5;
++            return true;
++        case NM_FMT_ASTC_8x6_LDR:
++            hw_fmt = FMT6_ASTC_8x6;
++            return true;
++        case NM_FMT_ASTC_8x8_LDR:
++            hw_fmt = FMT6_ASTC_8x8;
++            return true;
++        case NM_FMT_ASTC_10x5_LDR:
++            hw_fmt = FMT6_ASTC_10x5;
++            return true;
++        case NM_FMT_ASTC_10x6_LDR:
++            hw_fmt = FMT6_ASTC_10x6;
++            return true;
++        case NM_FMT_ASTC_10x8_LDR:
++            hw_fmt = FMT6_ASTC_10x8;
++            return true;
++        case NM_FMT_ASTC_10x10_LDR:
++            hw_fmt = FMT6_ASTC_10x10;
++            return true;
++        case NM_FMT_ASTC_12x10_LDR:
++            hw_fmt = FMT6_ASTC_12x10;
++            return true;
++        case NM_FMT_ASTC_12x12_LDR:
++            hw_fmt = FMT6_ASTC_12x12;
++            return true;
++        case NM_FMT_ASTC_4x4_HDR:
++            hw_fmt = FMT6_ASTC_4x4;
++            return true;
++        case NM_FMT_ASTC_5x4_HDR:
++            hw_fmt = FMT6_ASTC_5x4;
++            return true;
++        case NM_FMT_ASTC_5x5_HDR:
++            hw_fmt = FMT6_ASTC_5x5;
++            return true;
++        case NM_FMT_ASTC_6x5_HDR:
++            hw_fmt = FMT6_ASTC_6x5;
++            return true;
++        case NM_FMT_ASTC_6x6_HDR:
++            hw_fmt = FMT6_ASTC_6x6;
++            return true;
++        case NM_FMT_ASTC_8x5_HDR:
++            hw_fmt = FMT6_ASTC_8x5;
++            return true;
++        case NM_FMT_ASTC_8x6_HDR:
++            hw_fmt = FMT6_ASTC_8x6;
++            return true;
++        case NM_FMT_ASTC_8x8_HDR:
++            hw_fmt = FMT6_ASTC_8x8;
++            return true;
++        case NM_FMT_ASTC_10x5_HDR:
++            hw_fmt = FMT6_ASTC_10x5;
++            return true;
++        case NM_FMT_ASTC_10x6_HDR:
++            hw_fmt = FMT6_ASTC_10x6;
++            return true;
++        case NM_FMT_ASTC_10x8_HDR:
++            hw_fmt = FMT6_ASTC_10x8;
++            return true;
++        case NM_FMT_ASTC_10x10_HDR:
++            hw_fmt = FMT6_ASTC_10x10;
++            return true;
++        case NM_FMT_ASTC_12x10_HDR:
++            hw_fmt = FMT6_ASTC_12x10;
++            return true;
++        case NM_FMT_ASTC_12x12_HDR:
++            hw_fmt = FMT6_ASTC_12x12;
++            return true;
++        case NM_FMT_ASTC_4x4_SRGB:
++            hw_fmt = FMT6_ASTC_4x4;
++            srgb = true;
++            return true;
++        case NM_FMT_ASTC_5x4_SRGB:
++            hw_fmt = FMT6_ASTC_5x4;
++            srgb = true;
++            return true;
++        case NM_FMT_ASTC_5x5_SRGB:
++            hw_fmt = FMT6_ASTC_5x5;
++            srgb = true;
++            return true;
++        case NM_FMT_ASTC_6x5_SRGB:
++            hw_fmt = FMT6_ASTC_6x5;
++            srgb = true;
++            return true;
++        case NM_FMT_ASTC_6x6_SRGB:
++            hw_fmt = FMT6_ASTC_6x6;
++            srgb = true;
++            return true;
++        case NM_FMT_ASTC_8x5_SRGB:
++            hw_fmt = FMT6_ASTC_8x5;
++            srgb = true;
++            return true;
++        case NM_FMT_ASTC_8x6_SRGB:
++            hw_fmt = FMT6_ASTC_8x6;
++            srgb = true;
++            return true;
++        case NM_FMT_ASTC_8x8_SRGB:
++            hw_fmt = FMT6_ASTC_8x8;
++            srgb = true;
++            return true;
++        case NM_FMT_ASTC_10x5_SRGB:
++            hw_fmt = FMT6_ASTC_10x5;
++            srgb = true;
++            return true;
++        case NM_FMT_ASTC_10x6_SRGB:
++            hw_fmt = FMT6_ASTC_10x6;
++            srgb = true;
++            return true;
++        case NM_FMT_ASTC_10x8_SRGB:
++            hw_fmt = FMT6_ASTC_10x8;
++            srgb = true;
++            return true;
++        case NM_FMT_ASTC_10x10_SRGB:
++            hw_fmt = FMT6_ASTC_10x10;
++            srgb = true;
++            return true;
++        case NM_FMT_ASTC_12x10_SRGB:
++            hw_fmt = FMT6_ASTC_12x10;
++            srgb = true;
++            return true;
++        case NM_FMT_ASTC_12x12_SRGB:
++            hw_fmt = FMT6_ASTC_12x12;
++            srgb = true;
++            return true;
++        // BGR10_XR: same 10_10_10_2 hw format as BGR10A2 (Mesa fd6_format_table.c:211,
++        // B10G10R10X2 tex=FMT6_10_10_10_2_UNORM swap WXYZ); the X field reads 1.0 in Metal XR.
++        case NM_FMT_BGR10_XR_UNORM:
++            hw_fmt = FMT6_10_10_10_2_UNORM;
++            swap = WXYZ;
++            return true;
++        case NM_FMT_BGR10_XR_SRGB:
++            hw_fmt = FMT6_10_10_10_2_UNORM;
++            swap = WXYZ;
++            srgb = true;
++            return true;
+         case NM_FMT_YCBCR_420V:
+         case NM_FMT_YCBCR_420F:
+             hw_fmt = FMT6_R8_G8B8_2PLANE_420_UNORM;
+@@ -373,10 +670,14 @@ uint32_t tex_format_cpp(uint16_t fmt) {
+         case NM_FMT_RGB10A2_UNORM:
+         case NM_FMT_RGB10A2_UINT:
+         case NM_FMT_BGR10A2_UNORM:
++        case NM_FMT_BGR10_XR_UNORM:
++        case NM_FMT_BGR10_XR_SRGB:
+         case NM_FMT_RG11B10_FLOAT:
+         case NM_FMT_RGB9E5_FLOAT:
+         case NM_FMT_DEPTH32_FLOAT:
+-        case NM_FMT_DEPTH32_FLOAT_STENCIL8: return 4u;
++        case NM_FMT_DEPTH32_FLOAT_STENCIL8:
++        case NM_FMT_DEPTH24_STENCIL8:
++        case NM_FMT_X24S8_UINT:             return 4u;
+         case NM_FMT_RG32_UINT:
+         case NM_FMT_RG32_SINT:
+         case NM_FMT_RG32_FLOAT:
+@@ -385,6 +686,12 @@ uint32_t tex_format_cpp(uint16_t fmt) {
+         case NM_FMT_RGBA16_UINT:
+         case NM_FMT_RGBA16_SINT:
+         case NM_FMT_RGBA16_FLOAT:
++        case NM_FMT_EAC_R11_UNORM:
++        case NM_FMT_EAC_R11_SNORM:
++        case NM_FMT_ETC2_RGB8:
++        case NM_FMT_ETC2_RGB8_SRGB:
++        case NM_FMT_ETC2_RGB8A1:
++        case NM_FMT_ETC2_RGB8A1_SRGB:
+         case NM_FMT_BC1_RGBA:
+         case NM_FMT_BC1_RGBA_SRGB:
+         case NM_FMT_BC4_R_UNORM:
+@@ -400,6 +707,52 @@ uint32_t tex_format_cpp(uint16_t fmt) {
+         case NM_FMT_BC5_RG_SNORM:
+         case NM_FMT_BC6H_RGB_FLOAT:
+         case NM_FMT_BC6H_RGB_UFLOAT:
++        case NM_FMT_EAC_RG11_UNORM:
++        case NM_FMT_EAC_RG11_SNORM:
++        case NM_FMT_EAC_RGBA8:
++        case NM_FMT_EAC_RGBA8_SRGB:
++        case NM_FMT_ASTC_4x4_SRGB:
++        case NM_FMT_ASTC_5x4_SRGB:
++        case NM_FMT_ASTC_5x5_SRGB:
++        case NM_FMT_ASTC_6x5_SRGB:
++        case NM_FMT_ASTC_6x6_SRGB:
++        case NM_FMT_ASTC_8x5_SRGB:
++        case NM_FMT_ASTC_8x6_SRGB:
++        case NM_FMT_ASTC_8x8_SRGB:
++        case NM_FMT_ASTC_10x5_SRGB:
++        case NM_FMT_ASTC_10x6_SRGB:
++        case NM_FMT_ASTC_10x8_SRGB:
++        case NM_FMT_ASTC_10x10_SRGB:
++        case NM_FMT_ASTC_12x10_SRGB:
++        case NM_FMT_ASTC_12x12_SRGB:
++        case NM_FMT_ASTC_4x4_LDR:
++        case NM_FMT_ASTC_5x4_LDR:
++        case NM_FMT_ASTC_5x5_LDR:
++        case NM_FMT_ASTC_6x5_LDR:
++        case NM_FMT_ASTC_6x6_LDR:
++        case NM_FMT_ASTC_8x5_LDR:
++        case NM_FMT_ASTC_8x6_LDR:
++        case NM_FMT_ASTC_8x8_LDR:
++        case NM_FMT_ASTC_10x5_LDR:
++        case NM_FMT_ASTC_10x6_LDR:
++        case NM_FMT_ASTC_10x8_LDR:
++        case NM_FMT_ASTC_10x10_LDR:
++        case NM_FMT_ASTC_12x10_LDR:
++        case NM_FMT_ASTC_12x12_LDR:
++        case NM_FMT_ASTC_4x4_HDR:
++        case NM_FMT_ASTC_5x4_HDR:
++        case NM_FMT_ASTC_5x5_HDR:
++        case NM_FMT_ASTC_6x5_HDR:
++        case NM_FMT_ASTC_6x6_HDR:
++        case NM_FMT_ASTC_8x5_HDR:
++        case NM_FMT_ASTC_8x6_HDR:
++        case NM_FMT_ASTC_8x8_HDR:
++        case NM_FMT_ASTC_10x5_HDR:
++        case NM_FMT_ASTC_10x6_HDR:
++        case NM_FMT_ASTC_10x8_HDR:
++        case NM_FMT_ASTC_10x10_HDR:
++        case NM_FMT_ASTC_12x10_HDR:
++        case NM_FMT_ASTC_12x12_HDR:
+         case NM_FMT_BC7_RGBA_UNORM:
+         case NM_FMT_BC7_RGBA_UNORM_SRGB:   return 16u;
+         default:                           return 0u;
+@@ -423,6 +776,58 @@ bool is_bc_tex_format(uint16_t fmt) {
+         case NM_FMT_BC7_RGBA_UNORM:
+         case NM_FMT_BC7_RGBA_UNORM_SRGB:
+             return true;
++        case NM_FMT_EAC_R11_UNORM:
++        case NM_FMT_EAC_R11_SNORM:
++        case NM_FMT_ETC2_RGB8:
++        case NM_FMT_ETC2_RGB8_SRGB:
++        case NM_FMT_ETC2_RGB8A1:
++        case NM_FMT_ETC2_RGB8A1_SRGB:
++        case NM_FMT_EAC_RG11_UNORM:
++        case NM_FMT_EAC_RG11_SNORM:
++        case NM_FMT_EAC_RGBA8:
++        case NM_FMT_EAC_RGBA8_SRGB:
++        case NM_FMT_ASTC_4x4_SRGB:
++        case NM_FMT_ASTC_5x4_SRGB:
++        case NM_FMT_ASTC_5x5_SRGB:
++        case NM_FMT_ASTC_6x5_SRGB:
++        case NM_FMT_ASTC_6x6_SRGB:
++        case NM_FMT_ASTC_8x5_SRGB:
++        case NM_FMT_ASTC_8x6_SRGB:
++        case NM_FMT_ASTC_8x8_SRGB:
++        case NM_FMT_ASTC_10x5_SRGB:
++        case NM_FMT_ASTC_10x6_SRGB:
++        case NM_FMT_ASTC_10x8_SRGB:
++        case NM_FMT_ASTC_10x10_SRGB:
++        case NM_FMT_ASTC_12x10_SRGB:
++        case NM_FMT_ASTC_12x12_SRGB:
++        case NM_FMT_ASTC_4x4_LDR:
++        case NM_FMT_ASTC_5x4_LDR:
++        case NM_FMT_ASTC_5x5_LDR:
++        case NM_FMT_ASTC_6x5_LDR:
++        case NM_FMT_ASTC_6x6_LDR:
++        case NM_FMT_ASTC_8x5_LDR:
++        case NM_FMT_ASTC_8x6_LDR:
++        case NM_FMT_ASTC_8x8_LDR:
++        case NM_FMT_ASTC_10x5_LDR:
++        case NM_FMT_ASTC_10x6_LDR:
++        case NM_FMT_ASTC_10x8_LDR:
++        case NM_FMT_ASTC_10x10_LDR:
++        case NM_FMT_ASTC_12x10_LDR:
++        case NM_FMT_ASTC_12x12_LDR:
++        case NM_FMT_ASTC_4x4_HDR:
++        case NM_FMT_ASTC_5x4_HDR:
++        case NM_FMT_ASTC_5x5_HDR:
++        case NM_FMT_ASTC_6x5_HDR:
++        case NM_FMT_ASTC_6x6_HDR:
++        case NM_FMT_ASTC_8x5_HDR:
++        case NM_FMT_ASTC_8x6_HDR:
++        case NM_FMT_ASTC_8x8_HDR:
++        case NM_FMT_ASTC_10x5_HDR:
++        case NM_FMT_ASTC_10x6_HDR:
++        case NM_FMT_ASTC_10x8_HDR:
++        case NM_FMT_ASTC_10x10_HDR:
++        case NM_FMT_ASTC_12x10_HDR:
++        case NM_FMT_ASTC_12x12_HDR:
+         default:
+             return false;
+     }
+@@ -430,6 +835,12 @@ bool is_bc_tex_format(uint16_t fmt) {
+ 
+ uint32_t tex_format_block_bytes(uint16_t fmt) {
+     switch (fmt) {
++        case NM_FMT_EAC_R11_UNORM:
++        case NM_FMT_EAC_R11_SNORM:
++        case NM_FMT_ETC2_RGB8:
++        case NM_FMT_ETC2_RGB8_SRGB:
++        case NM_FMT_ETC2_RGB8A1:
++        case NM_FMT_ETC2_RGB8A1_SRGB:
+         case NM_FMT_BC1_RGBA:
+         case NM_FMT_BC1_RGBA_SRGB:
+         case NM_FMT_BC4_R_UNORM:
+@@ -443,6 +854,52 @@ uint32_t tex_format_block_bytes(uint16_t fmt) {
+         case NM_FMT_BC5_RG_SNORM:
+         case NM_FMT_BC6H_RGB_FLOAT:
+         case NM_FMT_BC6H_RGB_UFLOAT:
++        case NM_FMT_EAC_RG11_UNORM:
++        case NM_FMT_EAC_RG11_SNORM:
++        case NM_FMT_EAC_RGBA8:
++        case NM_FMT_EAC_RGBA8_SRGB:
++        case NM_FMT_ASTC_4x4_SRGB:
++        case NM_FMT_ASTC_5x4_SRGB:
++        case NM_FMT_ASTC_5x5_SRGB:
++        case NM_FMT_ASTC_6x5_SRGB:
++        case NM_FMT_ASTC_6x6_SRGB:
++        case NM_FMT_ASTC_8x5_SRGB:
++        case NM_FMT_ASTC_8x6_SRGB:
++        case NM_FMT_ASTC_8x8_SRGB:
++        case NM_FMT_ASTC_10x5_SRGB:
++        case NM_FMT_ASTC_10x6_SRGB:
++        case NM_FMT_ASTC_10x8_SRGB:
++        case NM_FMT_ASTC_10x10_SRGB:
++        case NM_FMT_ASTC_12x10_SRGB:
++        case NM_FMT_ASTC_12x12_SRGB:
++        case NM_FMT_ASTC_4x4_LDR:
++        case NM_FMT_ASTC_5x4_LDR:
++        case NM_FMT_ASTC_5x5_LDR:
++        case NM_FMT_ASTC_6x5_LDR:
++        case NM_FMT_ASTC_6x6_LDR:
++        case NM_FMT_ASTC_8x5_LDR:
++        case NM_FMT_ASTC_8x6_LDR:
++        case NM_FMT_ASTC_8x8_LDR:
++        case NM_FMT_ASTC_10x5_LDR:
++        case NM_FMT_ASTC_10x6_LDR:
++        case NM_FMT_ASTC_10x8_LDR:
++        case NM_FMT_ASTC_10x10_LDR:
++        case NM_FMT_ASTC_12x10_LDR:
++        case NM_FMT_ASTC_12x12_LDR:
++        case NM_FMT_ASTC_4x4_HDR:
++        case NM_FMT_ASTC_5x4_HDR:
++        case NM_FMT_ASTC_5x5_HDR:
++        case NM_FMT_ASTC_6x5_HDR:
++        case NM_FMT_ASTC_6x6_HDR:
++        case NM_FMT_ASTC_8x5_HDR:
++        case NM_FMT_ASTC_8x6_HDR:
++        case NM_FMT_ASTC_8x8_HDR:
++        case NM_FMT_ASTC_10x5_HDR:
++        case NM_FMT_ASTC_10x6_HDR:
++        case NM_FMT_ASTC_10x8_HDR:
++        case NM_FMT_ASTC_10x10_HDR:
++        case NM_FMT_ASTC_12x10_HDR:
++        case NM_FMT_ASTC_12x12_HDR:
+         case NM_FMT_BC7_RGBA_UNORM:
+         case NM_FMT_BC7_RGBA_UNORM_SRGB:
+             return 16u;
+@@ -481,6 +938,7 @@ void format_default_swizzle(uint16_t fmt, enum a6xx_tex_swiz base[4]) {
+         case NM_FMT_R32_FLOAT:
+         case NM_FMT_DEPTH32_FLOAT:
+         case NM_FMT_DEPTH32_FLOAT_STENCIL8:
++        case NM_FMT_DEPTH24_STENCIL8:
+         case NM_FMT_RG8_UNORM:
+         case NM_FMT_RG8_UNORM_SRGB:
+         case NM_FMT_RG8_SNORM:
+@@ -504,6 +962,13 @@ void format_default_swizzle(uint16_t fmt, enum a6xx_tex_swiz base[4]) {
+         case NM_FMT_BC6H_RGB_UFLOAT:
+             base[3] = A6XX_TEX_ONE;
+             break;
++        case NM_FMT_X24S8_UINT:
++            // Stencil aspect of Depth24Stencil8 through FMT6_Z24_UINT_S8_UINT, which yields (d, s, 0, 1):
++            // Mesa fd6_view.cc fdl6_format_swiz X24S8_UINT case with has_z24uint_s8uint (swizzle the
++            // depth away, zero the rest): (Y, ZERO, Z, W).
++            base[0] = A6XX_TEX_Y;
++            base[1] = A6XX_TEX_ZERO;
++            break;
+         case NM_FMT_GBGR422:
+         case NM_FMT_BGRG422:
+             // Match Mesa fd6_view.cc:44-68 & Metal GBGR422/BGRG422 spec:
+@@ -547,8 +1012,8 @@ NmEmitStatus nm_a740_compute_linear_mip_layout_ex(uint32_t width0, uint32_t heig
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
+     const bool is_bc = is_bc_tex_format(pixel_format);
+-    const uint32_t bw = is_bc ? 4u : 1u;
+-    const uint32_t bh = is_bc ? 4u : 1u;
++    uint32_t bw = 1u, bh = 1u;
++    if (is_bc) tex_format_block_dim(pixel_format, bw, bh);
+     const uint32_t cpp = tex_format_block_bytes(pixel_format);
+     if (cpp == 0) {
+         return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+@@ -1025,6 +1490,8 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
+         (params->pixel_format == NM_FMT_DEPTH16_UNORM ||
+          params->pixel_format == NM_FMT_DEPTH32_FLOAT ||
+          params->pixel_format == NM_FMT_STENCIL8 ||
++         params->pixel_format == NM_FMT_DEPTH24_STENCIL8 ||
++         params->pixel_format == NM_FMT_X24S8_UINT ||
+          params->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+     if ((is_depth_stencil_fmt && (is_ubwc || is_tiled63)) ||
+         (is_bc && is_tiled63 && params->width < 16u)) {
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index c689c78..8548b7a 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -503,6 +503,15 @@ enum a6xx_format map_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
+             swap_out = WXYZ;
+             ifmt_out = R2D_FLOAT16;
+             return FMT6_10_10_10_2_UNORM_DEST;
++        case NM_FMT_BGR10_XR_UNORM:
++            swap_out = WXYZ;
++            ifmt_out = R2D_FLOAT16;
++            return FMT6_10_10_10_2_UNORM_DEST;
++        case NM_FMT_BGR10_XR_SRGB:
++            swap_out = WXYZ;
++            ifmt_out = R2D_FLOAT16;
++            srgb_out = true;
++            return FMT6_10_10_10_2_UNORM_DEST;
+         case NM_FMT_RG11B10_FLOAT:
+             ifmt_out = R2D_FLOAT16;
+             return FMT6_11_11_10_FLOAT;
+@@ -547,13 +556,24 @@ enum a6xx_format map_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
+     }
+ }
+ 
+-uint16_t bc_raw_copy_alias_format(uint16_t fmt) {
++// Raw-copy alias for block-compressed texture<->buffer copies: the block becomes one
++// RG32_UINT (8 B) or RGBA32_UINT (16 B) texel. Block dims are per format (BC/ETC2 4x4,
++// ASTC varies), replacing the BC-only version that hard-coded 4x4.
++uint16_t block_raw_copy_alias_format(uint16_t fmt, uint32_t &bw_out, uint32_t &bh_out) {
++    bw_out = 4u;
++    bh_out = 4u;
+     switch (fmt) {
+         case NM_FMT_BC1_RGBA:
+         case NM_FMT_BC1_RGBA_SRGB:
+         case NM_FMT_BC4_R_UNORM:
+         case NM_FMT_BC4_R_SNORM:
+-            return NM_FMT_RG32_UINT; // 8 bytes per 4x4 block
++        case NM_FMT_EAC_R11_UNORM:
++        case NM_FMT_EAC_R11_SNORM:
++        case NM_FMT_ETC2_RGB8:
++        case NM_FMT_ETC2_RGB8_SRGB:
++        case NM_FMT_ETC2_RGB8A1:
++        case NM_FMT_ETC2_RGB8A1_SRGB:
++            return NM_FMT_RG32_UINT; // 8 bytes per block
+         case NM_FMT_BC2_RGBA:
+         case NM_FMT_BC2_RGBA_SRGB:
+         case NM_FMT_BC3_RGBA:
+@@ -564,10 +584,61 @@ uint16_t bc_raw_copy_alias_format(uint16_t fmt) {
+         case NM_FMT_BC6H_RGB_UFLOAT:
+         case NM_FMT_BC7_RGBA_UNORM:
+         case NM_FMT_BC7_RGBA_UNORM_SRGB:
+-            return NM_FMT_RGBA32_UINT; // 16 bytes per 4x4 block
++        case NM_FMT_EAC_RG11_UNORM:
++        case NM_FMT_EAC_RG11_SNORM:
++        case NM_FMT_EAC_RGBA8:
++        case NM_FMT_EAC_RGBA8_SRGB:
++            return NM_FMT_RGBA32_UINT; // 16 bytes per block
++        default:
++            break;
++    }
++    switch (fmt) {
++        case NM_FMT_ASTC_4x4_SRGB: bw_out = 4u; bh_out = 4u; break;
++        case NM_FMT_ASTC_5x4_SRGB: bw_out = 5u; bh_out = 4u; break;
++        case NM_FMT_ASTC_5x5_SRGB: bw_out = 5u; bh_out = 5u; break;
++        case NM_FMT_ASTC_6x5_SRGB: bw_out = 6u; bh_out = 5u; break;
++        case NM_FMT_ASTC_6x6_SRGB: bw_out = 6u; bh_out = 6u; break;
++        case NM_FMT_ASTC_8x5_SRGB: bw_out = 8u; bh_out = 5u; break;
++        case NM_FMT_ASTC_8x6_SRGB: bw_out = 8u; bh_out = 6u; break;
++        case NM_FMT_ASTC_8x8_SRGB: bw_out = 8u; bh_out = 8u; break;
++        case NM_FMT_ASTC_10x5_SRGB: bw_out = 10u; bh_out = 5u; break;
++        case NM_FMT_ASTC_10x6_SRGB: bw_out = 10u; bh_out = 6u; break;
++        case NM_FMT_ASTC_10x8_SRGB: bw_out = 10u; bh_out = 8u; break;
++        case NM_FMT_ASTC_10x10_SRGB: bw_out = 10u; bh_out = 10u; break;
++        case NM_FMT_ASTC_12x10_SRGB: bw_out = 12u; bh_out = 10u; break;
++        case NM_FMT_ASTC_12x12_SRGB: bw_out = 12u; bh_out = 12u; break;
++        case NM_FMT_ASTC_4x4_LDR: bw_out = 4u; bh_out = 4u; break;
++        case NM_FMT_ASTC_5x4_LDR: bw_out = 5u; bh_out = 4u; break;
++        case NM_FMT_ASTC_5x5_LDR: bw_out = 5u; bh_out = 5u; break;
++        case NM_FMT_ASTC_6x5_LDR: bw_out = 6u; bh_out = 5u; break;
++        case NM_FMT_ASTC_6x6_LDR: bw_out = 6u; bh_out = 6u; break;
++        case NM_FMT_ASTC_8x5_LDR: bw_out = 8u; bh_out = 5u; break;
++        case NM_FMT_ASTC_8x6_LDR: bw_out = 8u; bh_out = 6u; break;
++        case NM_FMT_ASTC_8x8_LDR: bw_out = 8u; bh_out = 8u; break;
++        case NM_FMT_ASTC_10x5_LDR: bw_out = 10u; bh_out = 5u; break;
++        case NM_FMT_ASTC_10x6_LDR: bw_out = 10u; bh_out = 6u; break;
++        case NM_FMT_ASTC_10x8_LDR: bw_out = 10u; bh_out = 8u; break;
++        case NM_FMT_ASTC_10x10_LDR: bw_out = 10u; bh_out = 10u; break;
++        case NM_FMT_ASTC_12x10_LDR: bw_out = 12u; bh_out = 10u; break;
++        case NM_FMT_ASTC_12x12_LDR: bw_out = 12u; bh_out = 12u; break;
++        case NM_FMT_ASTC_4x4_HDR: bw_out = 4u; bh_out = 4u; break;
++        case NM_FMT_ASTC_5x4_HDR: bw_out = 5u; bh_out = 4u; break;
++        case NM_FMT_ASTC_5x5_HDR: bw_out = 5u; bh_out = 5u; break;
++        case NM_FMT_ASTC_6x5_HDR: bw_out = 6u; bh_out = 5u; break;
++        case NM_FMT_ASTC_6x6_HDR: bw_out = 6u; bh_out = 6u; break;
++        case NM_FMT_ASTC_8x5_HDR: bw_out = 8u; bh_out = 5u; break;
++        case NM_FMT_ASTC_8x6_HDR: bw_out = 8u; bh_out = 6u; break;
++        case NM_FMT_ASTC_8x8_HDR: bw_out = 8u; bh_out = 8u; break;
++        case NM_FMT_ASTC_10x5_HDR: bw_out = 10u; bh_out = 5u; break;
++        case NM_FMT_ASTC_10x6_HDR: bw_out = 10u; bh_out = 6u; break;
++        case NM_FMT_ASTC_10x8_HDR: bw_out = 10u; bh_out = 8u; break;
++        case NM_FMT_ASTC_10x10_HDR: bw_out = 10u; bh_out = 10u; break;
++        case NM_FMT_ASTC_12x10_HDR: bw_out = 12u; bh_out = 10u; break;
++        case NM_FMT_ASTC_12x12_HDR: bw_out = 12u; bh_out = 12u; break;
+         default:
+             return NM_FMT_NONE;
+     }
++    return NM_FMT_RGBA32_UINT; // ASTC blocks are 16 bytes
+ }
+ 
+ // Format for a byte-exact blit copy. 4:2:2 textures (MTLPixelFormatGBGR422 / BGRG422) have no A2D render format
+@@ -628,6 +699,8 @@ uint32_t pixel_format_bpp(uint16_t fmt) {
+         case NM_FMT_RGB10A2_UNORM:
+         case NM_FMT_RGB10A2_UINT:
+         case NM_FMT_BGR10A2_UNORM:
++        case NM_FMT_BGR10_XR_UNORM:
++        case NM_FMT_BGR10_XR_SRGB:
+         case NM_FMT_RG11B10_FLOAT:
+         case NM_FMT_RGB9E5_FLOAT:
+         case NM_FMT_DEPTH32_FLOAT:     return 4u;
+@@ -2220,7 +2293,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             const bool is_s8 = (ds.pixel_format == NM_FMT_STENCIL8);
+                             const bool has_sep = ((ds.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL) != 0u);
+                             const bool has_s =
+-                                is_s8 || (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) || has_sep;
++                                is_s8 || (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) ||
++                                (ds.pixel_format == NM_FMT_DEPTH24_STENCIL8) || has_sep;
+                             const bool d_clr = !is_s8 && (ds.load_action == NM_LOAD_ACTION_CLEAR);
+                             const uint32_t s_load = (ds.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS)
+                                 ? ((ds.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) &
+@@ -2321,6 +2395,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             if ((ds.pixel_format != NM_FMT_DEPTH32_FLOAT &&
+                                  ds.pixel_format != NM_FMT_DEPTH16_UNORM &&
+                                  ds.pixel_format != NM_FMT_STENCIL8 &&
++                                 ds.pixel_format != NM_FMT_DEPTH24_STENCIL8 &&
+                                  ds.pixel_format != NM_FMT_DEPTH32_FLOAT_STENCIL8) ||
+                                 ds.layout == NM_LAYOUT_LINEAR ||
+                                 (ds_embedded_stencil && ds.layout == NM_LAYOUT_UBWC_4)) {
+@@ -3224,7 +3299,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     return false;
+                                 }
+                                 if (d1.pixel_format == NM_FMT_STENCIL8 ||
+-                                    d1.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
++                                    d1.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
++                                    d1.pixel_format == NM_FMT_DEPTH24_STENCIL8) {
+                                     const uint32_t s_load1 = (d1.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS)
+                                         ? ((d1.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & NM_ATT_FLAG_STENCIL_LOAD_MASK)
+                                         : d1.load_action;
+@@ -3538,7 +3614,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 const auto &ds = rp.depth_stencil;
+                                 const bool is_s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
+                                 if (!is_s8_only && !check_att(ds, ds.load_action, ds.store_action)) return out;
+-                                if (is_s8_only || ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
++                                if (is_s8_only || ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
++                                    ds.pixel_format == NM_FMT_DEPTH24_STENCIL8) {
+                                     const bool has_s = (ds.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS) != 0u;
+                                     const uint32_t s_load = has_s
+                                         ? ((ds.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & NM_ATT_FLAG_STENCIL_LOAD_MASK)
+@@ -4459,7 +4536,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         if (rp.has_depth_stencil) {
+                             auto &ds = rp.depth_stencil;
+                             const bool is_s8 = (ds.pixel_format == NM_FMT_STENCIL8);
+-                            const bool has_s = is_s8 || (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) || has_sep_stencil;
++                            const bool has_s = is_s8 || (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) ||
++                                               (ds.pixel_format == NM_FMT_DEPTH24_STENCIL8) || has_sep_stencil;
+                             if (!is_s8 && ds.load_action == NM_LOAD_ACTION_CLEAR) {
+                                 ds.load_action = NM_LOAD_ACTION_LOAD;
+                             }
+@@ -5511,10 +5589,22 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     return v && v[0] && v[0] != '0';
+                 }();
+                 static std::atomic<uint64_t> g_cb_a2d_n{0}, g_cb_a2d_b{0}, g_cb_cp_n{0}, g_cb_cp_b{0}, g_cb_unaligned_b{0};
++                // NM_A840_A2D_COPY (read once): on gen8 the A2D buffer copy is on by default and
++                // =0 restores the 0047 CP_MEMCPY path; A7XX is unchanged.
++                static const bool a840_a2d_copy_disabled = []() {
++                    const char *v = getenv("NM_A840_A2D_COPY");
++                    return v && v[0] == '0';
++                }();
+                 auto is_a2d_copy_buf_cmd = [&](const NmCommandRecord &c) -> bool {
+-                    // iceland NMUP7 (0047): the A2D buffer copy (bd92010) is A7XX-only; gen8 keeps
+-                    // CP_MEMCPY / CP_MEM_TO_MEM as on f884d7e.
+-                    if (nm::kPm4Gen8 || disable_a2d_copy_buf || c.opcode != NM_CMD_BLIT_COPY_BUFFER) return false;
++                    // iceland NMUP7 (0047) gated the A2D buffer copy off gen8 wholesale. Lifted
++                    // for the aligned case behind NM_A840_A2D_COPY: every A2D register below is
++                    // NM_PM4_CHIP-templated (the same builders the gen8 texture copy/clear paths
++                    // already run), and the A8XX source form matches Turnip tu_clear_blit.cc
++                    // r2d_src (CHIP >= A8XX: exact VA, start_offset_texels = 0 — the CP_MEM_TO_MEM
++                    // head span above 64-aligns both ends, as the s/d mod-64 test requires).
++                    // Unaligned / overlapping copies keep the CP_MEMCPY fallback below.
++                    if ((nm::kPm4Gen8 && a840_a2d_copy_disabled) || disable_a2d_copy_buf ||
++                        c.opcode != NM_CMD_BLIT_COPY_BUFFER) return false;
+                     const uint64_t s = c.inline_args[0], d = c.inline_args[1], sz = c.inline_args[2];
+                     if (s == 0 || d == 0 || sz < a2d_copy_min_bytes || ((s | d | sz) & 3u) != 0u) return false;
+                     if (((s & 63u) != (d & 63u))) return false;
+@@ -6026,21 +6116,22 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     cp.tex_layout != NM_LAYOUT_UBWC_4) {
+                     return NM_EMIT_ERR_INVALID_ARGUMENT;
+                 }
+-                const uint16_t bc_alias = bc_raw_copy_alias_format(cp.pixel_format);
++                uint32_t blk_w = 0u, blk_h = 0u;
++                const uint16_t bc_alias = block_raw_copy_alias_format(cp.pixel_format, blk_w, blk_h);
+                 if (bc_alias != NM_FMT_NONE) {
+                     if (cp.tex_layout == NM_LAYOUT_UBWC_4) {
+                         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                     }
+-                    if ((cp.origin_x & 3u) != 0u || (cp.origin_y & 3u) != 0u) {
++                    if ((cp.origin_x % blk_w) != 0u || (cp.origin_y % blk_h) != 0u) {
+                         return NM_EMIT_ERR_INVALID_ALIGNMENT;
+                     }
+                     cp.pixel_format = bc_alias;
+-                    cp.tex_width = (cp.tex_width + 3u) / 4u;
+-                    cp.tex_height = (cp.tex_height + 3u) / 4u;
+-                    cp.origin_x /= 4u;
+-                    cp.origin_y /= 4u;
+-                    cp.copy_width = (cp.copy_width + 3u) / 4u;
+-                    cp.copy_height = (cp.copy_height + 3u) / 4u;
++                    cp.tex_width = (cp.tex_width + blk_w - 1u) / blk_w;
++                    cp.tex_height = (cp.tex_height + blk_h - 1u) / blk_h;
++                    cp.origin_x /= blk_w;
++                    cp.origin_y /= blk_h;
++                    cp.copy_width = (cp.copy_width + blk_w - 1u) / blk_w;
++                    cp.copy_height = (cp.copy_height + blk_h - 1u) / blk_h;
+                 }
+                 enum a3xx_color_swap fmt_swap{};
+                 enum a6xx_2d_ifmt fmt_ifmt{};
+diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
+index 3a5c97c..82c1f9b 100644
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -63,6 +63,8 @@ uint32_t pixel_format_cpp(uint16_t fmt) {
+         case NM_FMT_RGB10A2_UNORM:
+         case NM_FMT_RGB10A2_UINT:
+         case NM_FMT_BGR10A2_UNORM:
++        case NM_FMT_BGR10_XR_UNORM:
++        case NM_FMT_BGR10_XR_SRGB:
+         case NM_FMT_RG11B10_FLOAT:
+         case NM_FMT_RGB9E5_FLOAT:
+         case NM_FMT_DEPTH32_FLOAT:          return 4u;
+@@ -78,6 +80,7 @@ uint32_t pixel_format_cpp(uint16_t fmt) {
+         case NM_FMT_RGBA32_SINT:
+         case NM_FMT_RGBA32_FLOAT:           return 16u;
+         case NM_FMT_DEPTH32_FLOAT_STENCIL8: return 4u; // depth plane = 4B (separate stencil = 1B)
++        case NM_FMT_DEPTH24_STENCIL8:       return 4u; // packed Z24+S8 plane, no separate stencil plane
+         default:                            return 0u;
+     }
+ }
+@@ -163,6 +166,8 @@ enum a6xx_format map_gmem_color_format(uint16_t fmt, enum a3xx_color_swap &swap,
+         case NM_FMT_RGB10A2_UNORM:     return FMT6_10_10_10_2_UNORM_DEST;
+         case NM_FMT_RGB10A2_UINT:      return FMT6_10_10_10_2_UINT;
+         case NM_FMT_BGR10A2_UNORM:     swap = WXYZ; return FMT6_10_10_10_2_UNORM_DEST;
++        case NM_FMT_BGR10_XR_UNORM:    swap = WXYZ; return FMT6_10_10_10_2_UNORM_DEST;
++        case NM_FMT_BGR10_XR_SRGB:     swap = WXYZ; srgb = true; return FMT6_10_10_10_2_UNORM_DEST;
+         case NM_FMT_RG11B10_FLOAT:     return FMT6_11_11_10_FLOAT;
+         case NM_FMT_RGB9E5_FLOAT:      return FMT6_9_9_9_E5_FLOAT;
+         case NM_FMT_RG32_UINT:         return FMT6_32_32_UINT;
+@@ -187,6 +192,8 @@ enum a6xx_depth_format map_gmem_depth_format(uint16_t fmt) {
+         case NM_FMT_DEPTH32_FLOAT:
+         case NM_FMT_DEPTH32_FLOAT_STENCIL8:
+             return DEPTH6_32;
++        case NM_FMT_DEPTH24_STENCIL8:
++            return DEPTH6_24_8; // Mesa tu6_pipe2depth (tu_util.h), single packed plane
+         default:
+             return DEPTH6_NONE;
+     }
+@@ -351,6 +358,20 @@ void pack_resolve_clear_color(uint16_t fmt, const uint32_t clear_bits[4], uint32
+         out_dw[0] = static_cast<uint32_t>(d * 65535.0f + 0.5f) & 0xFFFFu;
+         return;
+     }
++    if (fmt == NM_FMT_DEPTH24_STENCIL8) {
++        // Mesa tu_clear_blit.cc tu_pack_float32_for_unorm_depth(val, 24) (depth bits only;
++        // the stencil byte is ORed in by the combined-aspect clear call site).
++        const float d = std::clamp(c[0], 0.0f, 1.0f);
++        if (d >= 1.0f) {
++            out_dw[0] = 0xFFFFFFu;
++        } else {
++            const double m = 16777215.0;
++            const double scaled = static_cast<double>(d) * m + 0.5 + 1.0 / (m + 1.0);
++            const uint32_t q = static_cast<uint32_t>(scaled);
++            out_dw[0] = q > 0xFFFFFFu ? 0xFFFFFFu : q;
++        }
++        return;
++    }
+     const bool is_srgb =
+         (fmt == NM_FMT_R8_UNORM_SRGB || fmt == NM_FMT_RG8_UNORM_SRGB ||
+          fmt == NM_FMT_RGBA8_UNORM_SRGB || fmt == NM_FMT_BGRA8_UNORM_SRGB);
+@@ -785,7 +806,8 @@ NmEmitStatus emit_resolve_clear(nm::pm4::IbWriter &writer,
+                                 uint32_t x0,
+                                 uint32_t y0,
+                                 uint32_t x2,
+-                                uint32_t y2) {
++                                uint32_t y2,
++                                uint32_t clear_mask = 0xFu) {
+     bool msaa_disable = true;
+     const auto hw_samples = map_gmem_samples(sample_count ? sample_count : 1u, msaa_disable);
+ 
+@@ -801,6 +823,9 @@ NmEmitStatus emit_resolve_clear(nm::pm4::IbWriter &writer,
+         } else if (att.pixel_format == NM_FMT_DEPTH32_FLOAT ||
+                    att.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+             hw_fmt = FMT6_32_FLOAT;
++        } else if (att.pixel_format == NM_FMT_DEPTH24_STENCIL8) {
++            // Mesa tu_clear_blit.cc blit_base_format(Z24_UNORM_S8_UINT, gmem) for CHIP >= A7XX.
++            hw_fmt = FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8;
+         } else {
+             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+         }
+@@ -822,10 +847,11 @@ NmEmitStatus emit_resolve_clear(nm::pm4::IbWriter &writer,
+     st = writer.emit_reg32(A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO(.color_format = hw_fmt));
+     if (st != NM_EMIT_OK) return st;
+ 
+-    // 3. BLIT_EVENT_CLEAR (clear_mask = 0xF for both color and Z32_FLOAT per tu_clear_blit.cc:4978).
++    // 3. BLIT_EVENT_CLEAR (clear_mask = 0xF for both color and Z32_FLOAT per tu_clear_blit.cc:4978;
++    //    Depth24Stencil8 uses the aspect write mask 0x7/0x8/0xF, tu_clear_blit.cc aspect_write_mask).
+     st = writer.emit_reg32(A6XX_RB_RESOLVE_OPERATION(
+         .type = BLIT_EVENT_CLEAR,
+-        .clear_mask = 0xFu,
++        .clear_mask = clear_mask,
+         .buffer_id = buffer_id,
+     ));
+     if (st != NM_EMIT_OK) return st;
+@@ -916,6 +942,11 @@ NmEmitStatus emit_resolve_mem_blit(nm::pm4::IbWriter &writer,
+                    att.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+             hw_fmt = FMT6_32_FLOAT;
+             sw = WZYX;
++        } else if (att.pixel_format == NM_FMT_DEPTH24_STENCIL8) {
++            // Mesa tu_clear_blit.cc blit_base_format(Z24_UNORM_S8_UINT, gmem) for CHIP >= A7XX:
++            // GMEM<->SYSMEM depth transfers go through the _AS_R8G8B8A8 view of the packed plane.
++            hw_fmt = FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8;
++            sw = WZYX;
+         } else {
+             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+         }
+@@ -1296,6 +1327,8 @@ int nm_a740_gmem_blit_can_resolve(uint16_t pixel_format) {
+         case NM_FMT_BGRA8_UNORM_SRGB:
+         case NM_FMT_RGB10A2_UNORM:
+         case NM_FMT_BGR10A2_UNORM:
++        case NM_FMT_BGR10_XR_UNORM:
++        case NM_FMT_BGR10_XR_SRGB:
+             return 1;
+         default:
+             return 0;
+@@ -2463,6 +2496,17 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+                 has_any_clear = true;
+                 if (depth_preload) any_preload_clear_conflict = true;
+             }
++            if (ds.pixel_format == NM_FMT_DEPTH24_STENCIL8) {
++                // Packed plane: stencil LOAD/CLEAR ride the depth plane ops below.
++                uint32_t s_load0 = 0u, s_store0 = 0u;
++                extract_stencil_actions(ds, s_load0, s_store0);
++                depth_preload = depth_preload ||
++                    needs_unaligned_gmem_preload(ds, s_load0, s_store0);
++                if (s_load0 == NM_LOAD_ACTION_CLEAR) {
++                    has_any_clear = true;
++                    if (depth_preload) any_preload_clear_conflict = true;
++                }
++            }
+         }
+         if (is_s8_only || ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 || has_sep_stencil) {
+             const auto &st_att = has_sep_stencil ? *sep_stencil : ds;
+@@ -2493,7 +2537,12 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+         const auto &ds = rp.depth_stencil;
+         const bool is_s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
+         const bool has_sep_stencil = ((ds.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL) != 0u);
+-        if (!is_s8_only && (ds.load_action == NM_LOAD_ACTION_LOAD || depth_preload)) {
++        const bool ds_is_d24s8 = (ds.pixel_format == NM_FMT_DEPTH24_STENCIL8);
++        uint32_t ds_s_load = 0u, ds_s_store = 0u;
++        if (ds_is_d24s8) extract_stencil_actions(ds, ds_s_load, ds_s_store);
++        if (!is_s8_only &&
++            (ds.load_action == NM_LOAD_ACTION_LOAD || depth_preload ||
++             (ds_is_d24s8 && ds_s_load == NM_LOAD_ACTION_LOAD))) {
+             st = emit_resolve_mem_blit(writer, ds, plan.depth_gmem_offset, rp.sample_count,
+                                        rp.sample_count, 0x8u /* depth buffer_id 0x8 */, ResolveClearAspect::Depth, BLIT_EVENT_LOAD,
+                                        mem.x0, mem.y0, mem.x2, mem.y2);
+@@ -2539,7 +2588,26 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+         const auto &ds = rp.depth_stencil;
+         const bool is_s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
+         const bool has_sep_stencil = ((ds.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL) != 0u);
+-        if (!is_s8_only && ds.load_action == NM_LOAD_ACTION_CLEAR) {
++        if (ds.pixel_format == NM_FMT_DEPTH24_STENCIL8) {
++            // Packed plane: one event clear with the aspect write mask (Mesa tu_clear_blit.cc
++            // aspect_write_mask + pack_blit_event_clear_value Z24_UNORM_S8_UINT).
++            uint32_t s_load = 0u, s_store = 0u;
++            extract_stencil_actions(ds, s_load, s_store);
++            const bool depth_clear = (ds.load_action == NM_LOAD_ACTION_CLEAR);
++            const bool stencil_clear = (s_load == NM_LOAD_ACTION_CLEAR);
++            if (depth_clear || stencil_clear) {
++                uint32_t dvals[4]{};
++                pack_resolve_clear_color(ds.pixel_format, ds.clear_value, dvals);
++                dvals[0] |= (rp.stencil_clear_value & 0xFFu) << 24u;
++                const uint32_t cmask =
++                    (depth_clear ? 0x7u : 0u) | (stencil_clear ? 0x8u : 0u);
++                st = emit_resolve_clear(writer, ds, plan.depth_gmem_offset, rp.sample_count,
++                                        0x8u /* depth buffer_id 0x8 */, ResolveClearAspect::Depth, dvals,
++                                        clr.x0, clr.y0, clr.x2, clr.y2, cmask);
++                if (st != NM_EMIT_OK) return st;
++                emitted_clear_group = true;
++            }
++        } else if (!is_s8_only && ds.load_action == NM_LOAD_ACTION_CLEAR) {
+             uint32_t dvals[4]{};
+             pack_resolve_clear_color(ds.pixel_format, ds.clear_value, dvals);
+             st = emit_resolve_clear(writer, ds, plan.depth_gmem_offset, rp.sample_count,
+@@ -2781,7 +2849,13 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
+         if (has_sep_stencil && (!sep_stencil || is_s8_only)) {
+             return NM_EMIT_ERR_INVALID_ARGUMENT;
+         }
+-        if (!is_s8_only && ds.store_action == NM_STORE_ACTION_STORE) {
++        uint32_t ds_s_store = 0u;
++        if (ds.pixel_format == NM_FMT_DEPTH24_STENCIL8) {
++            uint32_t s_load0 = 0u;
++            extract_stencil_actions(ds, s_load0, ds_s_store);
++        }
++        if (!is_s8_only &&
++            (ds.store_action == NM_STORE_ACTION_STORE || ds_s_store == NM_STORE_ACTION_STORE)) {
+             st = emit_resolve_mem_blit(writer, ds, plan.depth_gmem_offset, rp.sample_count,
+                                        rp.sample_count, 0x8u, ResolveClearAspect::Depth, BLIT_EVENT_STORE,
+                                        mem.x0, mem.y0, mem.x2, mem.y2);
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index b1e6b34..8fdd528 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -80,6 +80,18 @@ uint32_t f32_to_snorm8(float c) {
+     return static_cast<uint32_t>(static_cast<uint8_t>(clamped));
+ }
+ 
++// Mesa tu_clear_blit.cc tu_pack_float32_for_unorm_depth(val, 24): clamp, round-to-nearest with the
++// (m+1) bias, saturate at the 24-bit mask. Used by the Depth24Stencil8 A2D / event clears.
++uint32_t f32_pack_unorm24(uint32_t float_bits) {
++    float c = std::bit_cast<float>(float_bits);
++    if (!(c > 0.0f)) return 0u;
++    if (c >= 1.0f) return 0xFFFFFFu;
++    const double m = 16777215.0;
++    const double scaled = static_cast<double>(c) * m + 0.5 + 1.0 / (m + 1.0);
++    const uint32_t q = static_cast<uint32_t>(std::floor(scaled));
++    return q > 0xFFFFFFu ? 0xFFFFFFu : q;
++}
++
+ uint32_t f32_quantize_unorm16_bits(float c) {
+     if (!(c > 0.0f)) return std::bit_cast<uint32_t>(0.0f);
+     if (c >= 1.0f) return std::bit_cast<uint32_t>(1.0f);
+@@ -336,6 +348,15 @@ enum a6xx_format map_color_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
+             swap_out = WXYZ;
+             ifmt_out = R2D_FLOAT16;
+             return FMT6_10_10_10_2_UNORM_DEST;
++        case NM_FMT_BGR10_XR_UNORM:
++            swap_out = WXYZ;
++            ifmt_out = R2D_FLOAT16;
++            return FMT6_10_10_10_2_UNORM_DEST;
++        case NM_FMT_BGR10_XR_SRGB:
++            swap_out = WXYZ;
++            ifmt_out = R2D_FLOAT16;
++            srgb_out = true;
++            return FMT6_10_10_10_2_UNORM_DEST;
+         case NM_FMT_RG11B10_FLOAT:
+             ifmt_out = R2D_FLOAT16;
+             return FMT6_11_11_10_FLOAT;
+@@ -387,6 +408,10 @@ enum a6xx_depth_format map_depth_format(uint16_t fmt) {
+         case NM_FMT_DEPTH32_FLOAT:
+         case NM_FMT_DEPTH32_FLOAT_STENCIL8:
+             return DEPTH6_32;
++        case NM_FMT_DEPTH24_STENCIL8:
++            // Mesa tu_util.h tu6_pipe2depth: D24_UNORM_S8_UINT -> DEPTH6_24_8 (single packed plane,
++            // no separate stencil buffer; tu_cmd_buffer.cc tu6_emit_zs emits RB_STENCIL_BUFFER_INFO(0)).
++            return DEPTH6_24_8;
+         default:
+             return DEPTH6_NONE;
+     }
+@@ -614,6 +639,8 @@ uint32_t sysmem_color_bpp(uint16_t fmt) {
+         case NM_FMT_RGB10A2_UNORM:
+         case NM_FMT_RGB10A2_UINT:
+         case NM_FMT_BGR10A2_UNORM:
++        case NM_FMT_BGR10_XR_UNORM:
++        case NM_FMT_BGR10_XR_SRGB:
+         case NM_FMT_RG11B10_FLOAT:
+         case NM_FMT_RGB9E5_FLOAT:      return 4u;
+         case NM_FMT_RG32_UINT:
+@@ -825,7 +852,11 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         ds_is_s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
+         ds_has_sep_stencil = ((ds.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL) != 0u);
+         const bool ds_embedded_stencil = ds_is_s8_only || (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+-        ds_has_stencil = ds_embedded_stencil || ds_has_sep_stencil;
++        // Depth24Stencil8 carries its stencil inside the packed depth plane (no separate
++        // RB_STENCIL_BUFFER_* plane, Mesa tu6_emit_zs): the aspect exists (actions/clears below
++        // fold into the depth plane) but ds_embedded_stencil (NM's separate-plane-in-BO layout) stays false.
++        const bool ds_is_d24s8 = (ds.pixel_format == NM_FMT_DEPTH24_STENCIL8);
++        ds_has_stencil = ds_embedded_stencil || ds_has_sep_stencil || ds_is_d24s8;
+         if (ds_has_sep_stencil && (!sep_stencil || ds_is_s8_only)) {
+             return NM_EMIT_ERR_INVALID_ARGUMENT;
+         }
+@@ -841,6 +872,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+             (ds.pixel_format != NM_FMT_DEPTH32_FLOAT &&
+              ds.pixel_format != NM_FMT_DEPTH16_UNORM &&
+              ds.pixel_format != NM_FMT_STENCIL8 &&
++             ds.pixel_format != NM_FMT_DEPTH24_STENCIL8 &&
+              ds.pixel_format != NM_FMT_DEPTH32_FLOAT_STENCIL8)) {
+             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+         }
+@@ -1055,7 +1087,13 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         if (st != NM_EMIT_OK) return st;
+     }
+     bool emitted_ds_clear = false;
+-    if (pl.has_depth_stencil && !ds_is_s8_only && pl.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR) {
++    // Depth24Stencil8: one packed plane, so a stencil-only CLEAR folds into this same A2D
++    // (Mesa tu_clear_blit.cc aspect_write_mask: depth=0x7, stencil=0x8, both=0xF).
++    const bool ds_is_d24s8_clear = pl.has_depth_stencil &&
++        (pl.depth_stencil.pixel_format == NM_FMT_DEPTH24_STENCIL8);
++    if (pl.has_depth_stencil && !ds_is_s8_only &&
++        (pl.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR ||
++         (ds_is_d24s8_clear && ds_s_load == NM_LOAD_ACTION_CLEAR))) {
+         const auto &ds = pl.depth_stencil;
+         const bool ubwc = ds_is_ubwc;
+         // A740 HW depth is always TILE6_3 (TILE6_LINEAR rejected above, #228.2).
+@@ -1071,16 +1109,24 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         if (st != NM_EMIT_OK) return st;
+ 
+         const bool is_d16 = (ds.pixel_format == NM_FMT_DEPTH16_UNORM);
+-        const enum a6xx_format ds_a2d_fmt = is_d16 ? FMT6_16_UNORM : FMT6_32_FLOAT;
++        const bool is_d24s8 = ds_is_d24s8_clear;
++        // Mesa tu_clear_blit.cc:1812-1818 (CHIP >= A7XX): D24S8 sysmem clears always use
++        // FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8 with the aspect write mask.
++        const enum a6xx_format ds_a2d_fmt = is_d16 ? FMT6_16_UNORM
++            : (is_d24s8 ? FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8 : FMT6_32_FLOAT);
++        const uint32_t ds_clear_mask = is_d24s8
++            ? ((ds.load_action == NM_LOAD_ACTION_CLEAR ? 0x7u : 0u) |
++               (ds_s_load == NM_LOAD_ACTION_CLEAR ? 0x8u : 0u))
++            : 0xFu;
+         st = writer.emit_reg32(A6XX_RB_A2D_PIXEL_CNTL(.pixel_op = PIXEL_OP_DISABLED));
+         if (st != NM_EMIT_OK) return st;
+         st = writer.emit_reg32(A6XX_RB_A2D_BLT_CNTL(
+             .rotate = ROTATE_0, .solid_color = true, .color_format = ds_a2d_fmt,
+-            .mask = 0xFu, .ifmt = R2D_FLOAT32, .raster_mode = TYPE_TILED));
++            .mask = ds_clear_mask, .ifmt = R2D_FLOAT32, .raster_mode = TYPE_TILED));
+         if (st != NM_EMIT_OK) return st;
+         st = writer.emit_reg32(GRAS_A2D_BLT_CNTL(
+             NM_PM4_CHIP, .rotate = ROTATE_0, .solid_color = true, .color_format = ds_a2d_fmt,
+-            .mask = 0xFu, .ifmt = R2D_FLOAT32, .raster_mode = TYPE_TILED));
++            .mask = ds_clear_mask, .ifmt = R2D_FLOAT32, .raster_mode = TYPE_TILED));
+         if (st != NM_EMIT_OK) return st;
+         st = writer.emit_reg32(TPL1_A2D_BLT_CNTL(
+             NM_PM4_CHIP, .type = A6XX_TEX_2D, .start_offset_texels = 0));
+@@ -1090,13 +1136,22 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+             .half_precision = false,
+             .ifmt_type = OUTPUT_IFMT_2D_FLOAT,
+             .color_format = ds_a2d_fmt,
+-            .mask = 0xFu));
++            .mask = ds_clear_mask));
+         if (st != NM_EMIT_OK) return st;
+ 
+         const uint32_t z0 = is_d16
+             ? f32_quantize_unorm16_bits(std::bit_cast<float>(ds.clear_value[0]))
+             : ds.clear_value[0];
+-        const uint32_t zclear[4] = {z0, 0u, 0u, 0u};
++        // Mesa tu_clear_blit.cc r2d_clear_value Z24_UNORM_S8_UINT: the packed 24-bit depth is
++        // written as r8g8b8a8_unorm (DW0..2 = p24, p24>>8, p24>>16), DW3 = stencil.
++        uint32_t zclear[4] = {z0, 0u, 0u, 0u};
++        if (is_d24s8) {
++            const uint32_t p24 = f32_pack_unorm24(ds.clear_value[0]);
++            zclear[0] = p24;
++            zclear[1] = p24 >> 8u;
++            zclear[2] = p24 >> 16u;
++            zclear[3] = pl.stencil_clear_value & 0xFFu;
++        }
+         const auto clr0 = A6XX_RB_A2D_CLEAR_COLOR_DW0(.dword = zclear[0]);
+         st = writer.emit_pkt4(clr0.reg, zclear, 4);
+         if (st != NM_EMIT_OK) return st;
+@@ -1138,7 +1193,8 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
+         if (st != NM_EMIT_OK) return st;
+     }
+-    if (pl.has_depth_stencil && ds_has_stencil && ds_s_load == NM_LOAD_ACTION_CLEAR) {
++    if (pl.has_depth_stencil && ds_has_stencil && ds_s_load == NM_LOAD_ACTION_CLEAR &&
++        pl.depth_stencil.pixel_format != NM_FMT_DEPTH24_STENCIL8) {
+         // Mesa tu_clear_blit.cc:186,400,5384: Sysmem S8 clear uses A2D FMT6_8_UINT / R2D_INT8 / TILE6_3.
+         const uint32_t d_w = clear_w(ds_stencil_w ? ds_stencil_w : pl.render_width);
+         const uint32_t d_h = clear_h(ds_stencil_h ? ds_stencil_h : pl.render_height);
+@@ -1466,8 +1522,10 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         st = writer.emit_pkt4(dflag_base.reg, df_zero, 3);
+         if (st != NM_EMIT_OK) return st;
+     }
+-    if (pl.has_depth_stencil && ds_has_stencil) {
++    if (pl.has_depth_stencil && ds_has_stencil &&
++        pl.depth_stencil.pixel_format != NM_FMT_DEPTH24_STENCIL8) {
+         // Mesa tu_cmd_buffer.cc:832-841: separate TILE6_3 stencil plane in SYSMEM.
++        // (Depth24Stencil8 has no separate plane: RB_STENCIL_BUFFER_INFO(0), tu6_emit_zs.)
+         // ubwc_a740.cpp:404-418 interleaves multi-slice D32S8 as [D0 S0][D1 S1], so D32S8 slice-to-slice
+         // stencil stride equals `ds_tiled.layer_size`, while standalone S8 uses `ds_stencil_tiled.layer_size`.
+         const uint32_t st_arr = ds_stencil_arr_pitch;
+diff --git a/cpp/pm4-a740/src/ubwc_a740.cpp b/cpp/pm4-a740/src/ubwc_a740.cpp
+index ab74794..5dbf3b5 100644
+--- a/cpp/pm4-a740/src/ubwc_a740.cpp
++++ b/cpp/pm4-a740/src/ubwc_a740.cpp
+@@ -113,10 +113,14 @@ uint32_t base_cpp_tiled63(uint16_t fmt) {
+         case NM_FMT_RGB10A2_UNORM:
+         case NM_FMT_RGB10A2_UINT:
+         case NM_FMT_BGR10A2_UNORM:
++        case NM_FMT_BGR10_XR_UNORM:
++        case NM_FMT_BGR10_XR_SRGB:
+         case NM_FMT_RG11B10_FLOAT:
+         case NM_FMT_RGB9E5_FLOAT:
+         case NM_FMT_DEPTH32_FLOAT:
+-        case NM_FMT_DEPTH32_FLOAT_STENCIL8: return 4u;
++        case NM_FMT_DEPTH32_FLOAT_STENCIL8:
++        case NM_FMT_DEPTH24_STENCIL8:
++        case NM_FMT_X24S8_UINT:             return 4u;
+         case NM_FMT_RG32_UINT:
+         case NM_FMT_RG32_SINT:
+         case NM_FMT_RG32_FLOAT:
+@@ -176,6 +180,8 @@ uint32_t base_cpp_ubwc(uint16_t fmt) {
+         case NM_FMT_RGB10A2_UNORM:
+         case NM_FMT_RGB10A2_UINT:
+         case NM_FMT_BGR10A2_UNORM:
++        case NM_FMT_BGR10_XR_UNORM:
++        case NM_FMT_BGR10_XR_SRGB:
+         case NM_FMT_RG11B10_FLOAT:
+         case NM_FMT_DEPTH32_FLOAT:     return 4u;
+         case NM_FMT_RG32_UINT:
+diff --git a/cpp/pm4-a8xx/tests/a8xx_desc_route_test.cpp b/cpp/pm4-a8xx/tests/a8xx_desc_route_test.cpp
+index 7359ee3..0a9ea91 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_desc_route_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_desc_route_test.cpp
+@@ -357,6 +357,124 @@ int main(int argc, char **argv) {
+         rd_tex.insert(rd_tex.end(), a, a + 16);
+     }
+ 
++    // ---- Batch 1 gen8 formats: D24S8/X24S8, ASTC (LDR/sRGB/HDR), ETC2/EAC, BGR10_XR ----
++    // (the pm4-a830 packer has no block-compressed or D24S8 formats; compare route vs a740 fields
++    // and the Turnip fd6 hw formats directly, as for BC above.)
++    {
++        auto fmt8 = [](const uint32_t d[16]) -> uint32_t {
++            return (d[3] & A8XX_TEX_MEMOBJ_3_FMT__MASK) >> A8XX_TEX_MEMOBJ_3_FMT__SHIFT;
++        };
++        // Depth24Stencil8: packed plane descriptor + X24 stencil-aspect view swizzle.
++        {
++            NmA740TextureDescParams p = tex2d(NM_FMT_DEPTH24_STENCIL8, 256, 256, 4, 0x1'6000'0000ULL);
++            tiled(p, 1);
++            CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO840_CHIP_ID, &p, a) == NM_EMIT_OK, "D24S8 pack");
++            CHECK(fmt8(a) == static_cast<uint32_t>(FMT6_Z24_UNORM_S8_UINT), "D24S8 hw fmt %u", fmt8(a));
++            rd_tex.insert(rd_tex.end(), a, a + 16);
++            NmA740TextureDescParams v = tex2d(NM_FMT_X24S8_UINT, 256, 256, 4, 0x1'6100'0000ULL);
++            tiled(v, 1);
++            CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO840_CHIP_ID, &v, a) == NM_EMIT_OK, "X24S8 view pack");
++            CHECK(fmt8(a) == static_cast<uint32_t>(FMT6_Z24_UINT_S8_UINT), "X24S8 hw fmt %u", fmt8(a));
++            const uint32_t sx = (a[3] & A8XX_TEX_MEMOBJ_3_SWIZ_X__MASK) >> A8XX_TEX_MEMOBJ_3_SWIZ_X__SHIFT;
++            const uint32_t sy = (a[3] & A8XX_TEX_MEMOBJ_3_SWIZ_Y__MASK) >> A8XX_TEX_MEMOBJ_3_SWIZ_Y__SHIFT;
++            CHECK(sx == static_cast<uint32_t>(A8XX_SWIZ_Y) && sy == static_cast<uint32_t>(A8XX_SWIZ_ZERO),
++                  "X24S8 swizzle (Y,0): %u,%u", sx, sy);
++            rd_tex.insert(rd_tex.end(), a, a + 16);
++        }
++        // UBWC eligibility gates for the depth formats (NM_A840_UBWC_DEPTH scope).
++        {
++            NmA740Ubwc4Layout u{};
++            CHECK(nm_a740_compute_ubwc4_layout(256, 256, NM_FMT_DEPTH32_FLOAT, 1, 1, 1, &u) == NM_EMIT_OK,
++                  "D32F UBWC layout");
++            CHECK(nm_a740_compute_ubwc4_layout(256, 256, NM_FMT_DEPTH16_UNORM, 1, 1, 1, &u) == NM_EMIT_OK,
++                  "D16 UBWC layout");
++            CHECK(nm_a740_compute_ubwc4_layout(256, 256, NM_FMT_DEPTH24_STENCIL8, 1, 1, 1, &u) != NM_EMIT_OK,
++                  "D24S8 stays non-UBWC in Batch 1");
++            CHECK(nm_a740_compute_ubwc4_layout(256, 256, NM_FMT_DEPTH32_FLOAT_STENCIL8, 1, 1, 1, &u) != NM_EMIT_OK,
++                  "D32FS8 never UBWC");
++            NmA740Tiled63Layout t{};
++            CHECK(nm_a740_compute_tiled63_layout(256, 256, NM_FMT_DEPTH24_STENCIL8, 1, 1, &t) == NM_EMIT_OK &&
++                      t.cpp == 4u,
++                  "D24S8 tiled63 cpp");
++        }
++        // ASTC: all 14 block sizes x LDR, plus one sRGB (SRGB bit) and one HDR case.
++        {
++            const struct { uint16_t fmt; uint32_t bw, bh; enum a6xx_format hw; } astc[] = {
++                {NM_FMT_ASTC_4x4_LDR, 4, 4, FMT6_ASTC_4x4},     {NM_FMT_ASTC_5x4_LDR, 5, 4, FMT6_ASTC_5x4},
++                {NM_FMT_ASTC_5x5_LDR, 5, 5, FMT6_ASTC_5x5},     {NM_FMT_ASTC_6x5_LDR, 6, 5, FMT6_ASTC_6x5},
++                {NM_FMT_ASTC_6x6_LDR, 6, 6, FMT6_ASTC_6x6},     {NM_FMT_ASTC_8x5_LDR, 8, 5, FMT6_ASTC_8x5},
++                {NM_FMT_ASTC_8x6_LDR, 8, 6, FMT6_ASTC_8x6},     {NM_FMT_ASTC_8x8_LDR, 8, 8, FMT6_ASTC_8x8},
++                {NM_FMT_ASTC_10x5_LDR, 10, 5, FMT6_ASTC_10x5},  {NM_FMT_ASTC_10x6_LDR, 10, 6, FMT6_ASTC_10x6},
++                {NM_FMT_ASTC_10x8_LDR, 10, 8, FMT6_ASTC_10x8},  {NM_FMT_ASTC_10x10_LDR, 10, 10, FMT6_ASTC_10x10},
++                {NM_FMT_ASTC_12x10_LDR, 12, 10, FMT6_ASTC_12x10}, {NM_FMT_ASTC_12x12_LDR, 12, 12, FMT6_ASTC_12x12},
++            };
++            for (const auto &k : astc) {
++                NmA740TextureDescParams p = tex2d(k.fmt, 64, 64, 4, 0x1'6200'0000ULL);
++                p.stride_bytes = (((64u + k.bw - 1u) / k.bw) * 16u + 63u) & ~63u;
++                CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO840_CHIP_ID, &p, a) == NM_EMIT_OK,
++                      "ASTC %ux%u pack", k.bw, k.bh);
++                CHECK(fmt8(a) == static_cast<uint32_t>(k.hw), "ASTC %ux%u hw fmt %u", k.bw, k.bh, fmt8(a));
++                CHECK((a[4] & A8XX_TEX_MEMOBJ_4_SRGB) == 0u, "ASTC LDR %ux%u not sRGB", k.bw, k.bh);
++                rd_tex.insert(rd_tex.end(), a, a + 16);
++            }
++            NmA740TextureDescParams p = tex2d(NM_FMT_ASTC_12x12_SRGB, 64, 64, 4, 0x1'6300'0000ULL);
++            p.stride_bytes = (((64u + 11u) / 12u) * 16u + 63u) & ~63u;
++            CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO840_CHIP_ID, &p, a) == NM_EMIT_OK, "ASTC sRGB pack");
++            CHECK(fmt8(a) == static_cast<uint32_t>(FMT6_ASTC_12x12) && (a[4] & A8XX_TEX_MEMOBJ_4_SRGB) != 0u,
++                  "ASTC sRGB fmt+bit");
++            rd_tex.insert(rd_tex.end(), a, a + 16);
++            p = tex2d(NM_FMT_ASTC_4x4_HDR, 64, 64, 4, 0x1'6400'0000ULL);
++            p.stride_bytes = (((64u + 3u) / 4u) * 16u + 63u) & ~63u;
++            CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO840_CHIP_ID, &p, a) == NM_EMIT_OK, "ASTC HDR pack");
++            CHECK(fmt8(a) == static_cast<uint32_t>(FMT6_ASTC_4x4) && (a[4] & A8XX_TEX_MEMOBJ_4_SRGB) == 0u,
++                  "ASTC HDR fmt, no sRGB bit");
++            rd_tex.insert(rd_tex.end(), a, a + 16);
++        }
++        // ETC2 / EAC: all ten formats.
++        {
++            const struct { uint16_t fmt; uint32_t bpb; enum a6xx_format hw; bool srgb; } etc[] = {
++                {NM_FMT_EAC_R11_UNORM, 8, FMT6_ETC2_R11_UNORM, false},
++                {NM_FMT_EAC_R11_SNORM, 8, FMT6_ETC2_R11_SNORM, false},
++                {NM_FMT_ETC2_RGB8, 8, FMT6_ETC2_RGB8, false},
++                {NM_FMT_ETC2_RGB8_SRGB, 8, FMT6_ETC2_RGB8, true},
++                {NM_FMT_ETC2_RGB8A1, 8, FMT6_ETC2_RGB8A1, false},
++                {NM_FMT_ETC2_RGB8A1_SRGB, 8, FMT6_ETC2_RGB8A1, true},
++                {NM_FMT_EAC_RG11_UNORM, 16, FMT6_ETC2_RG11_UNORM, false},
++                {NM_FMT_EAC_RG11_SNORM, 16, FMT6_ETC2_RG11_SNORM, false},
++                {NM_FMT_EAC_RGBA8, 16, FMT6_ETC2_RGBA8, false},
++                {NM_FMT_EAC_RGBA8_SRGB, 16, FMT6_ETC2_RGBA8, true},
++            };
++            for (const auto &k : etc) {
++                NmA740TextureDescParams p = tex2d(k.fmt, 64, 64, 4, 0x1'6500'0000ULL);
++                p.stride_bytes = (((64u + 3u) / 4u) * k.bpb + 63u) & ~63u;
++                CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO840_CHIP_ID, &p, a) == NM_EMIT_OK,
++                      "ETC2 fmt %u pack", k.fmt);
++                CHECK(fmt8(a) == static_cast<uint32_t>(k.hw), "ETC2 fmt %u hw %u", k.fmt, fmt8(a));
++                CHECK(((a[4] & A8XX_TEX_MEMOBJ_4_SRGB) != 0u) == k.srgb, "ETC2 fmt %u srgb bit", k.fmt);
++                rd_tex.insert(rd_tex.end(), a, a + 16);
++            }
++        }
++        // BGR10_XR: same hw format/swap as BGR10A2, sRGB variant sets the SRGB bit.
++        {
++            NmA740TextureDescParams p = tex2d(NM_FMT_BGR10_XR_UNORM, 128, 64, 4, 0x1'6600'0000ULL);
++            CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO840_CHIP_ID, &p, a) == NM_EMIT_OK, "BGR10_XR pack");
++            CHECK(fmt8(a) == static_cast<uint32_t>(FMT6_10_10_10_2_UNORM), "BGR10_XR hw fmt %u", fmt8(a));
++            CHECK(((a[3] & A8XX_TEX_MEMOBJ_3_SWAP__MASK) >> A8XX_TEX_MEMOBJ_3_SWAP__SHIFT) ==
++                      static_cast<uint32_t>(WXYZ),
++                  "BGR10_XR swap WXYZ");
++            rd_tex.insert(rd_tex.end(), a, a + 16);
++            p = tex2d(NM_FMT_BGR10_XR_SRGB, 128, 64, 4, 0x1'6700'0000ULL);
++            CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO840_CHIP_ID, &p, a) == NM_EMIT_OK, "BGR10_XR sRGB pack");
++            CHECK(fmt8(a) == static_cast<uint32_t>(FMT6_10_10_10_2_UNORM) &&
++                      (a[4] & A8XX_TEX_MEMOBJ_4_SRGB) != 0u,
++                  "BGR10_XR sRGB fmt+bit");
++            rd_tex.insert(rd_tex.end(), a, a + 16);
++        }
++        if (!g_fail) {
++            std::printf("PASS: batch1 D24S8/X24S8 + ASTC LDR/sRGB/HDR + ETC2/EAC + BGR10_XR descriptors (gen8 route)\n");
++        }
++    }
++
+     // ---- 3. samplers / UBO / SSBO are the pm4-a830 packers ----
+     {
+         NmA740SamplerDescParams sp{};
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index ef6710f..40003a9 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -275,6 +275,8 @@ struct Pass {
+     bool depth = false;      // a stored Depth32Float target (TILED_6_3), cleared to 1.0; opaque draws test LESS and write
+     bool depth_load = false; // the depth target is loaded instead of cleared
+     uint32_t tw = 0, th = 0; // size of the targets when it differs from the render area w x h (0: w x h)
++    uint32_t depth_fmt = NM_FMT_DEPTH32_FLOAT; // depth attachment format when depth is set
++    bool depth_ubwc = false;                  // the depth target is a UBWC surface (NM_A840_UBWC_DEPTH shape)
+ };
+ 
+ // BEGIN_PASS, BIND_RENDER_PIPELINE, SET_VIEWPORT_SCISSOR (only with `scissor`: viewport w x h, scissor `sc` or, when
+@@ -308,11 +310,21 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
+         ress[0].visibility.capability_flags |= NM_VIS_UBWC_APPROVED_BY_BACKEND;
+     }
+     NmA740Tiled63Layout dl{};
++    NmA740Ubwc4Layout du{};
++    const uint16_t depth_fmt = static_cast<uint16_t>(k.depth_fmt);
+     if (k.depth) {
+-        CHECK(nm_a740_compute_tiled63_layout(tw, th, NM_FMT_DEPTH32_FLOAT, 1, 1, &dl) == NM_EMIT_OK, "depth layout");
+-        ress.push_back(make_res(4, NM_RES_TEXTURE_2D, kDepthVa, dl.total_bo_bytes, NM_FMT_DEPTH32_FLOAT, tw, th,
+-                                dl.pixel_pitch));
+-        ress.back().layout = NM_LAYOUT_TILED_6_3;
++        if (k.depth_ubwc) {
++            CHECK(nm_a740_compute_ubwc4_layout(tw, th, depth_fmt, 1, 1, 1, &du) == NM_EMIT_OK, "UBWC depth layout");
++            ress.push_back(make_res(4, NM_RES_TEXTURE_2D, kDepthVa, du.total_bo_bytes, depth_fmt, tw, th,
++                                    du.pixel_pitch));
++            ress.back().layout = NM_LAYOUT_UBWC_4;
++            ress.back().visibility.capability_flags |= NM_VIS_UBWC_APPROVED_BY_BACKEND;
++        } else {
++            CHECK(nm_a740_compute_tiled63_layout(tw, th, depth_fmt, 1, 1, &dl) == NM_EMIT_OK, "depth layout");
++            ress.push_back(make_res(4, NM_RES_TEXTURE_2D, kDepthVa, dl.total_bo_bytes, depth_fmt, tw, th,
++                                    dl.pixel_pitch));
++            ress.back().layout = NM_LAYOUT_TILED_6_3;
++        }
+     }
+     const uint32_t vs_res = static_cast<uint32_t>(ress.size());
+     ress.push_back(make_res(2, NM_RES_SHADER_BINARY, kVsVa, 4096));
+@@ -343,16 +355,25 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
+     if (k.depth) {
+         rp.has_depth_stencil = 1;
+         rp.depth_stencil.va = kDepthVa;
+-        rp.depth_stencil.size_bytes = dl.total_bo_bytes;
++        rp.depth_stencil.size_bytes = k.depth_ubwc ? du.total_bo_bytes : dl.total_bo_bytes;
+         rp.depth_stencil.width = tw;
+         rp.depth_stencil.height = th;
+-        rp.depth_stencil.stride_bytes = dl.pixel_pitch;
+-        rp.depth_stencil.array_pitch_bytes = dl.layer_size;
+-        rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
+-        rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
++        rp.depth_stencil.stride_bytes = k.depth_ubwc ? du.pixel_pitch : dl.pixel_pitch;
++        rp.depth_stencil.array_pitch_bytes = k.depth_ubwc ? du.pixel_layer_size : dl.layer_size;
++        rp.depth_stencil.pixel_format = depth_fmt;
++        rp.depth_stencil.layout = k.depth_ubwc ? NM_LAYOUT_UBWC_4 : NM_LAYOUT_TILED_6_3;
+         rp.depth_stencil.load_action = k.depth_load ? NM_LOAD_ACTION_LOAD : NM_LOAD_ACTION_CLEAR;
+         rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+         rp.depth_stencil.clear_value[0] = 0x3F800000u; // 1.0
++        if (depth_fmt == NM_FMT_DEPTH24_STENCIL8 && !k.depth_load) {
++            // Combined attachment: stencil actions ride the packed plane (load CLEAR, store STORE).
++            rp.depth_stencil.flags = NM_ATT_FLAG_HAS_STENCIL_ACTIONS |
++                ((static_cast<uint32_t>(NM_LOAD_ACTION_CLEAR) & NM_ATT_FLAG_STENCIL_LOAD_MASK)
++                 << NM_ATT_FLAG_STENCIL_LOAD_SHIFT) |
++                ((static_cast<uint32_t>(NM_STORE_ACTION_STORE) & NM_ATT_FLAG_STENCIL_STORE_MASK)
++                 << NM_ATT_FLAG_STENCIL_STORE_SHIFT);
++            rp.stencil_clear_value = 0x5Au;
++        }
+     }
+     const uint32_t rp_off = push(&rp, sizeof(rp));
+     const uint32_t pipe_off = push(&p.pl, sizeof(p.pl));
+@@ -874,6 +895,12 @@ void test_clear_area(bool rules_on, bool area_on) {
+         // shape), scissored UBWC compositor passes included: they keep the render-area clear of 0030.
+         {"A840 UBWC, sysmem asked", kA840, true, {Y, 31, 29, 1, C, true, false, false, 64, 64}, true},
+         {"A840 UBWC+depth, sysmem asked", kA840, true, {Y, 31, 29, 1, C, true, true, false, 64, 64}, true},
++        // NM_A840_D24S8 / NM_A840_UBWC_DEPTH shapes: packed D24S8 (combined stencil clear) and
++        // UBWC D32F depth must emit cleanly in both modes (the "off" run exercises the GMEM path).
++        {"A840 D24S8 depth, sysmem asked", kA840, true, {Y, 31, 29, 1, C, false, true, false, 64, 64, NM_FMT_DEPTH24_STENCIL8, false}, true},
++        {"A840 D24S8 depth, GMEM asked", kA840, true, {G, 31, 29, 1, C, false, true, false, 64, 64, NM_FMT_DEPTH24_STENCIL8, false}, false},
++        {"A840 UBWC depth, sysmem asked", kA840, true, {Y, 31, 29, 1, C, false, true, false, 64, 64, NM_FMT_DEPTH32_FLOAT, true}, true},
++        {"A840 UBWC depth, GMEM asked", kA840, true, {G, 31, 29, 1, C, false, true, false, 64, 64, NM_FMT_DEPTH32_FLOAT, true}, false},
+         {"A840 64x64 full area", kA840, true, {Y, 64, 64, 1, C}, true},
+         {"A830 linear, sysmem asked", kA830, true, {Y, 31, 29, 1, C, false, false, false, 64, 64}, true},
+         {"A740 linear, sysmem asked", kA740, false, {Y, 31, 29, 1, C, false, false, false, 64, 64}, true},
+@@ -939,6 +966,7 @@ void test_clear_area(bool rules_on, bool area_on) {
+                         win);
+         }
+     }
++    if (!g_fail) std::printf("PASS: A840 D24S8 + UBWC-depth pass modes and combined clears (batch 1)\n");
+ }
+ 
+ // GMEM scissor-union clip (upstream; iceland 0034 adds NATIVE_METAL_DISABLE_GMEM_SCISSOR_CLIP=1): a Load + Store
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index bc04b4e..aed5812 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -706,6 +706,7 @@ static inline BOOL nm_v2_is_depth_stencil_format(uint16_t fmt) {
+     return fmt == NM_FMT_DEPTH16_UNORM ||
+            fmt == NM_FMT_DEPTH32_FLOAT ||
+            fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
++           fmt == NM_FMT_DEPTH24_STENCIL8 ||
+            fmt == NM_FMT_STENCIL8;
+ }
+ 
+@@ -979,6 +980,115 @@ static inline BOOL nm_v2_volatile_backing_purge_enabled(uint32_t chip_id) {
+     return (nm_chip_is_gen8(chip_id) != 0) ? YES : NO;
+ }
+ 
++// iceland A840 feature switches (Batch 1): each feature is ON by default only on gen8
++// (A830/A840, nm_chip_is_gen8) and =0 turns it off; on A7XX every feature stays off exactly
++// as before, whatever the variable says. Each variable is read once per process (-1 = unset),
++// following the 0052 volatile-purge pattern above.
++#define NM_V2_A840_FEATURE_ENV(NAME, VAR)                                                     \
++    static inline int nm_v2_a840_##NAME##_env(void) {                                           \
++        static const int sEnv = []() {                                                          \
++            const char *e = getenv(VAR);                                                        \
++            if (!e || e[0] == '\0') return -1;                                                  \
++            return (e[0] != '0') ? 1 : 0;                                                       \
++        }();                                                                                    \
++        return sEnv;                                                                            \
++    }                                                                                           \
++    static inline BOOL nm_v2_a840_##NAME##_enabled(uint32_t chip_id) {                          \
++        if (nm_chip_is_gen8(chip_id) == 0) return NO;                                           \
++        return nm_v2_a840_##NAME##_env() != 0 ? YES : NO;                                       \
++    }
++NM_V2_A840_FEATURE_ENV(d24s8, "NM_A840_D24S8")
++NM_V2_A840_FEATURE_ENV(astc, "NM_A840_ASTC")
++NM_V2_A840_FEATURE_ENV(etc2, "NM_A840_ETC2")
++NM_V2_A840_FEATURE_ENV(xr10, "NM_A840_XR10")
++NM_V2_A840_FEATURE_ENV(ubwc_depth, "NM_A840_UBWC_DEPTH")
++NM_V2_A840_FEATURE_ENV(ubwc_tex, "NM_A840_UBWC_TEX")
++#undef NM_V2_A840_FEATURE_ENV
++
++// Format classifiers for the gated A840 features above (the NM_FMT values are the MTL numbers
++// for the ASTC/ETC2/XR10/Depth24 families; see nm_v2_map_mtl_pixel_format in the Rust FFI).
++static inline BOOL nm_v2_is_astc_format(uint16_t fmt) {
++    switch (fmt) {
++        case NM_FMT_ASTC_4x4_SRGB:
++        case NM_FMT_ASTC_5x4_SRGB:
++        case NM_FMT_ASTC_5x5_SRGB:
++        case NM_FMT_ASTC_6x5_SRGB:
++        case NM_FMT_ASTC_6x6_SRGB:
++        case NM_FMT_ASTC_8x5_SRGB:
++        case NM_FMT_ASTC_8x6_SRGB:
++        case NM_FMT_ASTC_8x8_SRGB:
++        case NM_FMT_ASTC_10x5_SRGB:
++        case NM_FMT_ASTC_10x6_SRGB:
++        case NM_FMT_ASTC_10x8_SRGB:
++        case NM_FMT_ASTC_10x10_SRGB:
++        case NM_FMT_ASTC_12x10_SRGB:
++        case NM_FMT_ASTC_12x12_SRGB:
++        case NM_FMT_ASTC_4x4_LDR:
++        case NM_FMT_ASTC_5x4_LDR:
++        case NM_FMT_ASTC_5x5_LDR:
++        case NM_FMT_ASTC_6x5_LDR:
++        case NM_FMT_ASTC_6x6_LDR:
++        case NM_FMT_ASTC_8x5_LDR:
++        case NM_FMT_ASTC_8x6_LDR:
++        case NM_FMT_ASTC_8x8_LDR:
++        case NM_FMT_ASTC_10x5_LDR:
++        case NM_FMT_ASTC_10x6_LDR:
++        case NM_FMT_ASTC_10x8_LDR:
++        case NM_FMT_ASTC_10x10_LDR:
++        case NM_FMT_ASTC_12x10_LDR:
++        case NM_FMT_ASTC_12x12_LDR:
++        case NM_FMT_ASTC_4x4_HDR:
++        case NM_FMT_ASTC_5x4_HDR:
++        case NM_FMT_ASTC_5x5_HDR:
++        case NM_FMT_ASTC_6x5_HDR:
++        case NM_FMT_ASTC_6x6_HDR:
++        case NM_FMT_ASTC_8x5_HDR:
++        case NM_FMT_ASTC_8x6_HDR:
++        case NM_FMT_ASTC_8x8_HDR:
++        case NM_FMT_ASTC_10x5_HDR:
++        case NM_FMT_ASTC_10x6_HDR:
++        case NM_FMT_ASTC_10x8_HDR:
++        case NM_FMT_ASTC_10x10_HDR:
++        case NM_FMT_ASTC_12x10_HDR:
++        case NM_FMT_ASTC_12x12_HDR:
++            return YES;
++        default:
++            return NO;
++    }
++}
++
++static inline BOOL nm_v2_is_etc2_format(uint16_t fmt) {
++    switch (fmt) {
++        case NM_FMT_EAC_R11_UNORM:
++        case NM_FMT_EAC_R11_SNORM:
++        case NM_FMT_ETC2_RGB8:
++        case NM_FMT_ETC2_RGB8_SRGB:
++        case NM_FMT_ETC2_RGB8A1:
++        case NM_FMT_ETC2_RGB8A1_SRGB:
++        case NM_FMT_EAC_RG11_UNORM:
++        case NM_FMT_EAC_RG11_SNORM:
++        case NM_FMT_EAC_RGBA8:
++        case NM_FMT_EAC_RGBA8_SRGB:
++            return YES;
++        default:
++            return NO;
++    }
++}
++
++static inline BOOL nm_v2_is_xr10_format(uint16_t fmt) {
++    return fmt == NM_FMT_BGR10_XR_UNORM || fmt == NM_FMT_BGR10_XR_SRGB;
++}
++
++// Creation gate for the Batch-1 feature formats: each needs its gen8 switch on; every other
++// format (and every A7XX texture) behaves exactly as before.
++static inline BOOL nm_v2_a840_format_allowed(uint32_t chip_id, uint16_t fmt) {
++    if (fmt == NM_FMT_DEPTH24_STENCIL8) return nm_v2_a840_d24s8_enabled(chip_id);
++    if (nm_v2_is_astc_format(fmt)) return nm_v2_a840_astc_enabled(chip_id);
++    if (nm_v2_is_etc2_format(fmt)) return nm_v2_a840_etc2_enabled(chip_id);
++    if (nm_v2_is_xr10_format(fmt)) return nm_v2_a840_xr10_enabled(chip_id);
++    return YES;
++}
++
+ static inline BOOL nm_v2_desc_page_align_enabled(void) {
+     static const BOOL sEnabled = []() {
+         const char *e = getenv("NATIVE_METAL_DESC_PAGE_ALIGN");
+@@ -2860,8 +2970,9 @@ static inline BOOL nm_v2_chip_uses_ubwc4(uint32_t chip_id) {
+     return chip_id == 0u || chip_id == NM_ADRENO740_CHIP_ID || chip_id == NM_ADRENO750_CHIP_ID ||
+            chip_id == NM_ADRENO840_CHIP_ID;
+ }
+-// On the A840 only colour render targets are UBWC: depth keeps TILED_6_3 and a colour texture that is not a
+-// render target keeps LINEAR, the layouts they have run with on the tablet.
++// On the A840 only colour render targets are UBWC by default: depth keeps TILED_6_3 and a colour
++// texture that is not a render target keeps LINEAR, the layouts they have run with on the tablet.
++// NM_A840_UBWC_DEPTH / NM_A840_UBWC_TEX (default on gen8) lift exactly those two restrictions.
+ static inline BOOL nm_v2_chip_ubwc_color_targets_only(uint32_t chip_id) {
+     return chip_id == NM_ADRENO840_CHIP_ID;
+ }
+@@ -12228,7 +12339,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+         return nil;
+     }
+     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+-    if (fmt == NM_FMT_NONE) {
++    if (fmt == NM_FMT_NONE || !nm_v2_a840_format_allowed(nm_v2_device_chip_id(_device), fmt)) {
+         nm_v2_oslog_err("buf.newLinearTex -> nil (unmapped_fmt mtlFmt=%lu type=%lu %lux%lu off=%lu bpr=%lu bpi=%lu len=%lu)",
+                         (unsigned long)desc.pixelFormat, (unsigned long)desc.textureType,
+                         (unsigned long)desc.width, (unsigned long)desc.height,
+@@ -12647,7 +12758,8 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+     if (_desc.usage != MTLTextureUsageUnknown) return _desc.usage;
+     const uint16_t fmt = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
+     if (fmt == NM_FMT_DEPTH16_UNORM || fmt == NM_FMT_DEPTH32_FLOAT ||
+-        fmt == NM_FMT_STENCIL8 || fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
++        fmt == NM_FMT_STENCIL8 || fmt == NM_FMT_DEPTH24_STENCIL8 ||
++        fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+         return MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+     }
+     if (fmt == NM_FMT_GBGR422 || fmt == NM_FMT_BGRG422 ||
+@@ -13702,11 +13814,21 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+          (uint64_t)pixelFormat == 252ULL /* MTLPixelFormatDepth32Float */ &&
+          parentFmt == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
+          _layout == NM_LAYOUT_TILED_6_3);
++    // Stencil aspect of a Depth24Stencil8 parent: same packed plane, sampled through
++    // FMT6_Z24_UINT_S8_UINT (NM_FMT_X24S8_UINT, Mesa fd6_view.cc:252-253 with
++    // has_z24uint_s8uint). No separate-plane offset (unlike the X32 view above).
++    const BOOL isX24Stencil8View =
++        (nm_v2_a840_d24s8_enabled(nm_v2_device_chip_id(_device)) &&
++         (uint64_t)pixelFormat == 262ULL /* MTLPixelFormatX24_Stencil8 */ &&
++         parentFmt == NM_FMT_DEPTH24_STENCIL8 &&
++         _layout == NM_LAYOUT_TILED_6_3);
+     const uint16_t viewFmt = isX32Stencil8View
+         ? (uint16_t)NM_FMT_STENCIL8
+-        : (isD32PlaneView ? (uint16_t)NM_FMT_DEPTH32_FLOAT
+-                          : nm_v2_map_mtl_pixel_format((uint64_t)pixelFormat));
+-    if (viewFmt == NM_FMT_NONE || parentFmt == NM_FMT_NONE) {
++        : (isX24Stencil8View ? (uint16_t)NM_FMT_X24S8_UINT
++             : (isD32PlaneView ? (uint16_t)NM_FMT_DEPTH32_FLOAT
++                               : nm_v2_map_mtl_pixel_format((uint64_t)pixelFormat)));
++    if (viewFmt == NM_FMT_NONE || parentFmt == NM_FMT_NONE ||
++        !nm_v2_a840_format_allowed(nm_v2_device_chip_id(_device), viewFmt)) {
+         nm_v2_oslog_err("newTextureView:%lu -> nil (unmapped_fmt view=%u parent=%u parentMtl=%lu)",
+                         (unsigned long)pixelFormat, (unsigned)viewFmt, (unsigned)parentFmt,
+                         (unsigned long)_desc.pixelFormat);
+@@ -13715,7 +13837,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+                         (unsigned long)_desc.pixelFormat);
+         return nil;
+     }
+-    if (!isX32Stencil8View && !isD32PlaneView &&
++    if (!isX32Stencil8View && !isD32PlaneView && !isX24Stencil8View &&
+         (nm_v2_block_size_bytes(viewFmt) != nm_v2_block_size_bytes(parentFmt) ||
+          nm_v2_is_bc_format(viewFmt) != nm_v2_is_bc_format(parentFmt))) {
+         nm_v2_oslog_err("newTextureView:%lu -> nil (bpp_mismatch view=%u parent=%u)",
+@@ -14419,6 +14541,20 @@ static inline BOOL nm_v2_diag_sky_enabled() {
+     return sEnabled;
+ }
+ 
++// NM_A840_UBWC_DEPTH for heap depth textures (mirrors the owned path in
++// newTextureWithDescriptor:): D16/D32F only — D32F+S8 keeps its separate-stencil TILED_6_3
++// plane (Mesa tu_image.cc:773-775).
++static inline BOOL nm_v2_heap_depth_wants_ubwc(uint16_t fmt, uint32_t chip_id) {
++    static const BOOL sDisable = []() {
++        const char *e1 = getenv("NATIVE_METAL_DISABLE_HEAP_UBWC");
++        const char *e2 = getenv("NATIVE_METAL_DISABLE_UBWC");
++        return ((e1 && e1[0] != '\0' && e1[0] != '0') ||
++                (e2 && e2[0] != '\0' && e2[0] != '0')) ? YES : NO;
++    }();
++    return !sDisable && nm_v2_chip_uses_ubwc4(chip_id) &&
++           nm_v2_is_depth_ubwc_format(fmt) && nm_v2_a840_ubwc_depth_enabled(chip_id);
++}
++
+ // Shared heap color texture layout decision used identically by both
+ // heapTextureSizeAndAlignWithDescriptor: and _newHeapTextureWithDescriptor:
+ // so explicit placement offsets and allocated sizes always match bit-for-bit.
+@@ -14427,7 +14563,8 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+                                                         NSUInteger sampleCount,
+                                                         NSUInteger mips,
+                                                         BOOL is3D,
+-                                                        NSUInteger slices) {
++                                                        NSUInteger slices,
++                                                        uint32_t chip_id) {
+     static const BOOL sDisableHeapTiled = []() {
+         const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_TILED");
+         return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+@@ -14461,7 +14598,14 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+     const MTLTextureUsage usage = desc.usage;
+     const BOOL isRt = (usage & MTLTextureUsageRenderTarget) != 0;
+     const BOOL isStorage = (usage & MTLTextureUsageShaderWrite) != 0;
+-    if (usage != MTLTextureUsageUnknown && !isRt && !isStorage) {
++    // NM_A840_UBWC_TEX: sampled-only Private heap textures take UBWC on gen8 (the A740 path
++    // gives them UBWC; Mesa tu_image.cc:379-389 keeps sampled UBWC, storage gated on
++    // supports_uav_ubwc which the A840 chain has, freedreno_devices.py:892 via a7xx_gen3).
++    const BOOL isSampledOnly = !isRt && !isStorage &&
++        (usage == MTLTextureUsageUnknown || (usage & MTLTextureUsageShaderRead) != 0);
++    const BOOL wantSampledUbwc = isSampledOnly && nm_v2_a840_ubwc_tex_enabled(chip_id) &&
++                                 nm_v2_chip_uses_ubwc4(chip_id);
++    if (usage != MTLTextureUsageUnknown && !isRt && !isStorage && !wantSampledUbwc) {
+         return NM_LAYOUT_LINEAR;
+     }
+     // v134/v134b/v135: Enable Adreno 750 UBWC 4.0 lossless bandwidth compression for MTLHeap
+@@ -14470,7 +14614,8 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+     const BOOL wantUbwc =
+         !sDisableHeapUbwc &&
+         ((isRt && (!isStorage || !sDisableHeapStorageUbwc)) ||
+-         (!isRt && isStorage && !sDisableHeapCsOnlyUbwc));
++         (!isRt && isStorage && !sDisableHeapCsOnlyUbwc) ||
++         wantSampledUbwc);
+     if (wantUbwc) {
+         NmA740Ubwc4Layout ubwc{};
+         if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height,
+@@ -14495,7 +14640,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+     if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) return nil;
+     const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, nm_v2_device_chip_id(_device));
+     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+-    if (fmt == NM_FMT_NONE) return nil;
++    if (fmt == NM_FMT_NONE || !nm_v2_a840_format_allowed(nm_v2_device_chip_id(_device), fmt)) return nil;
+     const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
+     const BOOL is3D = (desc.textureType == MTLTextureType3D);
+     const NSUInteger slices = is3D ? (desc.depth ? desc.depth : 1) : nm_v2_total_slices_for_desc(desc);
+@@ -14511,7 +14656,8 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+ 
+     const uint16_t heapColorLayout = isDepthStencil
+         ? NM_LAYOUT_LINEAR
+-        : nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices);
++        : nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices,
++                                           nm_v2_device_chip_id(_device));
+ 
+     if (is3D && mips > 1) {
+         if (isDepthStencil || sampleCount > 1 ||
+@@ -14530,16 +14676,29 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+         hasMip = YES;
+     } else if (isDepthStencil) {
+         if (mips > 1 || is3D) return nil;
+-        NmA740Tiled63Layout tiled{};
+-        if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+-                                           (uint32_t)sampleCount, (uint32_t)slices, &tiled) != NM_EMIT_OK) {
+-            return nil;
++        if (slices == 1 && nm_v2_heap_depth_wants_ubwc(fmt, nm_v2_device_chip_id(_device))) {
++            NmA740Ubwc4Layout ubwc{};
++            if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
++                                             (uint32_t)sampleCount, 1u, 1u, &ubwc) == NM_EMIT_OK) {
++                layout = NM_LAYOUT_UBWC_4;
++                pitch = ubwc.pixel_pitch;
++                layerSizeBytes = (uint32_t)ubwc.total_bo_bytes;
++                totalBytes = ubwc.total_bo_bytes;
++                align = 4096ULL;
++            }
++        }
++        if (layout != NM_LAYOUT_UBWC_4) {
++            NmA740Tiled63Layout tiled{};
++            if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
++                                               (uint32_t)sampleCount, (uint32_t)slices, &tiled) != NM_EMIT_OK) {
++                return nil;
++            }
++            layout = NM_LAYOUT_TILED_6_3;
++            pitch = tiled.pixel_pitch;
++            layerSizeBytes = tiled.layer_size;
++            totalBytes = tiled.total_bo_bytes;
++            align = 4096ULL;
+         }
+-        layout = NM_LAYOUT_TILED_6_3;
+-        pitch = tiled.pixel_pitch;
+-        layerSizeBytes = tiled.layer_size;
+-        totalBytes = tiled.total_bo_bytes;
+-        align = 4096ULL;
+     } else if (heapColorLayout == NM_LAYOUT_UBWC_4) {
+         NmA740Ubwc4Layout ubwc{};
+         if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+@@ -23271,7 +23430,20 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+                   (stex->_parentRelativeSlice + stencilAtt.slice) == depthRawSlice &&
+                   stex->_desc.width == depth0Tex->_desc.width &&
+                   stex->_desc.height == depth0Tex->_desc.height));
+-            if (sameCombinedDS) {
++            // Depth24Stencil8 combined attachment: same texture (or its X24_Stencil8 view) on both
++            // slots; the packed plane carries depth+stencil together (no separate stencil plane).
++            const BOOL sameCombinedD24S8 =
++                (depth0Tex->_nmPixelFormat == NM_FMT_DEPTH24_STENCIL8) &&
++                (((stencilAtt.texture == depthRawTex) &&
++                  (stencilAtt.level == depthRawLevel) &&
++                  (stencilAtt.slice == depthRawSlice)) ||
++                 (stex->_parentTexture == depthRawTex &&
++                  stex->_nmPixelFormat == NM_FMT_X24S8_UINT &&
++                  (stex->_parentRelativeLevel + stencilAtt.level) == depthRawLevel &&
++                  (stex->_parentRelativeSlice + stencilAtt.slice) == depthRawSlice &&
++                  stex->_desc.width == depth0Tex->_desc.width &&
++                  stex->_desc.height == depth0Tex->_desc.height));
++            if (sameCombinedDS || sameCombinedD24S8) {
+                 const BOOL dsNeedsIo =
+                     (rp.render_mode == NM_RENDER_MODE_SYSMEM ||
+                      sLoad == NM_LOAD_ACTION_LOAD || sStore == NM_STORE_ACTION_STORE ||
+@@ -23292,6 +23464,16 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+             } else {
+                 // Separate distinct depth + stencil attachment textures (Adreno 740/750 programs
+                 // RB_DEPTH_BUFFER_* and RB_STENCIL_BUFFER_* independently in both GMEM & SYSMEM).
++                if (depth0Tex->_nmPixelFormat == NM_FMT_DEPTH24_STENCIL8) {
++                    // Mesa tu6_emit_zs: DEPTH6_24_8 has no separate stencil buffer; a distinct
++                    // stencil texture cannot be paired with it.
++                    NMV2_LOCK(self) {
++                        _error = nm_make_error(
++                            NM_V2_ERR_UNSUPPORTED,
++                            @"Depth24Stencil8 requires the combined stencil attachment (X24_Stencil8)");
++                    }
++                    return nil;
++                }
+                 if (stex->_nmPixelFormat != NM_FMT_STENCIL8 &&
+                     stex->_nmPixelFormat != NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+                     nm_v2_oslog_err("renderCommandEncoder -> nil (sep-DS bad stencil fmt=%u dFmt=%u)",
+@@ -23402,7 +23584,8 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+                            ((sLoad & NM_V2_STENCIL_LOAD_MASK) << NM_V2_STENCIL_LOAD_SHIFT) |
+                            ((sStore & NM_V2_STENCIL_STORE_MASK) << NM_V2_STENCIL_STORE_SHIFT) |
+                            (hasSepStencil ? NM_V2_STENCIL_FLAG_SEPARATE_STENCIL : 0u);
+-    } else if (depth0Tex && depth0Tex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
++    } else if (depth0Tex && (depth0Tex->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
++                             depth0Tex->_nmPixelFormat == NM_FMT_DEPTH24_STENCIL8)) {
+         const BOOL dNeedsIo =
+             (rp.render_mode == NM_RENDER_MODE_SYSMEM ||
+              rp.depth_stencil.load_action == NM_LOAD_ACTION_LOAD ||
+@@ -23410,7 +23593,7 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+         if (dNeedsIo && depth0Tex->_layout != NM_LAYOUT_TILED_6_3) {
+             NMV2_LOCK(self) {
+                 _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+-                                       @"Depth32Float_Stencil8 DDR LOAD/STORE or SYSMEM requires TILE6_3 layout");
++                                       @"Depth32Float_Stencil8 / Depth24Stencil8 DDR LOAD/STORE or SYSMEM requires TILE6_3 layout");
+             }
+             return nil;
+         }
+@@ -23827,9 +24010,15 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
+         if (!view && outUnsupported) *outUnsupported = YES;
+         return view;
+     }
+-    if (wantDepth && (nt->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT || nt->_nmPixelFormat == NM_FMT_DEPTH16_UNORM)) {
++    if (wantDepth && (nt->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT || nt->_nmPixelFormat == NM_FMT_DEPTH16_UNORM ||
++                      nt->_nmPixelFormat == NM_FMT_DEPTH24_STENCIL8)) {
+         return tex;
+     }
++    if (wantStencil && nt->_nmPixelFormat == NM_FMT_DEPTH24_STENCIL8) {
++        id<MTLTexture> view = [nt newTextureViewWithPixelFormat:(MTLPixelFormat)262 /* MTLPixelFormatX24_Stencil8 */];
++        if (!view && outUnsupported) *outUnsupported = YES;
++        return view;
++    }
+     if (wantStencil && nt->_nmPixelFormat == NM_FMT_STENCIL8) {
+         return tex;
+     }
+@@ -24923,6 +25112,16 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
+             }
+             return;
+         }
++    } else if (fmt == NM_FMT_DEPTH24_STENCIL8) {
++        // Packed Z24+S8 words copy whole (options == None); aspect-selective buffer copies are
++        // not defined for this format here (use an X24_Stencil8 view texture copy instead).
++        if (options != MTLBlitOptionNone) {
++            NMV2_LOCK(_cmdBuf) {
++                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
++                                                @"copyFromBuffer:toTexture: MTLBlitOption is unsupported for Depth24Stencil8");
++            }
++            return;
++        }
+     } else if (options != MTLBlitOptionNone) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+@@ -25410,6 +25609,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
+             }
+             return;
+         }
++    } else if (fmt == NM_FMT_DEPTH24_STENCIL8) {
++        // Packed Z24+S8 words copy whole (options == None); see copyFromBuffer:toTexture:.
++        if (options != MTLBlitOptionNone) {
++            NMV2_LOCK(_cmdBuf) {
++                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
++                                                @"copyFromTexture:toBuffer: MTLBlitOption is unsupported for Depth24Stencil8");
++            }
++            return;
++        }
+     } else if (options != MTLBlitOptionNone) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+@@ -30759,7 +30967,15 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
+ - (BOOL)isHeadless { return NO; }
+ - (BOOL)isRemovable { return NO; }
+ - (BOOL)hasUnifiedMemory { return YES; }
+-- (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
++// Depth24Stencil8 (MTLPixelFormatDepth24Unorm_Stencil8): gen8 only, NM_A840_D24S8. The A840's
++// Turnip props carry has_z24uint_s8uint (a7xx_base, freedreno_devices.py:809 inherited at :1596-1604),
++// so the tu_image.cc:405-426 sampling caveat does not apply: stencil-aspect sampling through
++// FMT6_Z24_UINT_S8_UINT (NM_FMT_X24S8_UINT views) is UBWC-compatible and MSAA is allowed. The format
++// itself stays on the packed TILED_6_3 plane in this batch (no UBWC depth for D24S8).
++- (BOOL)isDepth24Stencil8PixelFormatSupported {
++    NMV2DeviceState *st = nm_v2_state(self);
++    return nm_v2_a840_d24s8_enabled(st ? st->_devInfo.chip_id : 0u);
++}
+ - (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)textureType
+                              pixelFormat:(MTLPixelFormat)pixelFormat
+                              sampleCount:(NSUInteger)sampleCount {
+@@ -30961,8 +31177,18 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
+ - (BOOL)supportsQueryTextureLOD { return YES; }
+ - (BOOL)supportsBCTextureCompression { return YES; }
+ - (BOOL)isBCTextureCompressionSupported { return YES; }
+-- (BOOL)supportsASTCTextureCompression { return NO; }
+-- (BOOL)isASTCPixelFormatsSupported { return NO; }
++// ASTC LDR/sRGB/HDR (all 14 block sizes): gen8 only, NM_A840_ASTC. Turnip exposes ASTC HDR on
++// the A840 (has_astc_hdr from a7xx_base, freedreno_devices.py:791, inherited :1596-1604; formats
++// fd6_format_table.c:331-374). ETC2/EAC has no device answer selector; its flip is the creation
++// gate (NM_A840_ETC2) only.
++- (BOOL)supportsASTCTextureCompression {
++    NMV2DeviceState *st = nm_v2_state(self);
++    return nm_v2_a840_astc_enabled(st ? st->_devInfo.chip_id : 0u);
++}
++- (BOOL)isASTCPixelFormatsSupported {
++    NMV2DeviceState *st = nm_v2_state(self);
++    return nm_v2_a840_astc_enabled(st ? st->_devInfo.chip_id : 0u);
++}
+ - (BOOL)supportsMeshShaders { return NO; }
+ - (BOOL)supportsTileShaders { return NO; }
+ - (BOOL)supportsImageBlocks { return NO; }
+@@ -30991,6 +31217,9 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
+ - (BOOL)supportsTextureSwizzle { return YES; }
+ - (BOOL)supportsSRGBwrites { return YES; }
+ - (BOOL)supportsBGR10A2 { return YES; }
++// BGR10_XR{,_sRGB} are mapped on gen8 (NM_A840_XR10, Mesa fd6_format_table.c:211), but
++// BGRA10_XR{,_sRGB} have no Turnip fd6 hw format (64-bit 10-bit), so the extended-XR10 answer
++// stays the superclass answer on gen8 rather than claiming both.
+ - (BOOL)supportsExtendedXR10Formats {
+     return nm_v2_device_is_gen8(self) ? nm_v2_device_superclass_bool(self, _cmd) : YES;
+ }
+@@ -31743,7 +31972,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+     });
+ 
+     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+-    if (fmt == NM_FMT_NONE) {
++    if (fmt == NM_FMT_NONE || !nm_v2_a840_format_allowed(nm_v2_device_chip_id(self), fmt)) {
+         nm_v2_log_nil_tex("newTextureWithDescriptor:", "unmapped_fmt", desc, fmt, 0);
+         return nil;
+     }
+@@ -31792,6 +32021,14 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+     // - Color Private/Memoryless 1x 2D textures (width >= 16, mips == 1, layers == 1) use UBWC 4.0
+     //   when format supports UBWC unless NATIVE_METAL_DISABLE_UBWC=1.
+     NmA740Ubwc4Layout ubwc{};
++    // NM_A840_UBWC_DEPTH / NM_A840_UBWC_TEX lift the A840 colour-target-only restriction
++    // (nm_v2_chip_ubwc_color_targets_only) for depth D16/D32F (never D32F+S8, which is not in
++    // nm_v2_is_depth_ubwc_format) and for sampled Private colour textures, mirroring the A740
++    // path (Mesa tu_image.cc:391-398 depth UBWC unless broken_ds_ubwc_quirk, an A690-only prop).
++    const BOOL ubwcDepthOk = !nm_v2_chip_ubwc_color_targets_only(st->_devInfo.chip_id) ||
++                             nm_v2_a840_ubwc_depth_enabled(st->_devInfo.chip_id);
++    const BOOL ubwcTexOk = !nm_v2_chip_ubwc_color_targets_only(st->_devInfo.chip_id) ||
++                           nm_v2_a840_ubwc_tex_enabled(st->_devInfo.chip_id);
+     const BOOL ubwcEligible =
+         !sDisableUbwc &&
+         nm_v2_chip_uses_ubwc4(st->_devInfo.chip_id) &&
+@@ -31799,10 +32036,10 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+         mips == 1 && layers == 1 &&
+         desc.width >= NM_A740_UBWC_MIN_WIDTH &&
+         ((isDepthStencil && nm_v2_is_depth_ubwc_format(fmt) &&
+-          !nm_v2_chip_ubwc_color_targets_only(st->_devInfo.chip_id) &&
++          ubwcDepthOk &&
+           (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless)) ||
+          (!isDepthStencil && sampleCount == 1 &&
+-          (!nm_v2_chip_ubwc_color_targets_only(st->_devInfo.chip_id) ||
++          (ubwcTexOk ||
+            (desc.usage & MTLTextureUsageRenderTarget) != 0) &&
+           (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless)));
+     if (ubwcEligible &&
+@@ -32084,7 +32321,8 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+     if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) return nil;
+     const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, nm_v2_device_chip_id(self));
+     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+-    if (fmt == NM_FMT_NONE || (nm_v2_is_bc_format(fmt) != 0u && sampleCount > 1)) {
++    if (fmt == NM_FMT_NONE || !nm_v2_a840_format_allowed(nm_v2_device_chip_id(self), fmt) ||
++        (nm_v2_is_bc_format(fmt) != 0u && sampleCount > 1)) {
+         nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "unmapped_fmt", desc, fmt, 0);
+         return nil;
+     }
+@@ -33064,6 +33302,13 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+     const BOOL isDepthStencil = nm_v2_is_depth_stencil_format(fmt);
+     if (isDepthStencil) {
+         if (mips > 1 || is3D) return MTLSizeAndAlign{ 0, 4096u };
++        if (slices == 1 && nm_v2_heap_depth_wants_ubwc(fmt, nm_v2_device_chip_id(self))) {
++            NmA740Ubwc4Layout ubwc{};
++            if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
++                                             (uint32_t)sampleCount, 1u, 1u, &ubwc) == NM_EMIT_OK) {
++                return MTLSizeAndAlign{ (NSUInteger)ubwc.total_bo_bytes, 4096u };
++            }
++        }
+         NmA740Tiled63Layout tiled{};
+         if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                            (uint32_t)sampleCount, (uint32_t)slices, &tiled) == NM_EMIT_OK) {
+@@ -33071,7 +33316,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+         }
+         return MTLSizeAndAlign{ 0, 4096u };
+     }
+-    const uint16_t heapColorLayout = nm_v2_heap_color_layout_for_desc(desc, fmt, sampleCount, mips, is3D, slices);
++    const uint16_t heapColorLayout = nm_v2_heap_color_layout_for_desc(
++        desc, fmt, sampleCount, mips, is3D, slices, nm_v2_device_chip_id(self));
+     if (heapColorLayout == NM_LAYOUT_UBWC_4) {
+         NmA740Ubwc4Layout ubwc{};
+         if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+@@ -36981,7 +37227,10 @@ static void nm_v2_fill_base_limits(id device);
+ // macOS 27 selectors that clients call without checking respondsToSelector: first (SecurityAgent's
+ // AvatarKit / VFX), and `_MTLDeviceFeatureQueries` answers that the generic Mac2 feature profile
+ // gets wrong for this driver.
+-- (BOOL)depth24Stencil8PixelFormatSupported { return NO; }
++- (BOOL)depth24Stencil8PixelFormatSupported {
++    NMV2DeviceState *st = nm_v2_state(self);
++    return nm_v2_a840_d24s8_enabled(st ? st->_devInfo.chip_id : 0u);
++}
+ // sampleTimestamps:gpuTimestamp: reports nanoseconds.
+ - (uint64_t)queryTimestampFrequency { return 1000000000ULL; }
+ - (NSUInteger)maxArgumentBufferSamplerCount { return nm_v2_device_is_gen8(self) ? 0u : 2048u; }
+diff --git a/rust/metal-plan/src/layout.rs b/rust/metal-plan/src/layout.rs
+index aac2635..871deed 100644
+--- a/rust/metal-plan/src/layout.rs
++++ b/rust/metal-plan/src/layout.rs
+@@ -141,6 +141,8 @@ const fn base_cpp_ubwc(pixel_format: u16) -> u32 {
+         || pixel_format == PixelFormat::Rgb10A2Unorm as u16
+         || pixel_format == PixelFormat::Rgb10A2Uint as u16
+         || pixel_format == PixelFormat::Bgr10A2Unorm as u16
++        || pixel_format == PixelFormat::Bgr10XrUnorm as u16
++        || pixel_format == PixelFormat::Bgr10XrSrgb as u16
+         || pixel_format == PixelFormat::Rg11B10Float as u16
+         || pixel_format == PixelFormat::Depth32Float as u16
+     {
+@@ -362,9 +364,13 @@ const fn base_cpp_tiled63(pixel_format: u16) -> u32 {
+         || pixel_format == PixelFormat::Rgb10A2Unorm as u16
+         || pixel_format == PixelFormat::Rgb10A2Uint as u16
+         || pixel_format == PixelFormat::Bgr10A2Unorm as u16
++        || pixel_format == PixelFormat::Bgr10XrUnorm as u16
++        || pixel_format == PixelFormat::Bgr10XrSrgb as u16
+         || pixel_format == PixelFormat::Rg11B10Float as u16
+         || pixel_format == PixelFormat::Rgb9E5Float as u16
+         || pixel_format == PixelFormat::Depth32Float as u16
++        || pixel_format == PixelFormat::Depth24Stencil8 as u16
++        || pixel_format == PixelFormat::X24S8Uint as u16
+         || pixel_format == PixelFormat::Depth32FloatStencil8 as u16
+     {
+         4
+@@ -677,6 +683,8 @@ pub const fn blit_can_resolve(pixel_format: u16) -> bool {
+         || pixel_format == PixelFormat::Bgra8UnormSrgb as u16
+         || pixel_format == PixelFormat::Rgb10A2Unorm as u16
+         || pixel_format == PixelFormat::Bgr10A2Unorm as u16
++        || pixel_format == PixelFormat::Bgr10XrUnorm as u16
++        || pixel_format == PixelFormat::Bgr10XrSrgb as u16
+ }
+ 
+ /// Exact mirror of `cpp/pm4-a740/src/gmem_a740.cpp::attachment_safe_for_fast_gmem_resolve`
+@@ -1269,7 +1277,11 @@ pub const fn bytes_per_pixel(pixel_format: u16) -> u32 {
+         || pixel_format == PixelFormat::Rg11B10Float as u16
+         || pixel_format == PixelFormat::Rgb9E5Float as u16
+         || pixel_format == PixelFormat::Bgr10A2Unorm as u16
++        || pixel_format == PixelFormat::Bgr10XrUnorm as u16
++        || pixel_format == PixelFormat::Bgr10XrSrgb as u16
+         || pixel_format == PixelFormat::Depth32Float as u16
++        || pixel_format == PixelFormat::Depth24Stencil8 as u16
++        || pixel_format == PixelFormat::X24S8Uint as u16
+     {
+         4
+     } else {
+@@ -1279,13 +1291,111 @@ pub const fn bytes_per_pixel(pixel_format: u16) -> u32 {
+     }
+ }
+ 
++/// ASTC block dims by block size (all 14 sizes x LDR/sRGB/HDR share dims; Mesa
++/// fd6_format_table.c ASTC_4x4..ASTC_12x12 rows). Returns (0, 0) for non-ASTC formats.
++const fn astc_block_dims(pixel_format: u16) -> (u32, u32) {
++    if pixel_format == PixelFormat::Astc4x4Srgb as u16
++        || pixel_format == PixelFormat::Astc4x4Ldr as u16
++        || pixel_format == PixelFormat::Astc4x4Hdr as u16
++    {
++        (4, 4)
++    } else if pixel_format == PixelFormat::Astc5x4Srgb as u16
++        || pixel_format == PixelFormat::Astc5x4Ldr as u16
++        || pixel_format == PixelFormat::Astc5x4Hdr as u16
++    {
++        (5, 4)
++    } else if pixel_format == PixelFormat::Astc5x5Srgb as u16
++        || pixel_format == PixelFormat::Astc5x5Ldr as u16
++        || pixel_format == PixelFormat::Astc5x5Hdr as u16
++    {
++        (5, 5)
++    } else if pixel_format == PixelFormat::Astc6x5Srgb as u16
++        || pixel_format == PixelFormat::Astc6x5Ldr as u16
++        || pixel_format == PixelFormat::Astc6x5Hdr as u16
++    {
++        (6, 5)
++    } else if pixel_format == PixelFormat::Astc6x6Srgb as u16
++        || pixel_format == PixelFormat::Astc6x6Ldr as u16
++        || pixel_format == PixelFormat::Astc6x6Hdr as u16
++    {
++        (6, 6)
++    } else if pixel_format == PixelFormat::Astc8x5Srgb as u16
++        || pixel_format == PixelFormat::Astc8x5Ldr as u16
++        || pixel_format == PixelFormat::Astc8x5Hdr as u16
++    {
++        (8, 5)
++    } else if pixel_format == PixelFormat::Astc8x6Srgb as u16
++        || pixel_format == PixelFormat::Astc8x6Ldr as u16
++        || pixel_format == PixelFormat::Astc8x6Hdr as u16
++    {
++        (8, 6)
++    } else if pixel_format == PixelFormat::Astc8x8Srgb as u16
++        || pixel_format == PixelFormat::Astc8x8Ldr as u16
++        || pixel_format == PixelFormat::Astc8x8Hdr as u16
++    {
++        (8, 8)
++    } else if pixel_format == PixelFormat::Astc10x5Srgb as u16
++        || pixel_format == PixelFormat::Astc10x5Ldr as u16
++        || pixel_format == PixelFormat::Astc10x5Hdr as u16
++    {
++        (10, 5)
++    } else if pixel_format == PixelFormat::Astc10x6Srgb as u16
++        || pixel_format == PixelFormat::Astc10x6Ldr as u16
++        || pixel_format == PixelFormat::Astc10x6Hdr as u16
++    {
++        (10, 6)
++    } else if pixel_format == PixelFormat::Astc10x8Srgb as u16
++        || pixel_format == PixelFormat::Astc10x8Ldr as u16
++        || pixel_format == PixelFormat::Astc10x8Hdr as u16
++    {
++        (10, 8)
++    } else if pixel_format == PixelFormat::Astc10x10Srgb as u16
++        || pixel_format == PixelFormat::Astc10x10Ldr as u16
++        || pixel_format == PixelFormat::Astc10x10Hdr as u16
++    {
++        (10, 10)
++    } else if pixel_format == PixelFormat::Astc12x10Srgb as u16
++        || pixel_format == PixelFormat::Astc12x10Ldr as u16
++        || pixel_format == PixelFormat::Astc12x10Hdr as u16
++    {
++        (12, 10)
++    } else if pixel_format == PixelFormat::Astc12x12Srgb as u16
++        || pixel_format == PixelFormat::Astc12x12Ldr as u16
++        || pixel_format == PixelFormat::Astc12x12Hdr as u16
++    {
++        (12, 12)
++    } else {
++        (0, 0)
++    }
++}
++
+ /// Returns `(block_width, block_height, bytes_per_block)` for any known single-plane `PixelFormat`.
+ /// - Uncompressed formats: `(1, 1, bytes_per_pixel(fmt))`
+ /// - `BC1` / `BC4`: `(4, 4, 8)`
+ /// - `BC2` / `BC3` / `BC5` / `BC6H` / `BC7`: `(4, 4, 16)`
+ /// - `None`, multi-plane YCbCr, or unknown formats: `(0, 0, 0)`.
+ pub const fn format_block_info(pixel_format: u16) -> (u32, u32, u32) {
+-    if pixel_format == PixelFormat::Bc1Rgba as u16
++    // ETC2 / EAC (4x4 blocks; Mesa fd6_format_table.c ETC2 rows): 8 B for ETC2_RGB8(RGB8A1)/EAC_R11,
++    // 16 B for EAC_RG11/EAC_RGBA8.
++    if pixel_format == PixelFormat::EacR11Unorm as u16
++        || pixel_format == PixelFormat::EacR11Snorm as u16
++        || pixel_format == PixelFormat::Etc2Rgb8 as u16
++        || pixel_format == PixelFormat::Etc2Rgb8Srgb as u16
++        || pixel_format == PixelFormat::Etc2Rgb8a1 as u16
++        || pixel_format == PixelFormat::Etc2Rgb8a1Srgb as u16
++    {
++        (4, 4, 8)
++    } else if pixel_format == PixelFormat::EacRg11Unorm as u16
++        || pixel_format == PixelFormat::EacRg11Snorm as u16
++        || pixel_format == PixelFormat::EacRgba8 as u16
++        || pixel_format == PixelFormat::EacRgba8Srgb as u16
++    {
++        (4, 4, 16)
++    } else if astc_block_dims(pixel_format).0 > 0 {
++        // ASTC: every block size is one 16-byte block (Mesa fd6_format_table.c ASTC rows).
++        let (bw, bh) = astc_block_dims(pixel_format);
++        (bw, bh, 16)
++    } else if pixel_format == PixelFormat::Bc1Rgba as u16
+         || pixel_format == PixelFormat::Bc1RgbaSrgb as u16
+         || pixel_format == PixelFormat::Bc4RUnorm as u16
+         || pixel_format == PixelFormat::Bc4RSnorm as u16
+@@ -1431,6 +1541,8 @@ pub fn validate_present_drawable_target(desc: &NmResourceDescriptor) -> Result<(
+         || desc.pixel_format == PixelFormat::Rgba8UnormSrgb as u16
+         || desc.pixel_format == PixelFormat::Rgb10A2Unorm as u16
+         || desc.pixel_format == PixelFormat::Bgr10A2Unorm as u16
++        || desc.pixel_format == PixelFormat::Bgr10XrUnorm as u16
++        || desc.pixel_format == PixelFormat::Bgr10XrSrgb as u16
+         || desc.pixel_format == PixelFormat::Rgba16Float as u16;
+     if !valid_fmt {
+         return Err("unsupported present drawable pixel format");
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 68f71ec..ddaecac 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -9250,11 +9250,64 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
+         151 => PixelFormat::Bc6hRgbUfloat as u16,       // MTLPixelFormatBC6H_RGBUfloat
+         152 => PixelFormat::Bc7RgbaUnorm as u16,        // MTLPixelFormatBC7_RGBAUnorm
+         153 => PixelFormat::Bc7RgbaUnormSrgb as u16,    // MTLPixelFormatBC7_RGBAUnorm_sRGB
++        170 => PixelFormat::EacR11Unorm as u16, // MTLPixelFormatEAC_R11Unorm
++        172 => PixelFormat::EacR11Snorm as u16, // MTLPixelFormatEAC_R11Snorm
++        174 => PixelFormat::EacRg11Unorm as u16, // MTLPixelFormatEAC_RG11Unorm
++        176 => PixelFormat::EacRg11Snorm as u16, // MTLPixelFormatEAC_RG11Snorm
++        178 => PixelFormat::EacRgba8 as u16, // MTLPixelFormatEAC_RGBA8
++        179 => PixelFormat::EacRgba8Srgb as u16, // MTLPixelFormatEAC_RGBA8_sRGB
++        180 => PixelFormat::Etc2Rgb8 as u16, // MTLPixelFormatETC2_RGB8
++        181 => PixelFormat::Etc2Rgb8Srgb as u16, // MTLPixelFormatETC2_RGB8_sRGB
++        182 => PixelFormat::Etc2Rgb8a1 as u16, // MTLPixelFormatETC2_RGB8A1
++        183 => PixelFormat::Etc2Rgb8a1Srgb as u16, // MTLPixelFormatETC2_RGB8A1_sRGB
++        186 => PixelFormat::Astc4x4Srgb as u16, // MTLPixelFormatASTC_4x4_sRGB
++        187 => PixelFormat::Astc5x4Srgb as u16, // MTLPixelFormatASTC_5x4_sRGB
++        188 => PixelFormat::Astc5x5Srgb as u16, // MTLPixelFormatASTC_5x5_sRGB
++        189 => PixelFormat::Astc6x5Srgb as u16, // MTLPixelFormatASTC_6x5_sRGB
++        190 => PixelFormat::Astc6x6Srgb as u16, // MTLPixelFormatASTC_6x6_sRGB
++        192 => PixelFormat::Astc8x5Srgb as u16, // MTLPixelFormatASTC_8x5_sRGB
++        193 => PixelFormat::Astc8x6Srgb as u16, // MTLPixelFormatASTC_8x6_sRGB
++        194 => PixelFormat::Astc8x8Srgb as u16, // MTLPixelFormatASTC_8x8_sRGB
++        195 => PixelFormat::Astc10x5Srgb as u16, // MTLPixelFormatASTC_10x5_sRGB
++        196 => PixelFormat::Astc10x6Srgb as u16, // MTLPixelFormatASTC_10x6_sRGB
++        197 => PixelFormat::Astc10x8Srgb as u16, // MTLPixelFormatASTC_10x8_sRGB
++        198 => PixelFormat::Astc10x10Srgb as u16, // MTLPixelFormatASTC_10x10_sRGB
++        199 => PixelFormat::Astc12x10Srgb as u16, // MTLPixelFormatASTC_12x10_sRGB
++        200 => PixelFormat::Astc12x12Srgb as u16, // MTLPixelFormatASTC_12x12_sRGB
++        204 => PixelFormat::Astc4x4Ldr as u16, // MTLPixelFormatASTC_4x4_LDR
++        205 => PixelFormat::Astc5x4Ldr as u16, // MTLPixelFormatASTC_5x4_LDR
++        206 => PixelFormat::Astc5x5Ldr as u16, // MTLPixelFormatASTC_5x5_LDR
++        207 => PixelFormat::Astc6x5Ldr as u16, // MTLPixelFormatASTC_6x5_LDR
++        208 => PixelFormat::Astc6x6Ldr as u16, // MTLPixelFormatASTC_6x6_LDR
++        210 => PixelFormat::Astc8x5Ldr as u16, // MTLPixelFormatASTC_8x5_LDR
++        211 => PixelFormat::Astc8x6Ldr as u16, // MTLPixelFormatASTC_8x6_LDR
++        212 => PixelFormat::Astc8x8Ldr as u16, // MTLPixelFormatASTC_8x8_LDR
++        213 => PixelFormat::Astc10x5Ldr as u16, // MTLPixelFormatASTC_10x5_LDR
++        214 => PixelFormat::Astc10x6Ldr as u16, // MTLPixelFormatASTC_10x6_LDR
++        215 => PixelFormat::Astc10x8Ldr as u16, // MTLPixelFormatASTC_10x8_LDR
++        216 => PixelFormat::Astc10x10Ldr as u16, // MTLPixelFormatASTC_10x10_LDR
++        217 => PixelFormat::Astc12x10Ldr as u16, // MTLPixelFormatASTC_12x10_LDR
++        218 => PixelFormat::Astc12x12Ldr as u16, // MTLPixelFormatASTC_12x12_LDR
++        222 => PixelFormat::Astc4x4Hdr as u16, // MTLPixelFormatASTC_4x4_HDR
++        223 => PixelFormat::Astc5x4Hdr as u16, // MTLPixelFormatASTC_5x4_HDR
++        224 => PixelFormat::Astc5x5Hdr as u16, // MTLPixelFormatASTC_5x5_HDR
++        225 => PixelFormat::Astc6x5Hdr as u16, // MTLPixelFormatASTC_6x5_HDR
++        226 => PixelFormat::Astc6x6Hdr as u16, // MTLPixelFormatASTC_6x6_HDR
++        228 => PixelFormat::Astc8x5Hdr as u16, // MTLPixelFormatASTC_8x5_HDR
++        229 => PixelFormat::Astc8x6Hdr as u16, // MTLPixelFormatASTC_8x6_HDR
++        230 => PixelFormat::Astc8x8Hdr as u16, // MTLPixelFormatASTC_8x8_HDR
++        231 => PixelFormat::Astc10x5Hdr as u16, // MTLPixelFormatASTC_10x5_HDR
++        232 => PixelFormat::Astc10x6Hdr as u16, // MTLPixelFormatASTC_10x6_HDR
++        233 => PixelFormat::Astc10x8Hdr as u16, // MTLPixelFormatASTC_10x8_HDR
++        234 => PixelFormat::Astc10x10Hdr as u16, // MTLPixelFormatASTC_10x10_HDR
++        235 => PixelFormat::Astc12x10Hdr as u16, // MTLPixelFormatASTC_12x10_HDR
++        236 => PixelFormat::Astc12x12Hdr as u16, // MTLPixelFormatASTC_12x12_HDR
+         240 => PixelFormat::Gbgr422 as u16,             // MTLPixelFormatGBGR422 ('yuvs' / YUYV)
+         241 => PixelFormat::Bgrg422 as u16,             // MTLPixelFormatBGRG422 ('2vuy' / UYVY)
+         250 => PixelFormat::Depth16Unorm as u16,        // MTLPixelFormatDepth16Unorm
+         252 => PixelFormat::Depth32Float as u16,        // MTLPixelFormatDepth32Float
+         253 => PixelFormat::Stencil8 as u16,            // MTLPixelFormatStencil8
++        255 => PixelFormat::Depth24Stencil8 as u16,     // MTLPixelFormatDepth24Unorm_Stencil8
+         260 => PixelFormat::Depth32FloatStencil8 as u16,// MTLPixelFormatDepth32Float_Stencil8
+         // Apple internal 4-channel padded GLES RGB formats (AppleMetalGLRenderer maps GL_RGB*
+         // to 300..304 / 313..315 / 323..325 with RGBA storage and {R,G,B,1} view swizzles).
+@@ -9269,6 +9322,9 @@ pub extern "C" fn nm_v2_map_mtl_pixel_format(mtl_fmt: u64) -> u16 {
+         323 => PixelFormat::Rgba32Uint as u16,          // MTLPixelFormatRGB32Uint
+         324 => PixelFormat::Rgba32Sint as u16,          // MTLPixelFormatRGB32Sint
+         325 => PixelFormat::Rgba32Float as u16,         // MTLPixelFormatRGB32Float
++        554 => PixelFormat::Bgr10XrUnorm as u16,       // MTLPixelFormatBGR10_XR
++        555 => PixelFormat::Bgr10XrSrgb as u16,        // MTLPixelFormatBGR10_XR_sRGB
++        // 552/553 (BGRA10_XR{,_sRGB}): no Turnip fd6 format (64-bit 10-bit), intentionally unmapped.
+         _ => PixelFormat::None as u16,
+     }
+ }
+diff --git a/schema/include/native_metal/resource_contract.h b/schema/include/native_metal/resource_contract.h
+index c0d9725..f6a1537 100644
+--- a/schema/include/native_metal/resource_contract.h
++++ b/schema/include/native_metal/resource_contract.h
+@@ -187,15 +187,71 @@ enum NmPixelFormat {
+     NM_FMT_BC6H_RGB_UFLOAT        = 151,
+     NM_FMT_BC7_RGBA_UNORM         = 152,
+     NM_FMT_BC7_RGBA_UNORM_SRGB    = 153,
++    NM_FMT_EAC_R11_UNORM          = 170,
++    NM_FMT_EAC_R11_SNORM          = 172,
++    NM_FMT_EAC_RG11_UNORM         = 174,
++    NM_FMT_EAC_RG11_SNORM         = 176,
++    NM_FMT_EAC_RGBA8              = 178,
++    NM_FMT_EAC_RGBA8_SRGB         = 179,
++    NM_FMT_ETC2_RGB8              = 180,
++    NM_FMT_ETC2_RGB8_SRGB         = 181,
++    NM_FMT_ETC2_RGB8A1            = 182,
++    NM_FMT_ETC2_RGB8A1_SRGB       = 183,
++    NM_FMT_ASTC_4x4_SRGB          = 186,
++    NM_FMT_ASTC_5x4_SRGB          = 187,
++    NM_FMT_ASTC_5x5_SRGB          = 188,
++    NM_FMT_ASTC_6x5_SRGB          = 189,
++    NM_FMT_ASTC_6x6_SRGB          = 190,
++    NM_FMT_ASTC_8x5_SRGB          = 192,
++    NM_FMT_ASTC_8x6_SRGB          = 193,
++    NM_FMT_ASTC_8x8_SRGB          = 194,
++    NM_FMT_ASTC_10x5_SRGB         = 195,
++    NM_FMT_ASTC_10x6_SRGB         = 196,
++    NM_FMT_ASTC_10x8_SRGB         = 197,
++    NM_FMT_ASTC_10x10_SRGB        = 198,
++    NM_FMT_ASTC_12x10_SRGB        = 199,
++    NM_FMT_ASTC_12x12_SRGB        = 200,
++    NM_FMT_ASTC_4x4_LDR           = 204,
++    NM_FMT_ASTC_5x4_LDR           = 205,
++    NM_FMT_ASTC_5x5_LDR           = 206,
++    NM_FMT_ASTC_6x5_LDR           = 207,
++    NM_FMT_ASTC_6x6_LDR           = 208,
++    NM_FMT_ASTC_8x5_LDR           = 210,
++    NM_FMT_ASTC_8x6_LDR           = 211,
++    NM_FMT_ASTC_8x8_LDR           = 212,
++    NM_FMT_ASTC_10x5_LDR          = 213,
++    NM_FMT_ASTC_10x6_LDR          = 214,
++    NM_FMT_ASTC_10x8_LDR          = 215,
++    NM_FMT_ASTC_10x10_LDR         = 216,
++    NM_FMT_ASTC_12x10_LDR         = 217,
++    NM_FMT_ASTC_12x12_LDR         = 218,
++    NM_FMT_ASTC_4x4_HDR           = 222,
++    NM_FMT_ASTC_5x4_HDR           = 223,
++    NM_FMT_ASTC_5x5_HDR           = 224,
++    NM_FMT_ASTC_6x5_HDR           = 225,
++    NM_FMT_ASTC_6x6_HDR           = 226,
++    NM_FMT_ASTC_8x5_HDR           = 228,
++    NM_FMT_ASTC_8x6_HDR           = 229,
++    NM_FMT_ASTC_8x8_HDR           = 230,
++    NM_FMT_ASTC_10x5_HDR          = 231,
++    NM_FMT_ASTC_10x6_HDR          = 232,
++    NM_FMT_ASTC_10x8_HDR          = 233,
++    NM_FMT_ASTC_10x10_HDR         = 234,
++    NM_FMT_ASTC_12x10_HDR         = 235,
++    NM_FMT_ASTC_12x12_HDR         = 236,
+     NM_FMT_GBGR422                = 240,
+     NM_FMT_BGRG422                = 241,
+     NM_FMT_DEPTH16_UNORM          = 250,
+     NM_FMT_DEPTH32_FLOAT          = 252,
+     NM_FMT_STENCIL8               = 253,
++    NM_FMT_DEPTH24_STENCIL8       = 255,
+     NM_FMT_DEPTH32_FLOAT_STENCIL8 = 260,
++    NM_FMT_X24S8_UINT             = 262,
+     NM_FMT_YCBCR_420V             = 500,
+     NM_FMT_YCBCR_420F             = 501,
+     NM_FMT_YCBCR_P010             = 502,
++    NM_FMT_BGR10_XR_UNORM         = 554,
++    NM_FMT_BGR10_XR_SRGB          = 555,
+ };
+ 
+ typedef struct NmResourceToken {
+diff --git a/schema/resource_contract.schema b/schema/resource_contract.schema
+index d5cebb1..df2cd00 100644
+--- a/schema/resource_contract.schema
++++ b/schema/resource_contract.schema
+@@ -150,13 +150,69 @@
+         "BC6H_RGB_UFLOAT": 151,
+         "BC7_RGBA_UNORM": 152,
+         "BC7_RGBA_UNORM_SRGB": 153,
++        "EAC_R11_UNORM": 170,
++        "EAC_R11_SNORM": 172,
++        "EAC_RG11_UNORM": 174,
++        "EAC_RG11_SNORM": 176,
++        "EAC_RGBA8": 178,
++        "EAC_RGBA8_SRGB": 179,
++        "ETC2_RGB8": 180,
++        "ETC2_RGB8_SRGB": 181,
++        "ETC2_RGB8A1": 182,
++        "ETC2_RGB8A1_SRGB": 183,
++        "ASTC_4x4_SRGB": 186,
++        "ASTC_5x4_SRGB": 187,
++        "ASTC_5x5_SRGB": 188,
++        "ASTC_6x5_SRGB": 189,
++        "ASTC_6x6_SRGB": 190,
++        "ASTC_8x5_SRGB": 192,
++        "ASTC_8x6_SRGB": 193,
++        "ASTC_8x8_SRGB": 194,
++        "ASTC_10x5_SRGB": 195,
++        "ASTC_10x6_SRGB": 196,
++        "ASTC_10x8_SRGB": 197,
++        "ASTC_10x10_SRGB": 198,
++        "ASTC_12x10_SRGB": 199,
++        "ASTC_12x12_SRGB": 200,
++        "ASTC_4x4_LDR": 204,
++        "ASTC_5x4_LDR": 205,
++        "ASTC_5x5_LDR": 206,
++        "ASTC_6x5_LDR": 207,
++        "ASTC_6x6_LDR": 208,
++        "ASTC_8x5_LDR": 210,
++        "ASTC_8x6_LDR": 211,
++        "ASTC_8x8_LDR": 212,
++        "ASTC_10x5_LDR": 213,
++        "ASTC_10x6_LDR": 214,
++        "ASTC_10x8_LDR": 215,
++        "ASTC_10x10_LDR": 216,
++        "ASTC_12x10_LDR": 217,
++        "ASTC_12x12_LDR": 218,
++        "ASTC_4x4_HDR": 222,
++        "ASTC_5x4_HDR": 223,
++        "ASTC_5x5_HDR": 224,
++        "ASTC_6x5_HDR": 225,
++        "ASTC_6x6_HDR": 226,
++        "ASTC_8x5_HDR": 228,
++        "ASTC_8x6_HDR": 229,
++        "ASTC_8x8_HDR": 230,
++        "ASTC_10x5_HDR": 231,
++        "ASTC_10x6_HDR": 232,
++        "ASTC_10x8_HDR": 233,
++        "ASTC_10x10_HDR": 234,
++        "ASTC_12x10_HDR": 235,
++        "ASTC_12x12_HDR": 236,
+         "DEPTH16_UNORM": 250,
+         "DEPTH32_FLOAT": 252,
+         "STENCIL8": 253,
++        "DEPTH24_STENCIL8": 255,
+         "DEPTH32_FLOAT_STENCIL8": 260,
++        "X24S8_UINT": 262,
+         "YCBCR_420V": 500,
+         "YCBCR_420F": 501,
+-        "YCBCR_P010": 502
++        "YCBCR_P010": 502,
++        "BGR10_XR_UNORM": 554,
++        "BGR10_XR_SRGB": 555
+       }
+     }
+   },
+diff --git a/schema/rust/src/resource.rs b/schema/rust/src/resource.rs
+index c446e3c..2b745ce 100644
+--- a/schema/rust/src/resource.rs
++++ b/schema/rust/src/resource.rs
+@@ -216,15 +216,71 @@ pub enum PixelFormat {
+     Bc6hRgbUfloat = 151,
+     Bc7RgbaUnorm = 152,
+     Bc7RgbaUnormSrgb = 153,
++    EacR11Unorm = 170,
++    EacR11Snorm = 172,
++    EacRg11Unorm = 174,
++    EacRg11Snorm = 176,
++    EacRgba8 = 178,
++    EacRgba8Srgb = 179,
++    Etc2Rgb8 = 180,
++    Etc2Rgb8Srgb = 181,
++    Etc2Rgb8a1 = 182,
++    Etc2Rgb8a1Srgb = 183,
++    Astc4x4Srgb = 186,
++    Astc5x4Srgb = 187,
++    Astc5x5Srgb = 188,
++    Astc6x5Srgb = 189,
++    Astc6x6Srgb = 190,
++    Astc8x5Srgb = 192,
++    Astc8x6Srgb = 193,
++    Astc8x8Srgb = 194,
++    Astc10x5Srgb = 195,
++    Astc10x6Srgb = 196,
++    Astc10x8Srgb = 197,
++    Astc10x10Srgb = 198,
++    Astc12x10Srgb = 199,
++    Astc12x12Srgb = 200,
++    Astc4x4Ldr = 204,
++    Astc5x4Ldr = 205,
++    Astc5x5Ldr = 206,
++    Astc6x5Ldr = 207,
++    Astc6x6Ldr = 208,
++    Astc8x5Ldr = 210,
++    Astc8x6Ldr = 211,
++    Astc8x8Ldr = 212,
++    Astc10x5Ldr = 213,
++    Astc10x6Ldr = 214,
++    Astc10x8Ldr = 215,
++    Astc10x10Ldr = 216,
++    Astc12x10Ldr = 217,
++    Astc12x12Ldr = 218,
++    Astc4x4Hdr = 222,
++    Astc5x4Hdr = 223,
++    Astc5x5Hdr = 224,
++    Astc6x5Hdr = 225,
++    Astc6x6Hdr = 226,
++    Astc8x5Hdr = 228,
++    Astc8x6Hdr = 229,
++    Astc8x8Hdr = 230,
++    Astc10x5Hdr = 231,
++    Astc10x6Hdr = 232,
++    Astc10x8Hdr = 233,
++    Astc10x10Hdr = 234,
++    Astc12x10Hdr = 235,
++    Astc12x12Hdr = 236,
+     Gbgr422 = 240,
+     Bgrg422 = 241,
+     Depth16Unorm = 250,
+     Depth32Float = 252,
+     Stencil8 = 253,
++    Depth24Stencil8 = 255,
+     Depth32FloatStencil8 = 260,
++    X24S8Uint = 262,
+     YCbCr420v = 500,
+     YCbCr420f = 501,
+     YCbCrP010 = 502,
++    Bgr10XrUnorm = 554,
++    Bgr10XrSrgb = 555,
+ }
+ 
+ #[repr(C)]
+diff --git a/schema/tests/schema_layout_test.cpp b/schema/tests/schema_layout_test.cpp
+index 559cf77..9583e8a 100644
+--- a/schema/tests/schema_layout_test.cpp
++++ b/schema/tests/schema_layout_test.cpp
+@@ -262,6 +262,15 @@ static void test_abi_v1_1_3d_layouts() {
+     static_assert(NM_FMT_BC6H_RGB_UFLOAT == 151, "NM_FMT_BC6H_RGB_UFLOAT == 151");
+     static_assert(NM_FMT_BC7_RGBA_UNORM == 152, "NM_FMT_BC7_RGBA_UNORM == 152");
+     static_assert(NM_FMT_BC7_RGBA_UNORM_SRGB == 153, "NM_FMT_BC7_RGBA_UNORM_SRGB == 153");
++    static_assert(NM_FMT_EAC_R11_UNORM == 170, "NM_FMT_EAC_R11_UNORM == 170");
++    static_assert(NM_FMT_ETC2_RGB8_SRGB == 181, "NM_FMT_ETC2_RGB8_SRGB == 181");
++    static_assert(NM_FMT_ASTC_4x4_SRGB == 186, "NM_FMT_ASTC_4x4_SRGB == 186");
++    static_assert(NM_FMT_ASTC_12x12_LDR == 218, "NM_FMT_ASTC_12x12_LDR == 218");
++    static_assert(NM_FMT_ASTC_12x12_HDR == 236, "NM_FMT_ASTC_12x12_HDR == 236");
++    static_assert(NM_FMT_DEPTH24_STENCIL8 == 255, "NM_FMT_DEPTH24_STENCIL8 == 255");
++    static_assert(NM_FMT_X24S8_UINT == 262, "NM_FMT_X24S8_UINT == 262");
++    static_assert(NM_FMT_BGR10_XR_UNORM == 554, "NM_FMT_BGR10_XR_UNORM == 554");
++    static_assert(NM_FMT_BGR10_XR_SRGB == 555, "NM_FMT_BGR10_XR_SRGB == 555");
+ 
+     // Verify backward compatibility with ABI v1.0 batches (abi_minor = 0 <= 1)
+     auto v10 = build_valid_batch(7);
+-- 
+2.43.0
+
