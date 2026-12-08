@@ -1,0 +1,224 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 17:05:13 +0200
+Subject: [PATCH 49/49] objc: gen8 keeps every device answer upstream bd92010
+ changed (iceland NMUP7)
+
+Upstream bd92010 (breezecz, pull request 69) changed these device answers on every chip (a
+method-by-method diff of NMV2DeviceMethods, f884d7e against e6fc480; its message mentions none):
+
+  argumentBuffersSupport                       Tier1 -> Tier2
+  supportsArgumentBuffers, ...Tier2            NO -> YES
+  maxArgumentBufferSamplerCount                0 -> 2048
+  areBarycentricCoordsSupported,
+  supportsShaderBarycentricCoordinates         NO -> YES
+  supportsFamily:MTLGPUFamilyMetal3            NO (opt-in) -> YES (opt-out)
+  recommendedMaxWorkingSetSize, > 9 GiB host   phys/4 up to 2 GiB -> phys/2 up to 5.5 GiB
+  supportsExtendedXR10Formats,
+  supportsExtendedYUVFormats                   new methods answering YES (f884d7e: the superclass)
+
+Upstream's own runtime test still expects the old answers for the ones it checks (capability
+answers, test_r4: Metal3 NO, working set <= 2 GiB), so it fails at e6fc480 (CI runs 48076609727
+and 48092352359).
+
+None of these is backed on the A840:
+- air-to-nir has no lowering for the barycentric-coordinate fragment input, on any chip.
+- The Tier-2 argument-buffer path (NM_AIR_FLAG_TIER2_ARGBUF, tier-2 texture / sampler heaps on
+  bindless sets 2 and 3) was opt-in (NATIVE_METAL_TIER2_ARGBUF=1) and has not run on the A840.
+  argumentBuffersSupport == Tier2 also turns that compile flag on.
+- Metal 3 implies both of these and mesh shaders, and supportsMeshShaders is NO.
+- The XR10 formats got a size entry but no hardware format (nm_v2_map_mtl_pixel_format), and no
+  YUV format was added.
+- The working-set figure is upstream's for its 16 GB OPD2404.
+
+On gen8 (nm_chip_is_gen8: A830 / A840) every one of them answers as f884d7e did. For the two new
+getters that means the device class's superclass answers. Other chips keep upstream's answers.
+The per-process switches stay: NATIVE_METAL_TIER2_ARGBUF=1, NM_V2_ENABLE_METAL3_FAMILY=1 and
+NATIVE_METAL_WORKING_SET_MB. The runtime test checks per chip: the A840 mock expects the f884d7e
+answers, the A740 mock expects bd92010's.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../NativeAdrenoMetalV2.mm                    | 58 ++++++++++++++++---
+ .../tests/nmv2_objc_runtime_test.mm           | 27 ++++++---
+ 2 files changed, 69 insertions(+), 16 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index af8c668..78b5963 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -30661,6 +30661,29 @@ static inline Class nm_v2_device_superclass(void) {
+     return devCls ? class_getSuperclass(devCls) : Nil;
+ }
+ 
++// iceland NMUP7 (0051): on gen8 (A830 / A840) every device answer upstream bd92010 changed keeps its f884d7e
++// value; other chips keep upstream's. bd92010 answers YES / Tier 2 / more for: argument buffers (Tier 2, 2048
++// samplers), shader barycentric coordinates, MTLGPUFamilyMetal3 (by default), extended XR10 and YUV formats,
++// and a 5.5 GiB working set on >9 GiB devices. None is backed on the A840: air-to-nir has no lowering for the
++// barycentric-coordinate fragment input; the Tier-2 argument-buffer path (NM_AIR_FLAG_TIER2_ARGBUF, tier-2
++// texture / sampler heaps on bindless sets 2 and 3) was opt-in (NATIVE_METAL_TIER2_ARGBUF=1) and has not run on
++// the A840, and argumentBuffersSupport also picks that compile flag; Metal 3 implies both and mesh shaders
++// (supportsMeshShaders is NO); the XR10 formats have a size entry but no hardware format
++// (nm_v2_map_mtl_pixel_format); no YUV format was added; the working-set figure is upstream's for its 16 GB
++// OPD2404. The per-process switches stay: NATIVE_METAL_TIER2_ARGBUF=1, NM_V2_ENABLE_METAL3_FAMILY=1,
++// NATIVE_METAL_WORKING_SET_MB.
++static inline BOOL nm_v2_device_is_gen8(id device) {
++    NMV2DeviceState *st = nm_v2_state(device);
++    return (st && nm_chip_is_gen8(st->_devInfo.chip_id) != 0) ? YES : NO;
++}
++// f884d7e had no method of its own for some getters; the device class's superclass answered them.
++static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
++    Class superCls = nm_v2_device_superclass();
++    if (!superCls || ![superCls instancesRespondToSelector:sel]) return NO;
++    struct objc_super sup = { device, superCls };
++    return ((BOOL (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, sel);
++}
++
+ @implementation NMV2DeviceMethods
+ 
+ - (BOOL)respondsToSelector:(SEL)selector {
+@@ -30884,10 +30907,12 @@ static inline Class nm_v2_device_superclass(void) {
+ - (NSUInteger)bufferRobustnessSupport { return 0; }
+ - (NSUInteger)sparseTexturesSupport { return 0; }
+ - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
+-- (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier2; }
++- (MTLArgumentBuffersTier)argumentBuffersSupport {
++    return nm_v2_device_is_gen8(self) ? MTLArgumentBuffersTier1 : MTLArgumentBuffersTier2;
++}
+ - (BOOL)areRasterOrderGroupsSupported { return NO; }
+-- (BOOL)areBarycentricCoordsSupported { return YES; }
+-- (BOOL)supportsShaderBarycentricCoordinates { return YES; }
++- (BOOL)areBarycentricCoordsSupported { return nm_v2_device_is_gen8(self) ? NO : YES; }
++- (BOOL)supportsShaderBarycentricCoordinates { return nm_v2_device_is_gen8(self) ? NO : YES; }
+ - (BOOL)supportsPullModelInterpolation { return NO; }
+ - (BOOL)supportsDynamicLibraries { return NO; }
+ - (BOOL)supportsRenderDynamicLibraries { return NO; }
+@@ -30933,8 +30958,12 @@ static inline Class nm_v2_device_superclass(void) {
+ - (BOOL)supportsTextureSwizzle { return YES; }
+ - (BOOL)supportsSRGBwrites { return YES; }
+ - (BOOL)supportsBGR10A2 { return YES; }
+-- (BOOL)supportsExtendedXR10Formats { return YES; }
+-- (BOOL)supportsExtendedYUVFormats { return YES; }
++- (BOOL)supportsExtendedXR10Formats {
++    return nm_v2_device_is_gen8(self) ? nm_v2_device_superclass_bool(self, _cmd) : YES;
++}
++- (BOOL)supportsExtendedYUVFormats {
++    return nm_v2_device_is_gen8(self) ? nm_v2_device_superclass_bool(self, _cmd) : YES;
++}
+ - (BOOL)supportsNonUniformThreadgroupSize { return YES; }
+ - (BOOL)supportsBaseVertexInstanceDrawing { return YES; }
+ - (BOOL)supportsIndirectDrawAndDispatch { return YES; }
+@@ -30952,8 +30981,8 @@ static inline Class nm_v2_device_superclass(void) {
+ - (BOOL)supportsViewportAndScissorArray { return YES; }
+ - (BOOL)supportsArrayOfTextures { return YES; }
+ - (BOOL)supportsArrayOfSamplers { return YES; }
+-- (BOOL)supportsArgumentBuffers { return YES; }
+-- (BOOL)supportsArgumentBuffersTier2 { return YES; }
++- (BOOL)supportsArgumentBuffers { return nm_v2_device_is_gen8(self) ? NO : YES; }
++- (BOOL)supportsArgumentBuffersTier2 { return nm_v2_device_is_gen8(self) ? NO : YES; }
+ - (BOOL)supportsNativeHardwareFP16 { return YES; }
+ - (BOOL)supportsSIMDGroup { return YES; }
+ - (BOOL)supportsSIMDShufflesAndBroadcast { return YES; }
+@@ -31053,6 +31082,11 @@ static inline Class nm_v2_device_superclass(void) {
+             defCap = phys / 4ULL;
+             const uint64_t appCap = 1536ULL * 1024ULL * 1024ULL;
+             if (defCap > appCap) defCap = appCap;
++        } else if (nm_v2_device_is_gen8(self)) {
++            // iceland NMUP7 (0051): gen8 keeps f884d7e's answer, phys / 4 up to 2 GiB.
++            defCap = phys / 4ULL;
++            const uint64_t appCap = 2048ULL * 1024ULL * 1024ULL;
++            if (defCap > appCap) defCap = appCap;
+         } else {
+             // OPD2404 / 16 GB tablet: match verified 5.5 GiB safe wired VRAM ceiling so AAA titles
+             // (e.g. CP2077) do not thrash texture streaming or evict active assets prematurely.
+@@ -31169,6 +31203,14 @@ static inline Class nm_v2_device_superclass(void) {
+         case MTLGPUFamilyMac2:
+             return YES;
+         case MTLGPUFamilyMetal3: {
++            if (nm_v2_device_is_gen8(self)) {
++                // iceland NMUP7 (0051): gen8 keeps f884d7e's answer, NO unless NM_V2_ENABLE_METAL3_FAMILY=1.
++                static const BOOL sGen8Metal3 = []() {
++                    const char *e = getenv("NM_V2_ENABLE_METAL3_FAMILY");
++                    return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
++                }();
++                return sGen8Metal3;
++            }
+             // OPD2404 / Adreno 750 verified baseline advertises Metal3 by default; allow opt-out via
+             // NM_V2_ENABLE_METAL3_FAMILY=0 or NM_V2_DISABLE_METAL3_FAMILY=1 for debugging.
+             static const BOOL sEnableMetal3 = []() {
+@@ -36909,7 +36951,7 @@ static void nm_v2_fill_base_limits(id device);
+ - (BOOL)depth24Stencil8PixelFormatSupported { return NO; }
+ // sampleTimestamps:gpuTimestamp: reports nanoseconds.
+ - (uint64_t)queryTimestampFrequency { return 1000000000ULL; }
+-- (NSUInteger)maxArgumentBufferSamplerCount { return 2048; }
++- (NSUInteger)maxArgumentBufferSamplerCount { return nm_v2_device_is_gen8(self) ? 0u : 2048u; }
+ // No FP-capability bits are claimed for any precision.
+ - (NSUInteger)singleFPConfig { return 0; }
+ - (NSUInteger)halfFPConfig { return 0; }
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 3b5b50f..2f5e9f4 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -321,9 +321,6 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
+         "supportsCMPIndirectCommandBuffers", "supportsRaytracing", "supportsMeshShaders", "supportsSparseTextures",
+         "supportsSparseHeaps", "supportsPlacementSparse", "supportsRasterOrderGroups",
+         "areProgrammableSamplePositionsSupported",
+-        "supportsArgumentBuffers",
+-        "areBarycentricCoordsSupported",
+-        "supportsShaderBarycentricCoordinates",
+     };
+     for (const char *name : unsupported) {
+         if (getBool(name)) {
+@@ -331,13 +328,25 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
+             ++failures;
+         }
+     }
++    // iceland NMUP7 (0051): upstream bd92010 (NativeMetal pull request 69) answers argument buffers Tier 2 and
++    // shader barycentric coordinates YES; gen8 (the A840 mock) keeps the f884d7e answers checked here before.
++    const bool gen8 = nmv2_mock_is_a840();
++    const char *const chipAnswered[] = {
++        "supportsArgumentBuffers", "areBarycentricCoordsSupported", "supportsShaderBarycentricCoordinates",
++    };
++    for (const char *name : chipAnswered) {
++        if (getBool(name) != (gen8 ? NO : YES)) {
++            fprintf(stderr, "FAIL: -%s reports %s\n", name, gen8 ? "YES" : "NO");
++            ++failures;
++        }
++    }
+ 
+     NMV2_CAP_CHECK([dev queryTimestampFrequency] == 1000000000ULL);
+-    NMV2_CAP_CHECK([dev maxArgumentBufferSamplerCount] == 0);
++    NMV2_CAP_CHECK([dev maxArgumentBufferSamplerCount] == (gen8 ? 0u : 2048u));
+     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceReadOnlyTextureAlignmentBytes")) == 16);
+     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceTextureAlignmentBytes")) == 16);
+-    NMV2_CAP_CHECK([dev argumentBuffersSupport] == MTLArgumentBuffersTier1);
+-    NMV2_CAP_CHECK(!getBool("supportsArgumentBuffersTier2"));
++    NMV2_CAP_CHECK([dev argumentBuffersSupport] == (gen8 ? MTLArgumentBuffersTier1 : MTLArgumentBuffersTier2));
++    NMV2_CAP_CHECK(getBool("supportsArgumentBuffersTier2") == (gen8 ? NO : YES));
+     const MTLSize sparseSz = [dev sparseTileSizeWithTextureType:MTLTextureType2D
+                                                     pixelFormat:MTLPixelFormatBGRA8Unorm
+                                                     sampleCount:1];
+@@ -2400,7 +2409,8 @@ static void test_cpu_error_preserves_shared_desc_arena(id<MTLDevice> dev) {
+ 
+ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
+     // 1. Chrome 158: Metal3 defaults to NO, shared texture handles + GL caps advertised honestly.
+-    assert(![dev supportsFamily:MTLGPUFamilyMetal3]);
++    // iceland NMUP7 (0051): upstream bd92010 answers Metal3 YES by default; gen8 (the A840 mock) keeps NO.
++    assert([dev supportsFamily:MTLGPUFamilyMetal3] == (nmv2_mock_is_a840() ? NO : YES));
+     assert([dev supportsFamily:MTLGPUFamilyMac2]);
+     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsSharedTextureHandles")));
+     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsPrimitiveRestartOverride")));
+@@ -2411,8 +2421,9 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
+     assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsCustomBorderColor")));
+ 
+     // 2. Working set cap is bounded <= 2 GiB (<= phys/4).
++    // iceland NMUP7 (0051): upstream bd92010 allows up to 5.5 GiB on >9 GiB hosts; gen8 keeps the 2 GiB bound.
+     const uint64_t ws = [dev recommendedMaxWorkingSetSize];
+-    assert(ws > 0ULL && ws <= 2048ULL * 1024ULL * 1024ULL);
++    assert(ws > 0ULL && ws <= (nmv2_mock_is_a840() ? 2048ULL : 5632ULL) * 1024ULL * 1024ULL);
+ 
+     // 3. In-process MSL compiler argument formatting (macOS Metal 2.4 + Metal 3.1 + sorted macros).
+     MTLCompileOptions *opt24 = [[MTLCompileOptions alloc] init];
+-- 
+2.43.0
+
