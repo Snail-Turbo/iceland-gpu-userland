@@ -1,7 +1,7 @@
-From 7ba24276ea2d285803f84126b511d2adc4e39f6e Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 22:44:10 +0200
-Subject: [PATCH] air-to-nir: Adreno 840 shader immediates stored by the
+Subject: [PATCH 42/46] air-to-nir: Adreno 840 shader immediates stored by the
  preamble
 
 Lane RENDER (7 Dec). On the tablet every NativeMetal build draws the
@@ -60,10 +60,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 patches/0005-ir3-immediates-stored-by-the-preamble-option.patch
 
 diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
-index dded020..f1f9b13 100644
+index 3bc7d47..ed93cef 100644
 --- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
 +++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
-@@ -454,6 +454,9 @@ void        nm_air_compiler_destroy(NmAirCompiler *compiler);
+@@ -455,6 +455,9 @@ void        nm_air_compiler_destroy(NmAirCompiler *compiler);
  int         nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler);
  uint32_t    nm_air_compiler_chip_id(const NmAirCompiler *compiler);
  const char *nm_air_compiler_revision(void);
@@ -74,10 +74,10 @@ index dded020..f1f9b13 100644
  NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,
                                             size_t metallib_size,
 diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
-index d7d9884..8378f79 100644
+index fa0ffed..f70d7a6 100644
 --- a/cpp/air-to-nir/src/air_cache.cpp
 +++ b/cpp/air-to-nir/src/air_cache.cpp
-@@ -538,6 +538,11 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
+@@ -561,6 +561,11 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
      put_lstr(buf, nm_air_compiler_revision());
      const char *ir3_dbg = std::getenv("IR3_SHADER_DEBUG");
      put_lstr(buf, ir3_dbg ? ir3_dbg : "");
@@ -90,7 +90,7 @@ index d7d9884..8378f79 100644
      for (int i = 0; i < 3; ++i) put_u32(buf, req->local_size_override[i]);
      put_u8(buf, is_standalone_stitch ? 1u : 0u);
 diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-index 4a407d7..ebfb821 100644
+index a486256..9d149ce 100644
 --- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 @@ -17,6 +17,9 @@
@@ -103,7 +103,7 @@ index 4a407d7..ebfb821 100644
  
  namespace {
  
-@@ -240,6 +243,14 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
+@@ -274,6 +277,14 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
      // descriptor), so 8-bit SSBO accesses are lowered in NIR to 16/32-bit loads and 32-bit atomic RMW.
      opts.storage_8bit = false;
      opts.uche_trap_base = 0x0001fffffffff000ull;
@@ -118,8 +118,8 @@ index 4a407d7..ebfb821 100644
      ctx->ir3 = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info, &opts);
      if (!ctx->ir3) {
          std::free(ctx);
-@@ -287,6 +298,31 @@ const char *nm_air_compiler_revision(void) {
-     return kRevision;
+@@ -363,6 +374,31 @@ const char *nm_air_compiler_revision(void) {
+     return no_alias ? kRevisionNoAliasRtPre : kRevisionAliasRtPre;
  }
  
 +// iceland RENDER (0044). Built in (1). Off: the boot-line word nm-imm-preamble=0 (every process; read once from
@@ -151,10 +151,10 @@ index 4a407d7..ebfb821 100644
      return compiler ? compiler->chip_id : 0u;
  }
 diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
-index eca47ff..ee22dc2 100644
+index 9a263de..9e862a5 100644
 --- a/cpp/air-to-nir/src/ir3_pipeline.cpp
 +++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
-@@ -1111,8 +1111,10 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+@@ -1269,8 +1269,10 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
  
      // Exact Turnip tu_xs_get_immediates_packet_size_dwords() formula (tu_shader.cc:1836-1850):
      // On A740 (a7xx_gen2, load_shader_consts_via_preamble=false), immediates are uploaded via CP_LOAD_STATE6_*.
@@ -181,10 +181,10 @@ index 32b8645..c4d8d36 100644
  extern "C" void nm_air_shader_free(NmAirCompiledShader *shader) {   // = air_to_nir_cabi.cpp's
      if (!shader) return;
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 487da07..1196c92 100644
+index f4f894f..80174ef 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -15643,6 +15643,11 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+@@ -16327,6 +16327,11 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
              const char *airRev = nm_air_compiler_revision();
              const char *airTag = airRev ? strstr(airRev, "+iceland-") : nullptr;
              airTag = airTag ? airTag + 9 : "none";

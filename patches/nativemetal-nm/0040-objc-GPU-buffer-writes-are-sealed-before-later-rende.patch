@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 10:49:09 +0200
-Subject: [PATCH 40/40] objc: GPU buffer writes are sealed before later render
+Subject: [PATCH 38/46] objc: GPU buffer writes are sealed before later render
  passes, residency-set leases applied at commit
 
 With NativeMetal drawing WindowServer on the Adreno 840, closed menus
@@ -71,15 +71,15 @@ compiled there (no macOS SDK): the CI job does. Not run on a GPU.
 Co-Authored-By: allenwdk <15620209105@163.com>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- .../NativeAdrenoMetalV2.mm                    | 167 ++++++++++++++++--
+ .../NativeAdrenoMetalV2.mm                    | 159 +++++++++++++++++-
  .../tests/nmv2_objc_runtime_test.mm           |  53 ++++++
- 2 files changed, 208 insertions(+), 12 deletions(-)
+ 2 files changed, 207 insertions(+), 5 deletions(-)
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index f0e1a1c..d357239 100644
+index 95607c0..9fa1b2b 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -2608,6 +2608,40 @@ static inline uint32_t nm_v2_render_barrier_flush_arg(bool fbFetchOnly, bool dra
+@@ -2700,6 +2700,40 @@ static inline uint32_t nm_v2_render_barrier_flush_arg(bool fbFetchOnly, bool dra
  // render-target ones (drained when on, framebuffer-fetch only when off).
  static std::atomic<uint64_t> g_nmv2RbBarriers{0ULL};
  static std::atomic<uint64_t> g_nmv2RbRtBarriers{0ULL};
@@ -120,7 +120,7 @@ index f0e1a1c..d357239 100644
  static constexpr uint64_t kNMV2TransientPoolMaxBoBytes = 4ULL * 1024ULL * 1024ULL;
  static constexpr NSUInteger kNMV2TransientPoolMaxCount = 256u;
  static constexpr size_t kNMV2PendingSharedTransientMax = 64u;
-@@ -9638,6 +9672,7 @@ struct NMV2RenderSlotTable {
+@@ -10229,6 +10263,7 @@ struct NMV2RenderSlotTable {
      NSMutableArray<NMV2PendingPresent *> *_presentedDrawables;
      NSMutableArray<NMV2PendingEventOp *> *_pendingEventWaits;
      NSMutableArray<NMV2PendingEventOp *> *_pendingEventSignals;
@@ -128,7 +128,7 @@ index f0e1a1c..d357239 100644
      NSMutableArray<NMV2CmdSegment *> *_segments;
      NSMutableArray<NMV2ShadowSyncEntry *> *_curBatchShadowSyncs; // #510: explicit shadow entries for unsealed batch
      std::vector<NMV2DirectAccessRecord> _curBatchDirectAccesses; // #510 P1 #4/#5: direct accesses for unsealed batch
-@@ -9693,6 +9728,7 @@ struct NMV2RenderSlotTable {
+@@ -10285,6 +10320,7 @@ struct NMV2RenderSlotTable {
      BOOL _finished;
      BOOL _countedDeferredPresent;
      BOOL _hasGpuCommands;
@@ -136,16 +136,16 @@ index f0e1a1c..d357239 100644
      BOOL _hasEventWaits;
      BOOL _retainedReferences;
      uint32_t _diagDrawCount;
-@@ -9752,6 +9788,8 @@ struct NMV2RenderSlotTable {
+@@ -10341,6 +10377,8 @@ struct NMV2RenderSlotTable {
                                       outOffset:(uint64_t *)outOffset;
  - (void)_executeCommitOnSubmitQueue;
  - (void)_runCommitTimeUboCopies;
 +- (void)_applyResidencySetsBeforeCommit:(NSArray<NMV2ResidencySet *> *)queueSets;
 +- (void)_useResidencySetNow:(NMV2ResidencySet *)rs;
- - (void)_nmGpuTsBegin;
- - (void)_nmGpuTsEnd;
  - (void)_completeWithWaitCode:(int32_t)wrc
-@@ -18487,9 +18525,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
+                  fenceRetired:(BOOL)fenceRetired
+                   deviceState:(NMV2DeviceState *)capturedState
+@@ -19271,9 +19309,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
      NMV2_LOCK(self) {
          if (_residencySets.count > 0) queueSets = [_residencySets copy];
      }
@@ -156,7 +156,7 @@ index f0e1a1c..d357239 100644
      // #510 P1 #6: Register committed shadow write counts BEFORE returning from `commit`
      // (and outside `_queueCond` to maintain strict lock hierarchy!).
      [cb _registerCommittedShadowWritesIfNeeded];
-@@ -18798,9 +18834,67 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
+@@ -19623,9 +19659,67 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
      (void)group; (void)dashboard; (void)values; (void)indices; (void)count;
  }
  - (void)encodeConditionalAbortEvent:(id<MTLEvent>)event { (void)event; }
@@ -223,23 +223,8 @@ index f0e1a1c..d357239 100644
 +    if (!rs || ![rs isKindOfClass:[NMV2ResidencySet class]]) return;
      NSArray<id<MTLAllocation>> *allocs = [rs _snapshotAllocations];
      if (allocs.count == 0) return;
-     auto applyToBatch = [&](NmV2CommandBatch *batch) {
-@@ -18809,13 +18903,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
-             if ([a isKindOfClass:[NMV2Buffer class]]) {
-                 NMV2Buffer *b = (NMV2Buffer *)a;
-                 if (b->_res.token_id != 0) {
--                    if (b->_noCopyRoot &&
--                        !b->_noCopyRoot->_everGpuWritten.load(std::memory_order_acquire)) {
--                        NMV2BackendBox *bb = b->_backendBox ? b->_backendBox : b->_noCopyRoot->_backendBox;
--                        if (bb) os_unfair_lock_lock(&bb->_didModifyFastLock);
--                        b->_noCopyRoot->_everGpuWritten.store(true, std::memory_order_release);
--                        if (bb) os_unfair_lock_unlock(&bb->_didModifyFastLock);
--                    }
-+                    nm_v2_residency_latch_buffer(b);
-                     nm_v2_batch_use_resource(batch, b->_res.token_id, b->_res.token_generation,
-                                              b->_res.token_kind, b->_res.token_flags, 1u);
-                 }
-@@ -19203,6 +19291,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
+     if (_batch) nm_v2_apply_residency_allocs_to_batch(_batch, allocs);
+@@ -20005,6 +20099,7 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
          _descArenaMarkedForBatch = NO;
      }
      _hasGpuCommands = NO;
@@ -247,7 +232,7 @@ index f0e1a1c..d357239 100644
      return YES;
  }
  - (NMV2TransientBO *)_ensureOqScratchBo {
-@@ -20529,11 +20618,19 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -21352,11 +21447,19 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                      // strictly when `segFence` retires on GPU!
                      const BOOL nextSegIsCpuBlit =
                          (segIdx + 1u < segs.count && segs[segIdx + 1u]->_kind == kNMV2SegCpuBlit);
@@ -269,7 +254,7 @@ index f0e1a1c..d357239 100644
                          (seg->_signals.count > 0 && !canAsyncSegSignals);
                      BOOL segRetired = YES;
                      int32_t segWaitRc = NM_V2_OK;
-@@ -21165,6 +21262,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -21951,6 +22054,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
          return;
      }
      [self _runCommitTimeUboCopies];
@@ -277,7 +262,7 @@ index f0e1a1c..d357239 100644
      [self _registerCommittedShadowWritesIfNeeded];
      BOOL shouldRun = NO;
      NMV2_LOCK(self) {
-@@ -22242,6 +22340,17 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -23229,6 +23333,17 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
          hasVisDesc = YES;
      }
  
@@ -295,7 +280,7 @@ index f0e1a1c..d357239 100644
      // #510 P1 #2/#4 + P5-8: Collect ALL render pass attachment accesses atomically and record via
      // `_recordCommandAccesses:allowSplit:YES` BEFORE beginning the render pass, sealing any
      // conflicting prior batch segment (including direct writes encoded before a shadow existed!).
-@@ -22555,6 +22664,7 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
+@@ -23538,6 +23653,7 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
          return;
      }
      _cmdBuf->_hasGpuCommands = YES;
@@ -303,7 +288,7 @@ index f0e1a1c..d357239 100644
  }
  static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBlitOption options, BOOL *outUnsupported) {
      if (outUnsupported) *outUnsupported = NO;
-@@ -22712,6 +22822,7 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
+@@ -23695,6 +23811,7 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
              return;
          }
          _cmdBuf->_hasGpuCommands = YES;
@@ -311,7 +296,7 @@ index f0e1a1c..d357239 100644
          return;
      }
  
-@@ -22855,6 +22966,7 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
+@@ -23838,6 +23955,7 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
          return;
      }
      _cmdBuf->_hasGpuCommands = YES;
@@ -319,7 +304,7 @@ index f0e1a1c..d357239 100644
  }
  // Geometry of one 2D level/slice of `t` as the A2D texture<->buffer blits address it. Tiled/UBWC textures
  // are handled at level 0 (slices by layer stride for sources, slice 0 for destinations) like the
-@@ -24309,6 +24421,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
+@@ -25289,6 +25407,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
              }
          }
          _cmdBuf->_hasGpuCommands = YES;
@@ -327,7 +312,7 @@ index f0e1a1c..d357239 100644
          return;
      }
  
-@@ -25014,6 +25127,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -26023,6 +26142,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
              if (b->_res.token_id != 0) {
                  nm_v2_batch_use_resource(_cmdBuf->_batch, b->_res.token_id, b->_res.token_generation,
                                           b->_res.token_kind, b->_res.token_flags, isWrite);
@@ -337,7 +322,7 @@ index f0e1a1c..d357239 100644
              }
          } else if ([entry->_resource isKindOfClass:[NMV2Texture class]]) {
              NMV2Texture *t = (NMV2Texture *)entry->_resource;
-@@ -25147,6 +25263,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -26156,6 +26278,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
          NMV2Buffer *b = (NMV2Buffer *)resource;
          nm_v2_batch_use_resource(_cmdBuf->_batch, b->_res.token_id, b->_res.token_generation,
                                   b->_res.token_kind, b->_res.token_flags, isWrite);
@@ -347,7 +332,7 @@ index f0e1a1c..d357239 100644
      } else if ([resource isKindOfClass:[NMV2Texture class]]) {
          NMV2Texture *t = (NMV2Texture *)resource;
          const int32_t rc = nm_v2_batch_use_resource(
-@@ -26029,6 +26148,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -27055,6 +27180,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
              _cmdBuf->_diagMaxCsRegs = _pipeline->_fullRegs;
          }
      }
@@ -363,7 +348,7 @@ index f0e1a1c..d357239 100644
      _cmdBuf->_hasGpuCommands = YES;
  }
  - (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid
-@@ -27480,6 +27608,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -28527,6 +28661,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                          if (chosenBuf && chosenBuf->_physRange.byteExtent != 0ULL) {
                              nm_v2_append_buffer_subrange_access(_scratchPhysAcc, chosenBuf, chosenOff, sz, (slotIsWrite != 0u));
                          }
@@ -373,7 +358,7 @@ index f0e1a1c..d357239 100644
                          pushRef(chosenResVal, slotIsWrite);
                      }
                  }
-@@ -28154,6 +28285,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -29251,6 +29388,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                  }
                  return;
              }
@@ -383,7 +368,7 @@ index f0e1a1c..d357239 100644
              nm_v2_cb_retain_fast(_cmdBuf, b);
              if (memoSafe) {
                  const BOOL sameKey = (_useMemo[memoIdx].ptr == rPtr &&
-@@ -35676,6 +35810,15 @@ extern "C" void nm_v2_host_test_rb_drain_stats(uint64_t *outBarriers, uint64_t *
+@@ -37342,6 +37482,15 @@ extern "C" void nm_v2_host_test_rb_drain_stats(uint64_t *outBarriers, uint64_t *
      if (outRt) *outRt = g_nmv2RbRtBarriers.load(std::memory_order_relaxed);
      if (outOn) *outOn = nm_v2_rb_drain_enabled() ? YES : NO;
  }

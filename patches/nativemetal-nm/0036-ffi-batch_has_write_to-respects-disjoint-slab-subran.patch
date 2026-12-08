@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: allenwdk <15620209105@163.com>
 Date: Wed, 2 Dec 2026 20:13:58 +0800
-Subject: [PATCH 36/36] ffi: batch_has_write_to respects disjoint slab
+Subject: [PATCH 34/46] ffi: batch_has_write_to respects disjoint slab
  subranges
 
 From Allenwdk_NativeMetal, branch feat/a735-bringup, commit
@@ -38,10 +38,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 170 insertions(+), 1 deletion(-)
 
 diff --git a/rust/metal-plan/src/resource.rs b/rust/metal-plan/src/resource.rs
-index 45282f7..c96c116 100644
+index 3ac2264..9347433 100644
 --- a/rust/metal-plan/src/resource.rs
 +++ b/rust/metal-plan/src/resource.rs
-@@ -691,6 +691,10 @@ impl ResourceRegistry {
+@@ -780,6 +780,10 @@ impl ResourceRegistry {
              .filter(|r| r.descriptor.token == token)
      }
  
@@ -53,10 +53,10 @@ index 45282f7..c96c116 100644
          (u64::from(f.backend_kind) << 32) | u64::from(f.ctx_id)
      }
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index 3181547..46fe883 100644
+index 1ba4979..9cb7057 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
-@@ -4962,6 +4962,7 @@ pub extern "C" fn nm_v2_batch_has_write_to(
+@@ -5070,6 +5070,7 @@ pub extern "C" fn nm_v2_batch_has_write_to(
          let Ok(g) = d.inner.lock() else {
              return 0;
          };
@@ -64,7 +64,7 @@ index 3181547..46fe883 100644
          let target_root_id = g
              .view_to_root
              .get(&token_id)
-@@ -4972,8 +4973,16 @@ pub extern "C" fn nm_v2_batch_has_write_to(
+@@ -5080,8 +5081,16 @@ pub extern "C" fn nm_v2_batch_has_write_to(
              return 0;
          };
          if p.has_write_matching(|tok| {
@@ -82,7 +82,7 @@ index 3181547..46fe883 100644
          }) {
              1
          } else {
-@@ -9165,6 +9174,162 @@ mod tests {
+@@ -9348,6 +9357,162 @@ mod tests {
          }
      }
  

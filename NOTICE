@@ -6,7 +6,8 @@ repository is not covered by this notice. The basis for each licence statement b
 LICENSE-BASIS.md.
 
 1. UniXNU/NativeMetal (https://github.com/UniXNU/NativeMetal), commit
-   f884d7ea60213e366d6b3da4d3427ac151b41ad2, fetched by the job at build time and changed by the
+   e6fc48081f8ccf01c17d11fe4aabb98128549158 (since 8 Dec 2026; before, f884d7ea60213e366d6b3da4d3427ac151b41ad2),
+   fetched by the job at build time and changed by the
    patch series patches/nativemetal-nm/.
    Copyright (c) UniXNU/NativeMetal contributors. MIT licence (text below).
 
@@ -52,11 +53,13 @@ LICENSE-BASIS.md.
 
 5. breezeczz/NativeMetal (https://github.com/breezeczz/NativeMetal), main at f0899a2: the
    air.sincos / sinpi / cospi / tanpi / modf lowering in cpp/air-to-nir/src/air_to_nir.cpp
-   (patch 0013, unchanged, under its author's own From: and Date: lines). The file carries
+   (patch 0013 until 7 Dec 2026, unchanged, under its author's own From: and Date: lines; since 8 Dec 2026
+   the same lowering is in item 1's base, upstream bd92010, and the series no longer carries 0013). The file carries
    "SPDX-License-Identifier: MIT".
    Copyright (c) its author (breezecz) and the NativeMetal contributors. MIT licence (text below).
 
-6. UniXNU/NativeMetal pull request 69 (https://github.com/UniXNU/NativeMetal/pull/69, open), branch
+6. UniXNU/NativeMetal pull request 69 (https://github.com/UniXNU/NativeMetal/pull/69, merged as 47bc915 and
+   part of item 1's base since 8 Dec 2026), branch
    pr/a750-opts-and-fixes at commit bd92010, by breezecz: the "FastSync" barrier of
    cpp/pm4-a740/src/ib_writer.cpp and include/pm4_a740/ib_writer.hpp (per-domain dirty tracking, cleans
    and invalidates behind one wait), written there for the Adreno 750. Patch 0025 ports it to the
@@ -186,10 +189,19 @@ LICENSE-BASIS.md.
     test; it names the commit in its message and in the code and credits Jelly10086 with a Co-Authored-By:
     line. MIT licence (objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm: "SPDX-License-Identifier: MIT").
     Copyright (c) its author (Jelly10086) and the NativeMetal contributors. MIT licence (text below).
+    Since 8 Dec 2026 pull request 70 is merged (e6fc480, item 1's base) and 6a24ac4 is in the base; patch 0043
+    keeps only the switch, the counters, the log line and the test.
 
-Changes in patches/nativemetal-nm/0001-0046 are by the iceland project, except patches 0013 and 0036,
-which are the commits of items 5 and 14 by their own authors (patch 0001 imports item 2; patch 0025 ports
-item 6), and are offered
+20. Patch 0047 (the A830 / A840 keep the f884d7e command stream under upstream's A750 changes) carries no
+    third-party text; it holds code of item 1 (bd92010, pull request 69, breezecz) to the A7XX. Patch 0048
+    restores two FFI functions of item 1 as f884d7e had them (nm_v2_batch_write_timestamp, 8af4aeb, and
+    nm_v2_host_test_copy_last_frozen_batch, 11518e0, both by huanmeng; rust/native-metal-v2-ffi, crate licence
+    MIT), which bd92010 dropped while the header, the ObjC++ front end and the tests still use them.
+    Copyright (c) their authors and the NativeMetal contributors. MIT licence (text below).
+
+Changes in patches/nativemetal-nm/0001-0048 (no 0013 and 0023 since 8 Dec 2026) are by the iceland project,
+except patch 0036, which is the commit of item 14 by its own author (patch 0001 imports item 2; patch 0025
+ports item 6; patch 0048 restores item 20's code of item 1), and are offered
 under the same MIT terms.
 
 --------------------------------------------------------------------------------------------------

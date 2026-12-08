@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 18:34:19 +0200
-Subject: [PATCH 21/22] objc test: r7's staging pool check follows the
+Subject: [PATCH 20/46] objc test: r7's staging pool check follows the
  texture's layout (iceland NMNEXT 0016b)
 
 With NM_V2_MOCK_DEVICE=a840 the ObjC runtime test ended in test_r7_single_sample_and_staging_pool at
@@ -20,7 +20,10 @@ zeroing check that follows runs as before. No driver change.
 
 Not compiled here (the ObjC tests need the macOS SDK): the nm workflow's two ObjC runtime steps are its check.
 
-Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../tests/nmv2_objc_runtime_test.mm           | 20 +++++++++++++++++--
+ 1 file changed, 18 insertions(+), 2 deletions(-)
 
 diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
 index 6df067c..92faa01 100644
@@ -74,3 +77,6 @@ index 6df067c..92faa01 100644
      assert(stageA1 == stageA0);
  
      // Shared linear texture pool hit MUST still zero previous owner's pixels!
+-- 
+2.43.0
+

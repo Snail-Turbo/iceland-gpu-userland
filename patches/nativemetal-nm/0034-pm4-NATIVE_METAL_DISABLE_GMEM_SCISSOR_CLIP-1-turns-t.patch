@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 22:16:49 +0200
-Subject: [PATCH 34/36] pm4: NATIVE_METAL_DISABLE_GMEM_SCISSOR_CLIP=1 turns the
+Subject: [PATCH 32/46] pm4: NATIVE_METAL_DISABLE_GMEM_SCISSOR_CLIP=1 turns the
  GMEM scissor-union clip off
 
 With 0033 a scissored pass on the Adreno 840 stays in GMEM, so
@@ -30,15 +30,15 @@ whole-target scissor.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- cpp/pm4-a740/src/emitter.cpp                | 17 +++++-
+ cpp/pm4-a740/src/emitter.cpp                | 26 ++++++++-
  cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp | 63 +++++++++++++++++++--
- 2 files changed, 72 insertions(+), 8 deletions(-)
+ 2 files changed, 82 insertions(+), 7 deletions(-)
 
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
-index 1d4c607..b0e8394 100644
+index 462958e..545243e 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
-@@ -102,6 +102,16 @@ void atomic_update_max(std::atomic<uint64_t> &slot, uint64_t val) {
+@@ -112,6 +112,16 @@ void atomic_update_max(std::atomic<uint64_t> &slot, uint64_t val) {
      }
  }
  
@@ -52,14 +52,23 @@ index 1d4c607..b0e8394 100644
 +    return on;
 +}
 +
- // Whether GMEM tile (tx, ty) overlaps a scissor clip rectangle (NmA740GmemClipRect).
- bool gmem_tile_hits_clip(const NmA740GmemTilePlan &plan, const NmA740GmemClipRect &clip,
-                          uint32_t tx, uint32_t ty) {
-@@ -3126,7 +3136,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
-                         // sets a single viewport-0 scissor before each draw; no pipeline writes the
-                         // viewport index; only render-state / draw / fence / barrier commands; and no
-                         // storage writes, timestamps or signalled fences (a culled tile must not drop
--                        // side effects).
+ bool pre_vsc_fb_guard_disabled() {
+     static const bool disabled = []() {
+         const char *env = std::getenv("NM_DISABLE_PRE_VSC_FB_GUARD");
+@@ -3316,6 +3326,20 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             }
+                         }
+ 
++                        // Scissor-union render-area clip (freedreno's gallium driver limits restore,
++                        // resolve and binning to the batch's max_scissor, fd_gmem.c). When every
++                        // attachment that is written back is also loaded (Load+Store), pixels outside
++                        // the union of the draws' scissors keep their memory contents, so the per-tile
++                        // LOAD / STORE / CLEAR rectangles shrink to the outward-aligned union and tiles
++                        // that do not touch it are skipped. Requires: no MSAA resolve and no layered
++                        // pass; each fused span (which starts from Metal's default full-target scissor)
++                        // sets a single viewport-0 scissor before each draw; no pipeline writes the
++                        // viewport index; only render-state / draw / fence / barrier commands; and no
++                        // storage writes, timestamps or signalled fences (a culled tile must not drop
 +                        // side effects). The alignment (16 x 4, widened to the UBWC block) is Mesa's for
 +                        // every A6xx-A8xx chip, the Adreno 840 included (freedreno_dev_info.py A6xxGPUInfo
 +                        // gmem_align_w/h; fd6_layout.c fdl6_get_ubwc_blockwidth has no per-chip case).
@@ -67,7 +76,7 @@ index 1d4c607..b0e8394 100644
                          struct GmemScissorClip {
                              bool active = false;
                              NmA740GmemClipRect rect{};
-@@ -3134,7 +3147,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -3323,7 +3347,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                          };
                          auto compute_gmem_scissor_clip = [&]() -> GmemScissorClip {
                              GmemScissorClip out{};

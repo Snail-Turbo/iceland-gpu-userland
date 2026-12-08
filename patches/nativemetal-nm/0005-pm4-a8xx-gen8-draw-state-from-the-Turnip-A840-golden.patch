@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 07:07:42 +0200
-Subject: [PATCH 05/22] pm4 a8xx: gen8 draw state from the Turnip A840 golden
+Subject: [PATCH 05/46] pm4 a8xx: gen8 draw state from the Turnip A840 golden
  diff; descriptor decode test
 
 A token diff of our 7 A8XX streams against Turnip's own A840 trace that
@@ -28,13 +28,18 @@ Host: 7 streams 0 unknown regs / packets / undecoded bits; A7XX .rd still
 byte-identical to 87877edc on all 7.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ cpp/pm4-a740/src/ib_writer.cpp           |  10 +-
+ cpp/pm4-a740/src/sysmem_3d.cpp           |  21 +++++
+ cpp/pm4-a8xx/tests/a8xx_desc_rd_test.cpp | 115 +++++++++++++++++++++++
+ 3 files changed, 143 insertions(+), 3 deletions(-)
+ create mode 100644 cpp/pm4-a8xx/tests/a8xx_desc_rd_test.cpp
 
 diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
-index c6ed074..afcbf40 100644
+index 53fbea7..d7644d0 100644
 --- a/cpp/pm4-a740/src/ib_writer.cpp
 +++ b/cpp/pm4-a740/src/ib_writer.cpp
-@@ -1159,10 +1159,14 @@ NmEmitStatus IbWriter::emit_a8xx_static_regs() {
+@@ -1479,10 +1479,14 @@ NmEmitStatus IbWriter::emit_a8xx_static_regs() {
              SP_VS_CONST_CONFIG(NM_PM4_CHIP, .constlen = 8u, .enabled = true),
              VPC_UNKNOWN_CNTL(NM_PM4_CHIP, .dword = 0u),
              RB_A2D_DEST_BUFFER_ARRAY_PITCH(NM_PM4_CHIP, .dword = 0u),
@@ -53,10 +58,10 @@ index c6ed074..afcbf40 100644
              GRAS_QUALITY_BUFFER_DIMENSION(NM_PM4_CHIP, .dword = 0u),
              GRAS_QUALITY_BUFFER_PITCH(NM_PM4_CHIP, .dword = 0u),
 diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
-index a080b61..c297f42 100644
+index 81ad326..f908e3e 100644
 --- a/cpp/pm4-a740/src/sysmem_3d.cpp
 +++ b/cpp/pm4-a740/src/sysmem_3d.cpp
-@@ -2380,6 +2380,12 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+@@ -2449,6 +2449,12 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
          };
          st = writer.emit_context_reg_bunch(xs_ps_crb, sizeof(xs_ps_crb) / sizeof(xs_ps_crb[0]));
          if (st != NM_EMIT_OK) return st;
@@ -69,7 +74,7 @@ index a080b61..c297f42 100644
  
          // 4. CRB #4: Strictly CRB-proven VS/VPC linkage, sRGB twins, and SP_PS_MRT_REG[0..7]
          //    (100% CRB in golden A740 Turnip captures). Max 11 + 16 + 8 + 8 = 43 entries (stack-allocated).
-@@ -2493,6 +2499,14 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+@@ -2564,6 +2570,14 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
              st = writer.emit_reg32(r);
              if (st != NM_EMIT_OK) return st;
          }
@@ -84,7 +89,7 @@ index a080b61..c297f42 100644
          if (!emit_immutable) {
              // Reset VFD_CNTL_0 inline for bufferless draws (VFD_CNTL_1..6 live in SDS).
              st = writer.emit_reg32(vfd0);
-@@ -2580,6 +2594,13 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+@@ -2651,6 +2665,13 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
              st = writer.emit_reg32(rb_cntl);
          }
          if (st != NM_EMIT_OK) return st;
@@ -219,3 +224,6 @@ index 0000000..b2a2e1f
 +    std::printf("PASS: 4 A8XX texture + 2 sampler descriptors (linear, UBWC, YCbCr 420v, SSBO) -> %s\n", argv[1]);
 +    return 0;
 +}
+-- 
+2.43.0
+

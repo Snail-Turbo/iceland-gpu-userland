@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 02:01:04 +0200
-Subject: [PATCH 09/22] M3b gen8: A8XX bindless descriptors + per-chip routing;
+Subject: [PATCH 09/46] M3b gen8: A8XX bindless descriptors + per-chip routing;
  emitter fb-fetch / GMEM read / PC_VS_INPUT_CNTL
 
 - pm4-a8xx descriptors_a8xx: textures packed by the pm4-a740 packer and re-encoded in the
@@ -24,13 +24,26 @@ ASan / UBSan clean; pm4_a740_test PASS; a8xx_desc_route_test (g++ / clang++) PAS
 check 0 findings.
 sheng: nothing (sheng's NativeMetal is A740 only; the A6XX side of each row is upstream's).
 
-Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cpp/pm4-a740/include/pm4_a740/ib_writer.hpp   |  10 +-
+ cpp/pm4-a740/include/pm4_a740/pm4_chip.hpp    |   8 +-
+ cpp/pm4-a740/src/emitter.cpp                  |  29 +-
+ cpp/pm4-a740/src/sysmem_3d.cpp                |  15 +-
+ .../include/pm4_a8xx/descriptors_a8xx.h       |  91 +++++
+ cpp/pm4-a8xx/src/descriptors_a8xx.cpp         | 227 +++++++++++
+ cpp/pm4-a8xx/tests/a8xx_desc_route_test.cpp   | 372 ++++++++++++++++++
+ .../NativeAdrenoMetalV2.mm                    |  62 ++-
+ 8 files changed, 789 insertions(+), 25 deletions(-)
+ create mode 100644 cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h
+ create mode 100644 cpp/pm4-a8xx/src/descriptors_a8xx.cpp
+ create mode 100644 cpp/pm4-a8xx/tests/a8xx_desc_route_test.cpp
 
 diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-index 9e9780a..1a97838 100644
+index 3fd3829..9892691 100644
 --- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 +++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-@@ -470,7 +470,15 @@ NmEmitStatus emit_render_pipeline_state_dynamic(
+@@ -496,7 +496,15 @@ NmEmitStatus emit_render_pipeline_state_dynamic(
  NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportScissorPayload &pl);
  NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
                                             uint32_t count, uint32_t max_rt_w = 0, uint32_t max_rt_h = 0);
@@ -67,7 +80,7 @@ index 5f391c3..fdc28e4 100644
  static_assert(NM_ADRENO830_GMEM_BASE == NM_ADRENO840_GMEM_BASE, "one GMEM base per A8XX instance");
  
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
-index f1aa265..815cc46 100644
+index a2572ad..d31a991 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
 @@ -4,6 +4,9 @@
@@ -80,7 +93,7 @@ index f1aa265..815cc46 100644
  
  #include <atomic>
  #include <bit>
-@@ -127,7 +130,10 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
+@@ -167,7 +170,10 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
                  g_pm4_last_tag = "fb_gmem_pitch";
                  return false;
              }
@@ -92,7 +105,7 @@ index f1aa265..815cc46 100644
              tp.width = rp.render_width;
              tp.height = rp.render_height;
              tp.depth_or_layers = 1u;
-@@ -152,6 +158,23 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
+@@ -192,6 +198,23 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
              tp.tex_type = (samples > 1u) ? NM_A740_TEX_2D_MS : NM_A740_TEX_2D;
          }
          uint32_t *dst = out_words.data() + i * NM_A740_BINDLESS_DESC_DWORDS;
@@ -116,23 +129,23 @@ index f1aa265..815cc46 100644
          const NmEmitStatus pst = nm_a740_pack_texture_descriptor(&tp, dst);
          if (pst != NM_EMIT_OK) {
              g_pm4_last_tag = (i == 0u) ? "fb_pack_c0" : "fb_pack_c1";
-@@ -707,6 +730,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -764,6 +787,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
          bool last_vi_valid = false;
          uint32_t last_vi_off = 0u;
          uint32_t last_vi_len = 0u;
 +        uint32_t vs_sideband_cnt = 0u;  // gen8 PC_VS_INPUT_CNTL of the bound pipeline
          bool last_bl_valid[8]{};
          uint64_t last_bl_va[8]{};
-         // Framebuffer-fetch SB6_FS_TEX placement. The SP_UPDATE_CNTL(.fs_state = 1) written by
-@@ -1101,6 +1125,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         bool gfx_bindless_dirty = false;
+@@ -1164,6 +1188,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                  pstate.last_dbias_valid = false;
                  pstate.last_pf_valid = false;
                  pstate.last_vi_valid = false;
 +                pstate.vs_sideband_cnt = gen8_vs_sideband_cnt(rp_pl);
-                 if (pstate.lrz.active) {
+                 if (pstate.lrz.active || (pstate.has_depth_plane && !pstate.ds_is_s8_only)) {
                      pstate.lrz.pipe_force_late_z =
                          pstate.pipe_base_late_z || (pstate.oq_slot_idx >= 0 && pipe_has_a2c_or_ss);
-@@ -1190,7 +1215,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -1271,7 +1296,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                      rs = attach_refs_for(idx);
                      if (rs != NM_EMIT_OK) return rs;
                  }
@@ -142,10 +155,10 @@ index f1aa265..815cc46 100644
                      pstate.last_vi_valid = true;
                      pstate.last_vi_off = c.payload_offset;
 diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
-index a6cd402..95a0652 100644
+index 1ba2270..5e1365d 100644
 --- a/cpp/pm4-a740/src/sysmem_3d.cpp
 +++ b/cpp/pm4-a740/src/sysmem_3d.cpp
-@@ -2506,6 +2506,11 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+@@ -2577,6 +2577,11 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
              if (st != NM_EMIT_OK) return st;
              st = writer.emit_reg32(GRAS_SU_STEREO_CNTL(NM_PM4_CHIP, .dword = 0u));
              if (st != NM_EMIT_OK) return st;
@@ -157,7 +170,7 @@ index a6cd402..95a0652 100644
          }
          if (!emit_immutable) {
              // Reset VFD_CNTL_0 inline for bufferless draws (VFD_CNTL_1..6 live in SDS).
-@@ -2930,7 +2935,10 @@ NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportSciss
+@@ -3001,7 +3006,10 @@ NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportSciss
      return emit_viewports_scissors_state(writer, &pl, 1u);
  }
  
@@ -169,7 +182,7 @@ index a6cd402..95a0652 100644
      if (pl.binding_count > 16 || pl.attr_count > 16) {
          return NM_EMIT_ERR_INVALID_ARGUMENT;
      }
-@@ -2994,6 +3002,11 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
+@@ -3065,6 +3073,11 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
      const auto vfd0 = A6XX_VFD_CNTL_0(.fetch_cnt = pl.attr_count, .decode_cnt = pl.attr_count);
      NmEmitStatus st = writer.emit_reg32(vfd0);
      if (st != NM_EMIT_OK) return st;
@@ -890,10 +903,10 @@ index 0000000..27d3c8f
 +    return 0;
 +}
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index c085ca2..a9089e3 100644
+index fb457b8..9d968f1 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -50,6 +50,27 @@
+@@ -52,6 +52,27 @@
  #include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a740.h"
  #include "../../cpp/pm4-a740/include/pm4_a740/ubwc_a740.h"
  #include "../../cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h"
@@ -921,7 +934,7 @@ index c085ca2..a9089e3 100644
  
  struct NMV2Lock {
      os_unfair_lock unfair;
-@@ -2508,6 +2529,7 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
+@@ -2602,6 +2623,7 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
      _acceleratorPort = _backendBox->_acceleratorPort;
      _dev = _backendBox->_dev;
      nm_v2_device_get_info(_dev, &_devInfo);
@@ -929,7 +942,7 @@ index c085ca2..a9089e3 100644
      if (!port || IORegistryEntryGetRegistryEntryID(port, &_registryID) != KERN_SUCCESS) {
          _registryID = _devInfo.chip_id ? (uint64_t)_devInfo.chip_id : (uint64_t)NM_ADRENO740_CHIP_ID;
      }
-@@ -9005,7 +9027,7 @@ static id<MTLSamplerState> nm_v2_sampler_with_lod(id<MTLSamplerState> sampler, f
+@@ -9246,7 +9268,7 @@ static id<MTLSamplerState> nm_v2_sampler_with_lod(id<MTLSamplerState> sampler, f
      sp.lod_max_clamp = lodMax;
      sp.lod_bias = bias;
      NMV2SamplerState *o = [[NMV2SamplerState alloc] init];
@@ -938,7 +951,7 @@ index c085ca2..a9089e3 100644
      o->_device = src->_device;
      o->_params = sp;
      o->_hasParams = YES;
-@@ -12912,7 +12934,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+@@ -13500,7 +13522,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
      // Pack into a local buffer: encoders on different threads can pack the same texture at once, and
      // must never write the shared cache while another thread copies it.
      uint32_t localDesc[16];
@@ -947,16 +960,16 @@ index c085ca2..a9089e3 100644
          return NO;
      }
      uint8_t expected = 0u;
-@@ -14176,7 +14198,7 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
+@@ -14835,7 +14857,7 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
      if ((va & 15ULL) == 0ULL) {
          *outBoundRes = buf->_res;
          if (outBoundOffset) *outBoundOffset = offset;
 -        return nm_a740_pack_ubo_descriptor(va, sz, outSlotDwords);
 +        return nm_v2_pack_ubo_descriptor(va, sz, outSlotDwords);
      }
-     if (!cmdBuf || !buf->_res.cpu_ptr || offset > buf->_length || sz > (uint64_t)(buf->_length - offset)) {
+     if (!cmdBuf || offset > buf->_length || sz > (uint64_t)(buf->_length - offset)) {
          return NM_EMIT_ERR_INVALID_ALIGNMENT;
-@@ -14327,7 +14349,7 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
+@@ -15000,7 +15022,7 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
              cmdBuf->_hasGpuCommands = YES;
              *outBoundRes = gpuStage->_res;
              if (outBoundOffset) *outBoundOffset = 0ULL;
@@ -965,7 +978,7 @@ index c085ca2..a9089e3 100644
          }
          // Path 2 (#510 P1 #4/#5/#8): Inside a render pass (or sub-dword alignment) when `buf` was NOT
          // written in the CURRENT unsealed batch -> allocate a standalone staging BO and defer the CPU
-@@ -14358,7 +14380,7 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
+@@ -15031,7 +15053,7 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
              }
              *outBoundRes = deferredStage->_res;
              if (outBoundOffset) *outBoundOffset = 0ULL;
@@ -974,7 +987,7 @@ index c085ca2..a9089e3 100644
          }
          // Inside an open render pass where `buf` was written in THIS SAME batch, we cannot safely
          // CPU-read bytes not yet executed by GPU.
-@@ -14398,7 +14420,7 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
+@@ -15071,7 +15093,7 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
      }
      *outBoundRes = staged->_res;
      if (outBoundOffset) *outBoundOffset = stageOff;
@@ -982,8 +995,8 @@ index c085ca2..a9089e3 100644
 +    return nm_v2_pack_ubo_descriptor(staged->_res.gpu_va + stageOff, (uint64_t)copyBytes, outSlotDwords);
  }
  
- 
-@@ -15505,7 +15527,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+ // Collect resolved NMV2Function linked entries + SHA-256 hashes + missing count (Contract 7).
+@@ -16209,7 +16231,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
              sp.lod_max_clamp = is.lod_max;
              NMV2InlineSamplerSlot &outSlot = fn->_inlineSamplers[fn->_inlineSamplerCount];
              outSlot.slot = is.desc_slot;
@@ -992,7 +1005,7 @@ index c085ca2..a9089e3 100644
                  fn->_inlineSamplerCount += 1;
              }
          }
-@@ -25105,7 +25127,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -26118,7 +26140,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                      const NmEmitStatus pst = isUbo
                          ? nm_v2_pack_ubo_or_stage(_cmdBuf->_device, _cmdBuf, b, _boundOffsets[slot], sz,
                                                    slotPtr(NM_A740_SLOT_BUFFER_BASE + slot), &boundRes, &boundOff)
@@ -1001,7 +1014,7 @@ index c085ca2..a9089e3 100644
                      if (pst != NM_EMIT_OK) {
                          NMV2_LOCK(_cmdBuf) {
                              _cmdBuf->_error = nm_make_error(
-@@ -25167,10 +25189,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -26180,10 +26202,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                  slotVAs[slot] = tbVa;
                  if (boundTbRes.gpu_va != 0 && sz > 0) {
                      const NmEmitStatus pst = isUbo
@@ -1016,18 +1029,18 @@ index c085ca2..a9089e3 100644
                      if (pst != NM_EMIT_OK) {
                          NMV2_LOCK(_cmdBuf) {
                              _cmdBuf->_error = nm_make_error(
-@@ -25219,8 +25241,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -26245,8 +26267,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                  return;
              }
              nm_v2_cb_retain_fast(_cmdBuf, vaBo);
--            if (nm_a740_pack_ubo_descriptor(vaBo->_res.gpu_va, sizeof(slotVAs),
+-            if (nm_a740_pack_ubo_descriptor(vaBo->_res.gpu_va, sizeof(vaTable),
 -                                            slotPtr(NM_A740_SLOT_BUF_VA_TABLE)) != NM_EMIT_OK) {
-+            if (nm_v2_pack_ubo_descriptor(vaBo->_res.gpu_va, sizeof(slotVAs),
++            if (nm_v2_pack_ubo_descriptor(vaBo->_res.gpu_va, sizeof(vaTable),
 +                                          slotPtr(NM_A740_SLOT_BUF_VA_TABLE)) != NM_EMIT_OK) {
                  NMV2_LOCK(_cmdBuf) {
                      _cmdBuf->_error = nm_make_error(NM_V2_ERR_BACKEND,
                                                      @"compute buffer VA table UBO descriptor pack failed");
-@@ -27095,8 +27117,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -28141,8 +28163,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                                                    slotPtr(NM_A740_SLOT_BUFFER_BASE + slot), &chosenResVal,
                                                    nullptr, YES)
                          : (isUbo
@@ -1038,7 +1051,7 @@ index c085ca2..a9089e3 100644
                      if (pst != NM_EMIT_OK) {
                          [self _recordError:NM_V2_ERR_INVALID_ARG
                                     message:[NSString stringWithFormat:@"graphics set %u buffer slot %u descriptor pack failed (status=%d, va=0x%llx, sz=%llu)",
-@@ -34319,7 +34341,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -35986,7 +36008,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
          sp.lod_max_clamp = descriptor.lodMaxClamp;
          s->_label = [descriptor.label copy];
      }
@@ -1047,7 +1060,7 @@ index c085ca2..a9089e3 100644
          return nil;
      }
      s->_params = sp;
-@@ -34993,7 +35015,11 @@ extern "C" BOOL nm_v2_host_test_emit_last_batch_pm4(id<MTLDevice> device,
+@@ -36597,7 +36619,11 @@ extern "C" BOOL nm_v2_host_test_emit_last_batch_pm4(id<MTLDevice> device,
          memcpy(outWords, res.words, (size_t)res.word_count * sizeof(uint32_t));
          *outWordCount = res.word_count;
      }
@@ -1060,3 +1073,6 @@ index c085ca2..a9089e3 100644
      return ok;
  }
  
+-- 
+2.43.0
+

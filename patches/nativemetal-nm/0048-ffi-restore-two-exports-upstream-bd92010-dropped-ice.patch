@@ -1,0 +1,125 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 15:19:24 +0200
+Subject: [PATCH 46/46] ffi: restore two exports upstream bd92010 dropped
+ (iceland NMUP7)
+
+Upstream e6fc480 no longer defines two FFI functions that f884d7e had and
+that the tree still uses:
+
+- nm_v2_batch_write_timestamp (upstream 8af4aeb, huanmeng, MIT):
+  NativeMetalV2FFI.h still declares it and the FFI tests call it.
+- nm_v2_host_test_copy_last_frozen_batch (upstream 11518e0, huanmeng,
+  MIT; test / host-mock builds only): NativeAdrenoMetalV2.mm calls it
+  under NM_V2_HOST_TEST, so the ObjC host runtime tests would not link
+  against a host-mock Rust archive without it.
+
+Both are restored as f884d7e had them; the state they read
+(last_frozen_batch_bytes, BatchBuilder::write_timestamp) is still there.
+One FFI test builds an NmV2DrawBundle by its fields; the fields added
+upstream since are zeroed there (..zeroed()), so the test module compiles.
+
+cargo test -p native-metal-v2-ffi on e6fc480 with this patch and on the
+series: the same 5 upstream tests fail on both (bc1_to_bc7_ffi_mapping,
+stage_b_run9_followup, phase3_layer6_and_layer7, r14 draw-indexed multi,
+r15 managed nocopy) and ffi_oq_render_pass_visibility aborts on both
+(misaligned pointer); nothing else fails. The CI job does not run these.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rust/native-metal-v2-ffi/src/lib.rs | 65 +++++++++++++++++++++++++++++
+ 1 file changed, 65 insertions(+)
+
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 9cb7057..640768e 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -6104,6 +6104,32 @@ pub extern "C" fn nm_v2_batch_signal_event(
+     })
+ }
+ 
++// iceland NMUP7 (0048): restored from upstream f884d7e (huanmeng, MIT); upstream bd92010 dropped this export
++// while NativeMetalV2FFI.h, the .mm and the tests still use it.
++/// Record a 64-bit GPU `CP_ALWAYS_ON_COUNTER` (19.2 MHz) sample into `dst` at `dst_offset`
++/// (8-byte aligned) at this point of the batch. Used for opt-in real GPU command-buffer times.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_batch_write_timestamp(
++    batch: *mut NmV2CommandBatch,
++    dst_id: u64,
++    dst_gen: u32,
++    dst_kind: u16,
++    dst_flags: u16,
++    dst_offset: u64,
++) -> i32 {
++    guard_ffi(|| {
++        if batch.is_null() || dst_id == 0 || (dst_offset & 7) != 0 {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let b = unsafe { &*batch };
++        let Ok(mut p) = b.plan.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        p.write_timestamp(token_from_raw(dst_id, dst_gen, dst_kind, dst_flags), dst_offset);
++        NM_V2_OK
++    })
++}
++
+ #[unsafe(no_mangle)]
+ #[allow(clippy::too_many_arguments)]
+ pub extern "C" fn nm_v2_batch_wait_event(
+@@ -8823,6 +8849,43 @@ fn batch_commit_impl(
+     })
+ }
+ 
++// iceland NMUP7 (0048): restored from upstream f884d7e (huanmeng, MIT); upstream bd92010 dropped this export
++// while NativeMetalV2FFI.h, the .mm and the tests still use it.
++#[cfg(any(test, feature = "host-mock"))]
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_host_test_copy_last_frozen_batch(
++    dev: *mut NmV2Device,
++    out_buf: *mut u8,
++    buf_cap: usize,
++    out_len: *mut usize,
++    out_as_gen: *mut u64,
++) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() || out_len.is_null() || out_as_gen.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let d = unsafe { &*dev };
++        let Ok(g) = d.inner.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        let n = g.last_frozen_batch_bytes.len();
++        unsafe {
++            *out_len = n;
++            *out_as_gen = g.last_frozen_as_gen;
++        }
++        if n == 0 {
++            return NM_V2_OK;
++        }
++        if out_buf.is_null() || buf_cap < n {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        unsafe {
++            core::ptr::copy_nonoverlapping(g.last_frozen_batch_bytes.as_ptr(), out_buf, n);
++        }
++        NM_V2_OK
++    })
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_wait_fence(
+     dev: *mut NmV2Device,
+@@ -14403,6 +14466,8 @@ mod tests {
+             draw_idx_offset: 0,
+             draw_prim_restart_flags: 0,
+             draw_prim_restart_index: 0,
++            // iceland NMUP7 (0048): the fields upstream added since (bd92010, b9c9743) are zero here.
++            ..unsafe { core::mem::zeroed() }
+         };
+         assert_eq!(nm_v2_batch_commit_draw_bundle(b_bundled, &bundle), NM_V2_OK);
+         assert_eq!(nm_v2_batch_end_render_pass(b_bundled), NM_V2_OK);
+-- 
+2.43.0
+

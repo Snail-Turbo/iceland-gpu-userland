@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 16:57:47 +0200
-Subject: [PATCH 07/22] plan/ffi/backends: chip-profile routing of A740
+Subject: [PATCH 07/46] plan/ffi/backends: chip-profile routing of A740
  constants; gen8 UBWC off; A840 host mock
 
 - metal-plan: tile alignment per chip (tile_align_for_chip), crate doc lists A740 / A750 / A840;
@@ -19,13 +19,24 @@ Tests: A840 mock open (no status page / manifest / flex), UBWC refused, 0x44050a
 refused, device info, Method 5 commit, cache-key separation, batch flags.
 sheng: nothing (A740 only upstream).
 
-Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../NativeAdrenoMetalV2.mm                    |  7 ++
+ rust/backend-linux-msm/src/lib.rs             | 14 ++-
+ rust/backend-xnu-adreno/src/lib.rs            | 56 +++++++++++
+ rust/backend-xnu-adreno/src/transport.rs      | 32 +++++-
+ .../examples/emit_cp_packets_batch.rs         | 76 ++++++++++++++
+ rust/metal-plan/src/layout.rs                 | 13 ++-
+ rust/metal-plan/src/lib.rs                    |  4 +-
+ rust/native-metal-v2-ffi/src/lib.rs           | 98 +++++++++++++++++--
+ 8 files changed, 285 insertions(+), 15 deletions(-)
+ create mode 100644 rust/metal-plan/examples/emit_cp_packets_batch.rs
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 48d33d6..6ea3685 100644
+index 830255f..9576e81 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -2469,6 +2469,12 @@ static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 64ULL * 1024ULL * 1
+@@ -2561,6 +2561,12 @@ static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 64ULL * 1024ULL * 1
  static inline NSUInteger nm_v2_pipeline_cache_max_entries(void) {
      return nm_v2_is_window_server_proc() ? 256u : 128u;
  }
@@ -38,7 +49,7 @@ index 48d33d6..6ea3685 100644
  static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
      return (s != nullptr) && (CFGetRetainCount(s) > 1 || IOSurfaceGetUseCount(s) > 0);
  }
-@@ -29954,6 +29960,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+@@ -31064,6 +31070,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
      NmA740Ubwc4Layout ubwc{};
      const BOOL ubwcEligible =
          !sDisableUbwc &&
@@ -79,10 +90,10 @@ index 10dd20c..0cffe98 100644
          let fmt_u64 = |v: Option<u64>| v.map(|x| x.to_string()).unwrap_or_else(|| "null".into());
          let fmt_hex32 = |v: Option<u64>| {
 diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
-index 37acd2f..ff4438e 100644
+index 2422e75..5684045 100644
 --- a/rust/backend-xnu-adreno/src/lib.rs
 +++ b/rust/backend-xnu-adreno/src/lib.rs
-@@ -2728,6 +2728,15 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
+@@ -2773,6 +2773,15 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
              } else {
                  // Phase 3 Layer 3/5: Strictly validate owned UBWC 4.0 (1x/2x/4x MSAA) and TILE6_3 surfaces
                  // BEFORE allocating kernel BO (#228.2).
@@ -98,7 +109,7 @@ index 37acd2f..ff4438e 100644
                  let ubwc_layout = if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
                      let Some(u) = [1u32, 2u32, 4u32].into_iter().find_map(|s| {
                          metal_plan::compute_ubwc4_layout(
-@@ -4217,6 +4226,53 @@ mod tests {
+@@ -4385,6 +4394,53 @@ mod tests {
          assert_eq!(backend.free_iova_bytes(), iova_start);
      }
  
@@ -153,10 +164,10 @@ index 37acd2f..ff4438e 100644
      fn nm04a_reset_ubwc_flag_plane_reinits_flags_to_0xff() {
          let mut backend = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
 diff --git a/rust/backend-xnu-adreno/src/transport.rs b/rust/backend-xnu-adreno/src/transport.rs
-index 3a338c3..0762377 100644
+index cda9bef..4c4390c 100644
 --- a/rust/backend-xnu-adreno/src/transport.rs
 +++ b/rust/backend-xnu-adreno/src/transport.rs
-@@ -605,6 +605,8 @@ pub struct MockXnuTransport {
+@@ -612,6 +612,8 @@ pub struct MockXnuTransport {
      pub last_submitted_buffers: Vec<crate::abi::NativeAdrenoAbiSubmitBuffer>,
      pub status_page_box: Box<NativeAdrenoSharedStatus>,
      pub auto_retire_status_page: bool,
@@ -165,7 +176,7 @@ index 3a338c3..0762377 100644
  }
  
  impl Default for MockXnuTransport {
-@@ -653,11 +655,33 @@ impl Default for MockXnuTransport {
+@@ -665,11 +667,33 @@ impl Default for MockXnuTransport {
              last_submitted_buffers: Vec::new(),
              status_page_box: sp,
              auto_retire_status_page: true,
@@ -199,7 +210,7 @@ index 3a338c3..0762377 100644
      pub fn live_bo_count(&self) -> usize {
          self.bos.len()
      }
-@@ -718,7 +742,7 @@ impl XnuAdrenoTransport for MockXnuTransport {
+@@ -730,7 +754,7 @@ impl XnuAdrenoTransport for MockXnuTransport {
                  Ok(b.len())
              }
              method::GET_DEVICE_INFO => {
@@ -208,7 +219,7 @@ index 3a338c3..0762377 100644
                      chip_id: ADRENO740_CHIP_ID,
                      gmem_bytes: ADRENO740_GMEM_BYTES,
                      gmem_base: ADRENO740_GMEM_BASE,
-@@ -732,6 +756,12 @@ impl XnuAdrenoTransport for MockXnuTransport {
+@@ -744,6 +768,12 @@ impl XnuAdrenoTransport for MockXnuTransport {
                      flags: device_flags::CLIENT_IOVA | device_flags::CACHED_COHERENT,
                      reserved: 0,
                  };
@@ -304,7 +315,7 @@ index 0000000..e8ddbe4
 +    println!("PASS: emit_cp_packets_batch ({} bytes, {} cmds) -> {}", frozen.batch_bytes.len(), frozen.command_count, out_path);
 +}
 diff --git a/rust/metal-plan/src/layout.rs b/rust/metal-plan/src/layout.rs
-index ac85d2a..e1ea6b1 100644
+index 20e1354..aac2635 100644
 --- a/rust/metal-plan/src/layout.rs
 +++ b/rust/metal-plan/src/layout.rs
 @@ -35,6 +35,16 @@ pub const fn tile_max_for_chip(chip_id: u32) -> (u32, u32) {
@@ -324,7 +335,7 @@ index ac85d2a..e1ea6b1 100644
  pub const ADRENO740_TILE_ALIGN_W: u32 = 96;
  pub const ADRENO740_TILE_ALIGN_H: u32 = 32;
  pub const ADRENO740_TILE_MAX_W: u32 = 2016;
-@@ -1031,13 +1041,12 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
+@@ -1042,13 +1052,12 @@ pub fn decide_render_mode_for_pass_mrt_checked_for_chip(
      }
  
      // Exact Mesa 85fda3b36405 tu_pass.cc:748-835 A740 GMEM block layout math.
@@ -340,7 +351,7 @@ index ac85d2a..e1ea6b1 100644
      let mut gmem_blocks = gmem_usable_bytes_for_chip(chip_id) / gmem_align;
      let mut rem_cpp = cpp_total;
 diff --git a/rust/metal-plan/src/lib.rs b/rust/metal-plan/src/lib.rs
-index a42c2ec..739cf7f 100644
+index 61bf5e4..0a4d39c 100644
 --- a/rust/metal-plan/src/lib.rs
 +++ b/rust/metal-plan/src/lib.rs
 @@ -1,4 +1,6 @@
@@ -352,10 +363,10 @@ index a42c2ec..739cf7f 100644
  //! Enforces Contract 1: depends ONLY on `native-metal-schema` — zero Linux, XNU, Mesa,
  //! Vulkan, `m2v`, ObjC, or C++ dependencies.
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index 6da78de..844f60e 100644
+index 4725af2..6ae3ea1 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
-@@ -563,15 +563,27 @@ const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLI
+@@ -513,15 +513,27 @@ const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLI
      | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
      | native_metal_schema::batch_flags::ALLOW_UBWC;
  
@@ -385,7 +396,7 @@ index 6da78de..844f60e 100644
          };
          // #250.1 + Stage B Run #7: Match exact downstream NmPm4EmitConfig IB limits so planner
          // GMEM fusion and high-draw WindowServer passes (41+ draws) never hit 256-BO / 1024-reloc caps.
-@@ -592,7 +604,8 @@ impl DeviceInner {
+@@ -542,7 +554,8 @@ impl DeviceInner {
      /// Returns a frozen (or abandoned) plan to the pool.
      fn checkin_plan(&mut self, mut plan: CommandPlan) {
          if self.plan_pool.len() < MAX_POOLED_PLANS {
@@ -395,7 +406,7 @@ index 6da78de..844f60e 100644
              self.plan_pool.push(plan);
          }
      }
-@@ -1051,7 +1064,9 @@ pub extern "C" fn nm_v2_device_create(
+@@ -1026,7 +1039,9 @@ pub extern "C" fn nm_v2_device_create(
          #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))]
          let transport = {
              let _ = accelerator_port;
@@ -406,7 +417,7 @@ index 6da78de..844f60e 100644
          };
  
          let backend = match XnuAdrenoBackend::new(transport, 1) {
-@@ -1127,10 +1142,14 @@ pub extern "C" fn nm_v2_device_get_info(
+@@ -1102,10 +1117,14 @@ pub extern "C" fn nm_v2_device_get_info(
          };
          let di = g.backend.device_info();
          let params = g.backend.params();
@@ -423,7 +434,7 @@ index 6da78de..844f60e 100644
                  gpu_core_count: 8,
                  owned_coherent: u32::from(g.backend.owned_is_coherent()),
                  va_start: di.va_start,
-@@ -5049,8 +5068,18 @@ pub extern "C" fn nm_v2_pipeline_cache_key_digest_ex(
+@@ -5157,8 +5176,18 @@ pub extern "C" fn nm_v2_pipeline_cache_key_digest_ex(
          } else {
              Vec::new()
          };
@@ -443,7 +454,7 @@ index 6da78de..844f60e 100644
              compiler_rev: rev_str.to_string(),
              shader_abi,
              shader_content_hash: sh,
-@@ -7484,9 +7513,7 @@ fn batch_commit_impl(
+@@ -7662,9 +7691,7 @@ fn batch_commit_impl(
              next_id,
              BackendKind::XnuAdreno,
              0,
@@ -454,7 +465,7 @@ index 6da78de..844f60e 100644
          );
          replacement.set_ib_limits(
              DESKTOP_MAX_DWORDS_PER_IB,
-@@ -8887,6 +8914,57 @@ mod tests {
+@@ -9070,6 +9097,57 @@ mod tests {
          nm_v2_device_destroy(dev);
      }
  
@@ -512,3 +523,6 @@ index 6da78de..844f60e 100644
      #[test]
      fn nm0_pm4_route_follows_chip_profile() {
          // A7XX chips keep the upstream emitter; A750 has no chip.rs profile but is A7XX.
+-- 
+2.43.0
+

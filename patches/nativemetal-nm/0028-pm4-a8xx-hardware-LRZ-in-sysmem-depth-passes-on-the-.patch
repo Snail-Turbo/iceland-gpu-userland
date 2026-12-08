@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 16:21:07 +0200
-Subject: [PATCH] pm4-a8xx: hardware LRZ in sysmem depth passes on the Adreno
- 840
+Subject: [PATCH 26/46] pm4-a8xx: hardware LRZ in sysmem depth passes on the
+ Adreno 840
 
 NativeMetal's "Sysmem Hardware LRZ" (commit c2df896 by breezecz) gives a
 sysmem pass with a depth target a low-resolution Z image, so the GPU
@@ -56,13 +56,22 @@ switch give streams without LRZ; the A740 keeps its layout. The layout
 was compared with Mesa's own function for 34 304 sizes and the streams
 decode in Mesa's cffdump without an unknown register. Not run on a GPU.
 
-Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cpp/pm4-a740/src/emitter.cpp                  |  26 +-
+ cpp/pm4-a740/src/sysmem_3d.cpp                |  44 ++-
+ cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h |   2 +
+ cpp/pm4-a8xx/tests/a8xx_live_route_test.cpp   |   4 +-
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   | 282 ++++++++++++++++--
+ .../NativeAdrenoMetalV2.mm                    |   6 +-
+ rust/native-metal-v2-ffi/src/lib.rs           |  57 +++-
+ 7 files changed, 373 insertions(+), 48 deletions(-)
 
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
-index 1d00aa4..a3860bf 100644
+index 1b5a68f..ce04e5d 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
-@@ -70,6 +70,10 @@ uint64_t a840_small_pass_pixels() {
+@@ -80,6 +80,10 @@ uint64_t a840_small_pass_pixels() {
  std::atomic<uint64_t> g_pm4_a840_compositor_sysmem{0};
  std::atomic<uint64_t> g_pm4_a840_ubwc_passes{0};
  
@@ -73,7 +82,7 @@ index 1d00aa4..a3860bf 100644
  // NATIVE_METAL_DISABLE_A840_COMPOSITOR_SYSMEM=1 turns the compositor rule off.
  bool a840_compositor_sysmem_enabled() {
      static const bool on = []() {
-@@ -815,6 +819,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -873,6 +877,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
      uint64_t batch_a840_small_sysmem = 0ULL;
      uint64_t batch_a840_compositor_sysmem = 0ULL;
      uint64_t batch_a840_ubwc_passes = 0ULL;
@@ -81,7 +90,7 @@ index 1d00aa4..a3860bf 100644
  #endif
      auto invalidate_lrz_va = [&](uint64_t va) {
          if (!limits.lrz_tracker || va == 0ULL) return;
-@@ -4020,6 +4025,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -4383,6 +4388,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                                     rp, cur_pass_state.lrz, false, 0u);
                          if (st != NM_EMIT_OK) return st;
                      }
@@ -91,7 +100,7 @@ index 1d00aa4..a3860bf 100644
                      if (sys_fb_tex_count > 0u) {
                          uint32_t sys_fb_off = 0u;
                          st = writer.append_ib2_block(sys_fb_desc_words.data(),
-@@ -6031,6 +6039,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -6742,6 +6750,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
          if (batch_a840_ubwc_passes > 0ULL) {
              g_pm4_a840_ubwc_passes.fetch_add(batch_a840_ubwc_passes, std::memory_order_relaxed);
          }
@@ -101,7 +110,7 @@ index 1d00aa4..a3860bf 100644
  #endif
      }
      return st;
-@@ -6287,10 +6298,12 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
+@@ -6998,10 +7009,12 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
          }
          if constexpr (nm::kPm4Gen8) {
              nm::pm4::g_rd_chip_id.store(limits.chip_id, std::memory_order_relaxed);
@@ -118,7 +127,7 @@ index 1d00aa4..a3860bf 100644
          }
  
          nm::pm4::SegmentedBatch &batch = g_tls_emit_batch;
-@@ -6556,6 +6569,7 @@ void nm_pm4_a740_reset_pass_emit_stats(void) {
+@@ -7261,6 +7274,7 @@ void nm_pm4_a740_reset_pass_emit_stats(void) {
      nm::pm4::g_pm4_a840_fast_sync_barriers.store(0ULL, std::memory_order_relaxed);
      nm::pm4::g_pm4_a840_compositor_sysmem.store(0ULL, std::memory_order_relaxed);
      nm::pm4::g_pm4_a840_ubwc_passes.store(0ULL, std::memory_order_relaxed);
@@ -126,7 +135,7 @@ index 1d00aa4..a3860bf 100644
  #endif
  }
  
-@@ -6575,6 +6589,10 @@ uint64_t nm_pm4_a8xx_get_a840_compositor_sysmem(void) {
+@@ -7280,6 +7294,10 @@ uint64_t nm_pm4_a8xx_get_a840_compositor_sysmem(void) {
  uint64_t nm_pm4_a8xx_get_a840_ubwc_passes(void) {
      return nm::pm4::g_pm4_a840_ubwc_passes.load(std::memory_order_relaxed);
  }
@@ -138,10 +147,10 @@ index 1d00aa4..a3860bf 100644
  
  int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap, uint32_t *cmd_index_out,
 diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
-index ff9f200..d9fcbec 100644
+index 59b36c6..f676f97 100644
 --- a/cpp/pm4-a740/src/sysmem_3d.cpp
 +++ b/cpp/pm4-a740/src/sysmem_3d.cpp
-@@ -3286,9 +3286,6 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
+@@ -3358,9 +3358,6 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
                                     bool is_reuse,
                                     uint32_t saved_clear_depth_bits) {
      lrz_out = NmSysmemLrzState{};
@@ -151,7 +160,7 @@ index ff9f200..d9fcbec 100644
      if (lrz_scratch_va == 0ULL || (lrz_scratch_va & 0xFFFu) != 0ULL || lrz_scratch_bytes < 0x2000u) {
          return NM_EMIT_OK;
      }
-@@ -3314,23 +3311,48 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
+@@ -3386,23 +3383,48 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
      if (w == 0u || h == 0u) {
          return NM_EMIT_OK;
      }
@@ -205,7 +214,7 @@ index ff9f200..d9fcbec 100644
      if (lrz_total_size > static_cast<uint64_t>(lrz_scratch_bytes)) {
          return NM_EMIT_OK;
      }
-@@ -3347,6 +3369,9 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
+@@ -3419,6 +3441,9 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
      const auto lrz_dinfo = GRAS_LRZ_DEPTH_BUFFER_INFO(NM_PM4_CHIP, .depth_format = dfmt);
      const auto lrz_cb = GRAS_LRZ_CB_CNTL(
          NM_PM4_CHIP, .double_buffer_pitch = static_cast<uint32_t>(lrz_layer_size));
@@ -215,7 +224,7 @@ index ff9f200..d9fcbec 100644
  
      const std::pair<uint32_t, uint32_t> lrz_buf_crb[] = {
          {lrz_base.reg, static_cast<uint32_t>(lrz_base.value & 0xFFFFFFFFu)},
-@@ -3356,6 +3381,9 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
+@@ -3428,6 +3453,9 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
          {lrz_fc_base.reg + 1u, static_cast<uint32_t>((lrz_fc_base.value >> 32u) & 0xFFFFFFFFu)},
          {lrz_dinfo.reg, static_cast<uint32_t>(lrz_dinfo.value)},
          {lrz_cb.reg, static_cast<uint32_t>(lrz_cb.value)},
@@ -667,10 +676,10 @@ index 257e387..9ce4a5a 100644
      return 0;
  }
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index e8b8584..fb18db3 100644
+index d680476..5d1628b 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -6721,6 +6721,7 @@ nmv2_ios_root_unlocked:
+@@ -6885,6 +6885,7 @@ nmv2_ios_root_unlocked:
              const uint64_t a840Fsync = statsGen8 ? nm_pm4_a8xx_get_a840_fast_sync_barriers() : 0ULL;
              const uint64_t a840Ubwc = statsGen8 ? nm_pm4_a8xx_get_a840_ubwc_passes() : 0ULL;
              const uint64_t a840Comp = statsGen8 ? nm_pm4_a8xx_get_a840_compositor_sysmem() : 0ULL;
@@ -678,7 +687,7 @@ index e8b8584..fb18db3 100644
              const uint64_t poolH = self->_diagOwnedPoolHits.load(std::memory_order_relaxed);
              const uint64_t poolM = self->_diagOwnedPoolMisses.load(std::memory_order_relaxed);
              const uint64_t stageA = self->_diagStagingBoAllocs.load(std::memory_order_relaxed);
-@@ -6747,7 +6748,7 @@ nmv2_ios_root_unlocked:
+@@ -6911,7 +6912,7 @@ nmv2_ios_root_unlocked:
                     "nmv2-pass-emit submits=%u gmem=%llu sysmem=%llu a740_demote=%llu msaa_gmem=%llu "
                     "fb_gmem=%llu fb_sysmem=%llu pool_h=%llu pool_m=%llu stage_a=%llu "
                     "ios_h=%llu ios_ah=%llu ios_m=%llu ios_e=%llu ios_rej=%llu/%llu/%llu/%llu nc_h=%llu nc_m=%llu th=%llu tm=%llu sa=%llu "
@@ -687,7 +696,7 @@ index e8b8584..fb18db3 100644
                     n,
                     (unsigned long long)ps.gmem_emitted,
                     (unsigned long long)ps.sysmem_emitted,
-@@ -6774,7 +6775,8 @@ nmv2_ios_root_unlocked:
+@@ -6938,7 +6939,8 @@ nmv2_ios_root_unlocked:
                     (unsigned long long)a840Small,
                     (unsigned long long)a840Fsync,
                     (unsigned long long)a840Ubwc,
@@ -698,10 +707,10 @@ index e8b8584..fb18db3 100644
      };
      if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index 9acdb36..405e153 100644
+index f2dd6e7..ce35409 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
-@@ -348,6 +348,26 @@ pub enum Pm4Route {
+@@ -291,6 +291,26 @@ pub enum Pm4Route {
      Refuse,
  }
  
@@ -728,7 +737,7 @@ index 9acdb36..405e153 100644
  #[must_use]
  pub fn pm4_route_for_chip(chip_id: u32) -> Pm4Route {
      use backend_xnu_adreno::chip::{lookup_chip_profile, AdrenoGeneration};
-@@ -529,7 +549,7 @@ struct DeviceInner {
+@@ -476,7 +496,7 @@ struct DeviceInner {
      root_dirty_byte_range: metal_plan::FxHashMap<u64, Option<(u64, u64)>>,
      /// R15-1: Reusable Phase 3 set of verified Managed NoCopy root IDs for O(1) lookup.
      managed_roots_phase3: metal_plan::FxHashSet<u64>,
@@ -737,7 +746,7 @@ index 9acdb36..405e153 100644
      /// `(as_generation, token, gpu_va, size_bytes)`.
      lrz_scratch_bo: Option<(u64, NmResourceToken, u64, u32)>,
      lrz_last_used: Option<std::time::Instant>,
-@@ -7682,8 +7702,8 @@ fn batch_commit_impl(
+@@ -7859,8 +7879,8 @@ fn batch_commit_impl(
                      matches!(std::env::var("NATIVE_METAL_DISABLE_LRZ").as_deref(), Ok(v) if !v.is_empty() && v != "0")
                  });
                  if !lrz_disabled {
@@ -748,7 +757,7 @@ index 9acdb36..405e153 100644
                      let has_depth_rp = prepared.telemetry.depth_pass_count > 0;
                      let need_alloc = match g.lrz_scratch_bo {
                          Some((saved_gen, _, va, sz)) if saved_gen == as_gen && va != 0 && sz > 0 => {
-@@ -7706,16 +7726,16 @@ fn batch_commit_impl(
+@@ -7883,16 +7903,16 @@ fn batch_commit_impl(
                              }
                              g.lrz_last_used = None;
                          }
@@ -769,7 +778,7 @@ index 9acdb36..405e153 100644
                              visibility: NmVisibilityContract {
                                  coherency_mode: CoherencyMode::OwnedCoherent as u32,
                                  cpu_access_mask: 3,
-@@ -7726,7 +7746,7 @@ fn batch_commit_impl(
+@@ -7903,7 +7923,7 @@ fn batch_commit_impl(
                          };
                          if let Ok(desc) = g.backend.allocate_or_import(&req) {
                              if let Some((ptr, len)) = g.backend.bo_cpu_ptr(desc.token) {
@@ -778,7 +787,7 @@ index 9acdb36..405e153 100644
                                  if !ptr.is_null() && zero_n > 0 {
                                      unsafe {
                                          core::ptr::write_bytes(ptr, 0, zero_n);
-@@ -7735,7 +7755,7 @@ fn batch_commit_impl(
+@@ -7912,7 +7932,7 @@ fn batch_commit_impl(
                              }
                              let _ = g.backend.make_gpu_visible(desc.token);
                              lrz_va = desc.gpu_addr.va;
@@ -787,7 +796,7 @@ index 9acdb36..405e153 100644
                              lrz_reset = true;
                              g.lrz_scratch_bo = Some((as_gen, desc.token, lrz_va, lrz_bytes));
                              g.lrz_last_used = Some(std::time::Instant::now());
-@@ -7831,8 +7851,8 @@ fn batch_commit_impl(
+@@ -8063,8 +8083,8 @@ fn batch_commit_impl(
                  }
                  return NM_V2_ERR_UNSUPPORTED;
              }
@@ -798,7 +807,7 @@ index 9acdb36..405e153 100644
              let (lrz_scratch_va, lrz_scratch_bytes) =
                  if lrz_on { (lrz_scratch_va, lrz_scratch_bytes) } else { (0, 0) };
              static GMEM_IB2_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-@@ -9105,8 +9125,19 @@ mod tests {
+@@ -9288,8 +9308,19 @@ mod tests {
              assert_eq!(nm_v2_device_get_info(dev, &mut info), NM_V2_OK);
              assert_eq!(info.chip_id, chip, "{mock:?}");
              assert_eq!(pm4_route_for_chip(d.chip_id), route, "{mock:?}");
@@ -820,3 +829,6 @@ index 9acdb36..405e153 100644
              let ubwc = xnu_batch_flags_for_chip(chip) & native_metal_schema::batch_flags::ALLOW_UBWC;
              assert_eq!(
                  ubwc == 0,
+-- 
+2.43.0
+

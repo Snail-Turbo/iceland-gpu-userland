@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 07:07:42 +0200
-Subject: [PATCH 02/22] a840: Adreno 840 (a8xx_gen2) chip profile; accept
+Subject: [PATCH 02/46] a840: Adreno 840 (a8xx_gen2) chip profile; accept
  0x44050a31
 
 chip.rs: ADRENO840_PROFILE with the gen2 values from Mesa 85fda3b
@@ -35,10 +35,17 @@ Host: cargo test schema 4/4, backend-xnu-adreno 17/17, metal-plan
 28/28, native-metal-v2-ffi 24/24.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../include/air_to_nir/air_to_nir_cabi.h      |   1 +
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp        |   6 +-
+ cpp/air-to-nir/src/ir3_pipeline.cpp           |  11 +-
+ rust/backend-xnu-adreno/src/chip.rs           | 239 +++++++++++++++++-
+ .../include/native_metal/resource_contract.h  |  22 ++
+ schema/rust/src/resource.rs                   |  38 ++-
+ 6 files changed, 300 insertions(+), 17 deletions(-)
 
 diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
-index b9ba518..b631869 100644
+index 3bb2e30..dca218d 100644
 --- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
 +++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
 @@ -16,6 +16,7 @@ extern "C" {
@@ -50,10 +57,10 @@ index b9ba518..b631869 100644
  #define NM_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
  #define NM_AIR_INVALID_REGID        UINT32_C(0xFC)
 diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-index d9f2437..4a7ba9c 100644
+index d567832..47a8ea5 100644
 --- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-@@ -197,7 +197,9 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
+@@ -223,7 +223,9 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
      *out_compiler = nullptr;
      const bool is_a7xx = (chip_id == NM_AIR_CHIP_ADRENO_740 || chip_id == NM_AIR_CHIP_ADRENO_750);
      const bool is_a830 = (chip_id == NM_AIR_CHIP_ADRENO_830 || chip_id == NM_AIR_CHIP_ADRENO_830_KGSL);
@@ -64,7 +71,7 @@ index d9f2437..4a7ba9c 100644
  
      auto *ctx = static_cast<NmAirCompiler *>(std::calloc(1, sizeof(NmAirCompiler)));
      if (!ctx) return NM_AIR_ERR_OUT_OF_MEMORY;
-@@ -207,7 +209,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
+@@ -233,7 +235,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
      ctx->dev_id.chip_id = chip_id;
      const struct fd_dev_info *info = fd_dev_info_raw(&ctx->dev_id);
      const unsigned gen = fd_dev_gen(&ctx->dev_id);
@@ -74,10 +81,10 @@ index d9f2437..4a7ba9c 100644
          std::free(ctx);
          return NM_AIR_ERR_UNSUPPORTED_CHIP;
 diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
-index 822c2e2..bef6766 100644
+index eeeb3bd..7144b03 100644
 --- a/cpp/air-to-nir/src/ir3_pipeline.cpp
 +++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
-@@ -811,12 +811,11 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+@@ -944,12 +944,11 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
      if (entry.stage == AirStage::Compute && v->cs.round_robin_mode)      refl.flags |= NM_AIR_REFL_CS_ROUND_ROBIN;
      if (entry.stage == AirStage::Compute && v->has_barrier)              refl.flags |= NM_AIR_REFL_CS_HAS_BARRIER;
      if (compiler->info->props.load_shader_consts_via_preamble)           refl.flags |= NM_AIR_REFL_PREAMBLE_CONSTS;
@@ -536,3 +543,6 @@ index 44573de..edb7f1e 100644
  #[repr(u32)]
  #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
  pub enum BackendKind {
+-- 
+2.43.0
+

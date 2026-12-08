@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 02:08:53 +0200
-Subject: [PATCH 10/22] M3b live route: A840 submits through the A8XX emitter
+Subject: [PATCH 10/46] M3b live route: A840 submits through the A8XX emitter
  instance (pm4_backend_ready after M4-lite)
 
 - backend-xnu-adreno: ADRENO840_PROFILE.pm4_backend_ready = true. The A8XX emitter's output passed
@@ -22,7 +22,15 @@ live-route test g++ / clang++ (ASan / UBSan) PASS for 8 + 8 batches; the A840 li
 decode with 0 unknown regs / packets / undecoded bits and pass the CP-protect check.
 sheng: nothing (sheng's NativeMetal has no gen8 route).
 
-Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h |   5 +-
+ cpp/pm4-a8xx/tests/a8xx_live_route_test.cpp   | 178 ++++++++++++++++++
+ rust/backend-xnu-adreno/src/chip.rs           |  12 +-
+ rust/native-metal-v2-ffi/src/lib.rs           |  37 +++-
+ schema/rust/src/resource.rs                   |   2 +-
+ 5 files changed, 221 insertions(+), 13 deletions(-)
+ create mode 100644 cpp/pm4-a8xx/tests/a8xx_live_route_test.cpp
 
 diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
 index cddb206..0f728c3 100644
@@ -262,10 +270,10 @@ index 503246a..75c21c0 100644
          assert_eq!(g.sub_gen, 2);
          assert!(!g.has_fs_tex_prefetch);
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index 397f928..33d73c0 100644
+index b2dc894..8053615 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
-@@ -332,7 +332,7 @@ unsafe extern "C" {
+@@ -275,7 +275,7 @@ unsafe extern "C" {
  
  /// NM0: which PM4 emitter instantiation serves a chip, decided by the backend's chip profile
  /// (`backend_xnu_adreno::chip`). Gen8 chips get the A8XX instantiation only when their profile says
@@ -274,7 +282,7 @@ index 397f928..33d73c0 100644
  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
  pub enum Pm4Route {
      A7xx,
-@@ -7733,7 +7733,7 @@ fn batch_commit_impl(
+@@ -7965,7 +7965,7 @@ fn batch_commit_impl(
          }
          #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
          let borrowed_pm4 = {
@@ -283,7 +291,7 @@ index 397f928..33d73c0 100644
              let route = pm4_route_for_chip(d.chip_id);
              if route == Pm4Route::Refuse {
                  if let Ok(mut g) = d.inner.lock() {
-@@ -8970,16 +8970,43 @@ mod tests {
+@@ -9153,16 +9153,43 @@ mod tests {
          // A7XX chips keep the upstream emitter; A750 has no chip.rs profile but is A7XX.
          assert_eq!(pm4_route_for_chip(0x4305_0A01), Pm4Route::A7xx);
          assert_eq!(pm4_route_for_chip(0x4305_1401), Pm4Route::A7xx);
@@ -343,3 +351,6 @@ index edb7f1e..c446e3c 100644
  #[inline]
  pub const fn is_supported_adreno_chip(chip_id: u32) -> bool {
      chip_id == ADRENO740_CHIP_ID || chip_id == ADRENO750_CHIP_ID || chip_id == ADRENO840_CHIP_ID
+-- 
+2.43.0
+

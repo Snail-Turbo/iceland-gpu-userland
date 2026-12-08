@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 14:08:14 +0200
-Subject: [PATCH] pm4-a8xx: UBWC colour render targets on the Adreno 840
+Subject: [PATCH 24/46] pm4-a8xx: UBWC colour render targets on the Adreno 840
 
 The gen8 route ran without UBWC: every owned render target was linear,
 so a GMEM pass loaded from and resolved to a linear surface and a sysmem
@@ -57,7 +57,16 @@ expectations now expect UBWC like the A740 ones. Not run on a GPU: what
 a 0xFF flag byte means to the A840's UBWC 6.0 decoder is taken from the
 A7XX route, not from a source for this chip.
 
-Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../include/pm4_a8xx/descriptors_a8xx.h       |  5 +-
+ cpp/pm4-a8xx/src/descriptors_a8xx.cpp         | 34 ++++++++++-
+ cpp/pm4-a8xx/tests/a8xx_desc_route_test.cpp   | 61 ++++++++++++++++---
+ .../NativeAdrenoMetalV2.mm                    | 17 +++++-
+ .../tests/nmv2_objc_runtime_test.mm           | 32 +++-------
+ rust/backend-xnu-adreno/src/lib.rs            | 21 +++++--
+ rust/native-metal-v2-ffi/src/lib.rs           | 24 +++++---
+ 7 files changed, 144 insertions(+), 50 deletions(-)
 
 diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h b/cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h
 index c08928f..7211e2b 100644
@@ -229,10 +238,10 @@ index 27d3c8f..7359ee3 100644
      return 0;
  }
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index a965b82..298fa0a 100644
+index 6b5a7cc..87dc27f 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -2511,10 +2511,18 @@ static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 64ULL * 1024ULL * 1
+@@ -2603,10 +2603,18 @@ static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 64ULL * 1024ULL * 1
  static inline NSUInteger nm_v2_pipeline_cache_max_entries(void) {
      return nm_v2_is_window_server_proc() ? 256u : 128u;
  }
@@ -254,7 +263,7 @@ index a965b82..298fa0a 100644
  }
  
  // MTLDevice identity strings keyed on the chip id from GetDeviceInfo (A740 when unknown / host mock).
-@@ -30049,8 +30057,11 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+@@ -31159,8 +31167,11 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
          mips == 1 && layers == 1 &&
          desc.width >= NM_A740_UBWC_MIN_WIDTH &&
          ((isDepthStencil && nm_v2_is_depth_ubwc_format(fmt) &&
@@ -346,10 +355,10 @@ index 055e434..dfc34f0 100644
  
      // Shared linear texture pool hit MUST still zero previous owner's pixels!
 diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
-index ff4438e..a2ddb20 100644
+index 5684045..5395f6e 100644
 --- a/rust/backend-xnu-adreno/src/lib.rs
 +++ b/rust/backend-xnu-adreno/src/lib.rs
-@@ -2728,13 +2728,16 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
+@@ -2773,13 +2773,16 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
              } else {
                  // Phase 3 Layer 3/5: Strictly validate owned UBWC 4.0 (1x/2x/4x MSAA) and TILE6_3 surfaces
                  // BEFORE allocating kernel BO (#228.2).
@@ -369,7 +378,7 @@ index ff4438e..a2ddb20 100644
                      ));
                  }
                  let ubwc_layout = if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
-@@ -4227,7 +4230,7 @@ mod tests {
+@@ -4395,7 +4398,7 @@ mod tests {
      }
  
      #[test]
@@ -378,7 +387,7 @@ index ff4438e..a2ddb20 100644
          // Our A840 kernel: chip 0x44050a31, 18 MiB GMEM, UBWC 6; Query flags HostImport | OwnedCoherent only.
          let mut backend = XnuAdrenoBackend::new(MockXnuTransport::iceland_a840(), 1).unwrap();
          let di = backend.device_info();
-@@ -4256,8 +4259,16 @@ mod tests {
+@@ -4424,8 +4427,16 @@ mod tests {
              },
              external_handle: None,
          };
@@ -397,10 +406,10 @@ index ff4438e..a2ddb20 100644
          assert_eq!(lin.visibility.capability_flags & visibility_flags::UBWC_APPROVED_BY_BACKEND, 0);
          // The 2-slice A840 and the Linux-reported id stay refused at open.
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index 69dcb3c..9acdb36 100644
+index 2981bd7..f2dd6e7 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
-@@ -571,11 +571,12 @@ const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLI
+@@ -521,11 +521,12 @@ const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLI
      | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
      | native_metal_schema::batch_flags::ALLOW_UBWC;
  
@@ -416,7 +425,7 @@ index 69dcb3c..9acdb36 100644
          XNU_BATCH_FLAGS & !native_metal_schema::batch_flags::ALLOW_UBWC
      } else {
          XNU_BATCH_FLAGS
-@@ -9025,8 +9026,12 @@ mod tests {
+@@ -9208,8 +9209,12 @@ mod tests {
          assert_eq!(info.gmem_bytes, 18 << 20);
          assert_eq!(info.owned_coherent, 1);
          assert_eq!((info.va_start, info.va_size), (0x1_0000_0000, 0x1_0000_0000));
@@ -431,7 +440,7 @@ index 69dcb3c..9acdb36 100644
          assert_eq!(xnu_batch_flags_for_chip(ADRENO740_CHIP_ID), XNU_BATCH_FLAGS);
          assert_eq!(xnu_batch_flags_for_chip(0x4305_1401), XNU_BATCH_FLAGS);
  
-@@ -9100,9 +9105,14 @@ mod tests {
+@@ -9283,9 +9288,14 @@ mod tests {
              assert_eq!(nm_v2_device_get_info(dev, &mut info), NM_V2_OK);
              assert_eq!(info.chip_id, chip, "{mock:?}");
              assert_eq!(pm4_route_for_chip(d.chip_id), route, "{mock:?}");
@@ -448,3 +457,6 @@ index 69dcb3c..9acdb36 100644
              nm_v2_device_destroy(dev);
          }
      }
+-- 
+2.43.0
+

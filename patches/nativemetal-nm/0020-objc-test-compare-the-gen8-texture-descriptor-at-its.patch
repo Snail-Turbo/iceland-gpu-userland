@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 17:52:52 +0200
-Subject: [PATCH 20/22] objc test: compare the gen8 texture descriptor at its
+Subject: [PATCH 19/46] objc test: compare the gen8 texture descriptor at its
  own words in r7 (iceland NMNEXT 0016)
 
 test_r7_single_sample_and_staging_pool checks that a 4x-declared, 1x-backed
@@ -21,7 +21,10 @@ swizzle (word 3). The A740 comparison is unchanged.
 
 Test only: no driver code changes.
 
-Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../tests/nmv2_objc_runtime_test.mm                  | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
 
 diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
 index 211a467..6df067c 100644
@@ -46,3 +49,6 @@ index 211a467..6df067c 100644
  
      // Guardrail 2a: Direct-render Clear + MultisampleResolve (no deferred blit needed, 0 msaa_gmem).
      {
+-- 
+2.43.0
+

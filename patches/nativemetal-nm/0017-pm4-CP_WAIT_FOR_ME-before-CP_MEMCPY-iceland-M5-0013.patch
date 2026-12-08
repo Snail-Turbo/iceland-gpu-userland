@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 05:43:33 +0200
-Subject: [PATCH 17/22] pm4: CP_WAIT_FOR_ME before CP_MEMCPY (iceland M5 0013)
+Subject: [PATCH 16/46] pm4: CP_WAIT_FOR_ME before CP_MEMCPY (iceland M5 0013)
 
 On the A840 a compute dispatch followed by a buffer copy in one submission
 copied ~1400 words the dispatch had not yet written (CP_MEMCPY read the
@@ -12,22 +12,25 @@ cs_copy1_bar, cs_copyN, cs_copyN_bar, cs_copy1_split; NM == Turnip.
 
 Licence: MIT.
 
-Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cpp/pm4-a740/src/emitter.cpp | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
 
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
-index 9ef45a3..51e1ab7 100644
+index 62f6fd4..a575b42 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
-@@ -4785,7 +4785,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
-                         (ci + 1u < hdr.command_count) &&
-                         (commands[ci + 1u].opcode == NM_CMD_BLIT_COPY_BUFFER);
+@@ -5412,7 +5412,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         (commands[ci + 1u].opcode == NM_CMD_BLIT_COPY_BUFFER) &&
+                         !is_a2d_copy_buf_cmd(commands[ci + 1u]);
                      if (!prev_is_cp_copy) {
 -                        st = writer.ensure_budget(32, n_bos + 2, n_relocs, NM_IB_SEG_CONTAINS_BLIT);
 +                        st = writer.ensure_budget(40, n_bos + 2, n_relocs, NM_IB_SEG_CONTAINS_BLIT);
                          if (st != NM_EMIT_OK) return st;
                          st = attach_cmd_refs();
                          if (st != NM_EMIT_OK) return st;
-@@ -4796,6 +4796,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -5423,6 +5423,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                          if (st != NM_EMIT_OK) return st;
                          st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
                          if (st != NM_EMIT_OK) return st;
@@ -38,3 +41,6 @@ index 9ef45a3..51e1ab7 100644
                          st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
                          if (st != NM_EMIT_OK) return st;
                      }
+-- 
+2.43.0
+

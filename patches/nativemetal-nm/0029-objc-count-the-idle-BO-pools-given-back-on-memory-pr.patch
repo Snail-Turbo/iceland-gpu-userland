@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 17:48:11 +0200
-Subject: [PATCH] objc: count the idle BO pools given back on memory pressure,
- with an off switch
+Subject: [PATCH 27/46] objc: count the idle BO pools given back on memory
+ pressure, with an off switch
 
 NativeMetal already listens for memory pressure: the device state's
 maintenance queue has a DISPATCH_SOURCE_TYPE_MEMORYPRESSURE source
@@ -59,13 +59,19 @@ ALL1 (6 Dec): this is GBO's commit 8c61d1d placed after the LRZ commit
 the line now ends "a840_comp= a840_lrz= bo_trim_n= bo_trim_b=". Nothing
 else differs from GBO's commit.
 
-Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../NativeAdrenoMetalV2.mm                    | 154 ++++++++++++++----
+ objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h   |   2 +
+ .../tests/nmv2_objc_runtime_test.mm           |  82 ++++++++++
+ rust/native-metal-v2-ffi/src/lib.rs           |  29 ++++
+ 4 files changed, 235 insertions(+), 32 deletions(-)
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index fb18db3..e155c1b 100644
+index 5d1628b..00da7bd 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -2229,6 +2229,9 @@ static inline BOOL nm_v2_gpu_timestamps_enabled(void) {
+@@ -2307,6 +2307,9 @@ struct NMV2CmdPhysAccess {
      std::atomic<uint64_t> _diagOwnedPoolHits;
      std::atomic<uint64_t> _diagOwnedPoolMisses;
      std::atomic<uint64_t> _diagStagingBoAllocs;
@@ -75,7 +81,7 @@ index fb18db3..e155c1b 100644
      NSMutableArray<NMV2IoSurfaceRoot *> *_idleIoSurfaceLru;
      NSMutableArray<NMV2IoSurfaceRoot *> *_pendingDestroyIoSurfaceRoots;
      uint64_t _idleIoSurfaceBytes;
-@@ -2315,7 +2318,7 @@ static inline BOOL nm_v2_gpu_timestamps_enabled(void) {
+@@ -2399,7 +2402,7 @@ struct NMV2CmdPhysAccess {
                                             outOffset:(uint64_t *)outOffset;
  - (BOOL)_tryRecycleSharedTransientBoResource:(NmV2ResourceInfo)res epoch:(uint64_t)epoch;
  - (void)_reapPendingSharedTransientBos;
@@ -84,7 +90,7 @@ index fb18db3..e155c1b 100644
  - (void)_scheduleIoSurfaceSweepForDeadlineNs:(uint64_t)deadlineNs;
  - (void)_destroyMarkedIoSurfaceRoots:(NSArray<NMV2IoSurfaceRoot *> *)roots;
  - (void)_reapPendingDestroyIoSurfaceRoots;
-@@ -2349,7 +2352,7 @@ static inline BOOL nm_v2_gpu_timestamps_enabled(void) {
+@@ -2433,7 +2436,7 @@ struct NMV2CmdPhysAccess {
                                    offset:(uint64_t)offset
                                      size:(uint64_t)size;
  - (void)_reapPendingSmallBufSlices;
@@ -93,7 +99,7 @@ index fb18db3..e155c1b 100644
  - (void)_releaseIdleShaderAndSdsSlabs;
  - (BOOL)_allocShaderBinaryBytes:(uint64_t)codeBytes
                            bytes:(const void *)srcBytes
-@@ -2374,7 +2377,8 @@ static inline BOOL nm_v2_gpu_timestamps_enabled(void) {
+@@ -2466,7 +2469,8 @@ struct NMV2CmdPhysAccess {
  - (uint64_t)_currentOwnedBoPoolEpoch;
  - (BOOL)_tryRecycleOwnedBo:(const NMV2PooledOwnedBo &)entry;
  - (uint64_t)_trimExpiredOwnedTexBosAtNs:(uint64_t)nowNs;
@@ -103,7 +109,7 @@ index fb18db3..e155c1b 100644
  - (void)_reclaimGpuMemoryForAllocFailure;
  - (void)_trackVolatileResource:(id)res;
  - (void)_untrackVolatileResource:(id)res;
-@@ -2463,6 +2467,28 @@ static inline BOOL nm_v2_gpu_timestamps_enabled(void) {
+@@ -2555,6 +2559,28 @@ struct NMV2CmdPhysAccess {
  // submit (`_diagSubmitCount`), pipeline-cache lookup and pooled transient-BO allocation also takes.
  #define NMV2_AIR_COMPILER_LOCK(st) NMV2_LOCK_RAW((st)->_airCompilerLock)
  
@@ -132,7 +138,7 @@ index fb18db3..e155c1b 100644
  static constexpr uint64_t kNMV2TransientPoolMaxBoBytes = 4ULL * 1024ULL * 1024ULL;
  static constexpr NSUInteger kNMV2TransientPoolMaxCount = 256u;
  static constexpr size_t kNMV2PendingSharedTransientMax = 64u;
-@@ -2630,6 +2656,8 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
+@@ -2731,6 +2757,8 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
      _diagTransientPoolMisses.store(0ULL, std::memory_order_relaxed);
      _diagOwnedPoolHits.store(0ULL, std::memory_order_relaxed);
      _diagOwnedPoolMisses.store(0ULL, std::memory_order_relaxed);
@@ -141,7 +147,7 @@ index fb18db3..e155c1b 100644
      _idleIoSurfaceLru = [[NSMutableArray alloc] init];
      _idleIoSurfaceBytes = 0ULL;
      _pendingDestroyIoSurfaceRoots = [[NSMutableArray alloc] init];
-@@ -2693,30 +2721,7 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
+@@ -2795,30 +2823,7 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
              dispatch_source_set_event_handler(_ioSurfaceMemPressureSource, ^{
                  NMV2DeviceState *strongSelf = weakSelf;
                  if (strongSelf) {
@@ -173,7 +179,7 @@ index fb18db3..e155c1b 100644
                  }
              });
              dispatch_resume(_ioSurfaceMemPressureSource);
-@@ -2726,6 +2731,59 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
+@@ -2828,6 +2833,59 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
      return self;
  }
  
@@ -233,7 +239,7 @@ index fb18db3..e155c1b 100644
  - (NMV2TransientBO *)_popTransientBOForKind:(uint16_t)kind alignedBytes:(uint64_t)alignedBytes {
      if (alignedBytes == 0ULL || alignedBytes > kNMV2TransientPoolMaxBoBytes) return nil;
      if (_hasPendingSharedTransientBos.load(std::memory_order_acquire)) {
-@@ -3027,7 +3085,8 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
+@@ -3129,7 +3187,8 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
      }
  }
  
@@ -243,7 +249,7 @@ index fb18db3..e155c1b 100644
      __attribute__((objc_precise_lifetime)) NSArray<NMV2TransientBO *> *evicted = nil;
      __attribute__((objc_precise_lifetime)) NMV2TransientBO *dropDesc = nil;
      __attribute__((objc_precise_lifetime)) NMV2TransientBO *dropData = nil;
-@@ -3046,12 +3105,14 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
+@@ -3148,12 +3207,14 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
              evicted = [_transientBoPool copy];
              [_transientBoPool removeAllObjects];
          }
@@ -258,7 +264,7 @@ index fb18db3..e155c1b 100644
              nm_v2_resource_destroy(_dev, it.first.token_id, it.first.token_generation,
                                     it.first.token_kind, it.first.token_flags);
          }
-@@ -3060,6 +3121,7 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
+@@ -3162,6 +3223,7 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
      dropDesc = nil;
      dropData = nil;
      evicted = nil;
@@ -266,7 +272,7 @@ index fb18db3..e155c1b 100644
  }
  
  - (uint64_t)_trimExpiredTransientBosAtNs:(uint64_t)nowNs {
-@@ -4173,7 +4235,8 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
+@@ -4275,7 +4337,8 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
      _diagSmallBufDeferredFrees.fetch_add(1ULL, std::memory_order_relaxed);
  }
  
@@ -276,7 +282,7 @@ index fb18db3..e155c1b 100644
      __attribute__((objc_precise_lifetime)) NSArray<NMV2SmallBufferSlab *> *evicted = nil;
      __attribute__((objc_precise_lifetime)) NMV2ShaderBinarySlab *oldShaderSlab = nil;
      __attribute__((objc_precise_lifetime)) NMV2StateSegmentSlab *oldSdsSlab = nil;
-@@ -4189,6 +4252,11 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
+@@ -4291,6 +4354,11 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
              oldSdsDedup.swap(_sdsDedup);
          }
          if (_idleSmallBufSlabs.count > 0) {
@@ -288,7 +294,7 @@ index fb18db3..e155c1b 100644
              evicted = [_idleSmallBufSlabs copy];
              [_idleSmallBufSlabs removeAllObjects];
          }
-@@ -4197,6 +4265,7 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
+@@ -4299,6 +4367,7 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
      oldSdsSlab = nil;
      evicted = nil;
      oldShaderSlab = nil;
@@ -296,7 +302,7 @@ index fb18db3..e155c1b 100644
  }
  
  - (void)_releaseIdleShaderAndSdsSlabs {
-@@ -4831,7 +4900,8 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
+@@ -4983,7 +5052,8 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
      return accepted;
  }
  
@@ -306,7 +312,7 @@ index fb18db3..e155c1b 100644
      std::deque<NMV2PooledOwnedBo> idleDrop;
      std::deque<NMV2PooledOwnedBo> idleTexDrop;
      std::vector<NMV2PooledOwnedBo> pendingDrop;
-@@ -4867,6 +4937,10 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
+@@ -5019,6 +5089,10 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
              }
          }
      }
@@ -317,7 +323,7 @@ index fb18db3..e155c1b 100644
  }
  
  - (void)_trackVolatileResource:(id)res {
-@@ -6722,6 +6796,8 @@ nmv2_ios_root_unlocked:
+@@ -6886,6 +6960,8 @@ nmv2_ios_root_unlocked:
              const uint64_t a840Ubwc = statsGen8 ? nm_pm4_a8xx_get_a840_ubwc_passes() : 0ULL;
              const uint64_t a840Comp = statsGen8 ? nm_pm4_a8xx_get_a840_compositor_sysmem() : 0ULL;
              const uint64_t a840Lrz = statsGen8 ? nm_pm4_a8xx_get_a840_lrz_passes() : 0ULL;
@@ -326,7 +332,7 @@ index fb18db3..e155c1b 100644
              const uint64_t poolH = self->_diagOwnedPoolHits.load(std::memory_order_relaxed);
              const uint64_t poolM = self->_diagOwnedPoolMisses.load(std::memory_order_relaxed);
              const uint64_t stageA = self->_diagStagingBoAllocs.load(std::memory_order_relaxed);
-@@ -6748,7 +6824,7 @@ nmv2_ios_root_unlocked:
+@@ -6912,7 +6988,7 @@ nmv2_ios_root_unlocked:
                     "nmv2-pass-emit submits=%u gmem=%llu sysmem=%llu a740_demote=%llu msaa_gmem=%llu "
                     "fb_gmem=%llu fb_sysmem=%llu pool_h=%llu pool_m=%llu stage_a=%llu "
                     "ios_h=%llu ios_ah=%llu ios_m=%llu ios_e=%llu ios_rej=%llu/%llu/%llu/%llu nc_h=%llu nc_m=%llu th=%llu tm=%llu sa=%llu "
@@ -335,7 +341,7 @@ index fb18db3..e155c1b 100644
                     n,
                     (unsigned long long)ps.gmem_emitted,
                     (unsigned long long)ps.sysmem_emitted,
-@@ -6776,7 +6852,9 @@ nmv2_ios_root_unlocked:
+@@ -6940,7 +7016,9 @@ nmv2_ios_root_unlocked:
                     (unsigned long long)a840Fsync,
                     (unsigned long long)a840Ubwc,
                     (unsigned long long)a840Comp,
@@ -346,7 +352,7 @@ index fb18db3..e155c1b 100644
          }
      };
      if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
-@@ -35155,6 +35233,18 @@ extern "C" void nm_v2_host_test_force_purge_volatile(id<MTLDevice> device) {
+@@ -36759,6 +36837,18 @@ extern "C" void nm_v2_host_test_force_purge_volatile(id<MTLDevice> device) {
      }
  }
  
@@ -366,7 +372,7 @@ index fb18db3..e155c1b 100644
      return nm_v2_is_raw_llvm_bitcode(bytes, len);
  }
 diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
-index b8b0d92..401940b 100644
+index a299124..d4ba513 100644
 --- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
 +++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
 @@ -97,6 +97,8 @@ int32_t nm_v2_device_reset_telemetry(NmV2Device *dev);
@@ -376,8 +382,8 @@ index b8b0d92..401940b 100644
 +/* iceland GBO: bytes of the idle IB BOs the back end holds for reuse (what nm_v2_device_purge_pools gives back). */
 +int32_t nm_v2_device_pooled_ib_bytes(NmV2Device *dev, uint64_t *out_bytes);
  int32_t nm_v2_device_sweep_idle_pools(NmV2Device *dev, uint64_t max_idle_ms, uint64_t *out_next_retry_ms);
+ int32_t nm_v2_device_fence_state(NmV2Device *dev, uint64_t *out_submitted, uint64_t *out_completed);
  int32_t nm_v2_device_trim_on_pressure(NmV2Device *dev, uint32_t *out_under_pressure);
- 
 diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
 index dfc34f0..19a2e06 100644
 --- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
@@ -486,10 +492,10 @@ index dfc34f0..19a2e06 100644
          NMV2_RUN_TEST(test_r9_air_compiler_idle_teardown);
  #endif
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index 405e153..3181547 100644
+index ce35409..1ba4979 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
-@@ -1437,6 +1437,23 @@ pub extern "C" fn nm_v2_device_purge_pools(dev: *mut NmV2Device) -> i32 {
+@@ -1415,6 +1415,23 @@ pub extern "C" fn nm_v2_device_purge_pools(dev: *mut NmV2Device) -> i32 {
      })
  }
  
@@ -513,7 +519,7 @@ index 405e153..3181547 100644
  /// Idle pool sweep called by the ObjC++ maintenance timer (non-blocking when `max_idle_ms > 0`,
  /// blocking immediate purge when `max_idle_ms == 0`). Writes milliseconds until the next required
  /// retry into `out_next_retry_ms` (0 if all idle pools are empty).
-@@ -13410,6 +13427,18 @@ mod tests {
+@@ -13593,6 +13610,18 @@ mod tests {
              assert!(!g.backend.pm4_ring_active());
              assert_eq!(g.backend.pooled_ib_count(), 0);
          }
@@ -532,3 +538,6 @@ index 405e153..3181547 100644
          assert_eq!(nm_v2_device_purge_pools(dev), NM_V2_OK);
  
          nm_v2_batch_destroy(batch);
+-- 
+2.43.0
+

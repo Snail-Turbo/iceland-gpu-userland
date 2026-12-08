@@ -5,15 +5,32 @@ job of `.github/workflows/nm.yml` may be published here. Attribution and the MIT
 
 ## Why patch series and not vendored trees
 
-The job fetches UniXNU/NativeMetal at its public commit `f884d7ea60213e366d6b3da4d3427ac151b41ad2` and applies
-`patches/nativemetal-nm/0001-0046` with `git am`, and it fetches Mesa at the public commit
+The job fetches UniXNU/NativeMetal at its public commit `e6fc48081f8ccf01c17d11fe4aabb98128549158` and applies
+`patches/nativemetal-nm/0001-0048` (no 0013 and 0023, see below) with `git am`, and it fetches Mesa at the public commit
 `64d51cb791a6b34f1eea277bf64fda9483cee065` (branch `staging/26.3`) and applies `patches/mesa-iceland-nm/0001-0103`
 with `git am`, as this repository already does for Mesa and AdrenoMetal in its other workflows (fixed public commits
 plus patches). This repository therefore carries only the changes, not the 194 upstream NativeMetal files or the Mesa
 tree, and none of the upstream NativeMetal files that have no licence marking, with the one class of exception named
 under "Mesa register files" below.
 
-## The series since 6 Dec 2026 (rebase onto NativeMetal f884d7e, Mesa pin mesa-iceland-nm)
+## The series since 8 Dec 2026 (rebase onto NativeMetal e6fc480)
+
+NativeMetal moves from `f884d7e` to `e6fc48081f8ccf01c17d11fe4aabb98128549158`: upstream's merges of its pull requests 69
+(47bc915: A750 optimisations, the AIR `sincos` lowering, the parallel MTLCompiler pool and sandboxed shader caches
+of 078fad7, separate depth / stencil attachments; breezecz) and 70 (e6fc480: 21deec4, 5d76ba3, bb12492, 2312695,
+3d30634, d611425 and their follow-ups, the commit path without the commitAndWaitUntilSubmitted stall, and 6a24ac4;
+sheng / Jelly10086), all MIT. The series is re-made on it, every patch number kept:
+
+| Patch | Now |
+|---|---|
+| 0013 | dropped: upstream bd92010 carries the same `air.sincos` / `sinpi` / `cospi` / `tanpi` / `modf` lowering |
+| 0023 | dropped: upstream reads the method's parameter `desc` itself |
+| 0043 | upstream 6a24ac4 is in the base; the patch keeps only its off switch, counters, log line and test |
+| 0001-0046 others | the same changes, conflicts with upstream's new emitter, FFI, AIR and ObjC code resolved by hand; the Adreno 840 parts unchanged (0025 / 0046 FastSync, 0044 immediates, 0045 WindowServer sysmem) |
+| 0047 | new, ours: gen8 keeps the f884d7e command stream under upstream's A7XX changes (HW VSC binning, UBWC sysmem demotion, A2D buffer copy, USE_VISIBILITY draws, GMEM epilogue IB2-skip / VPC_SO_OVERRIDE, per-pipeline SP_PS_OUTPUT_CONST, end-of-segment invalidate); files `cpp/pm4-a740/src/emitter.cpp`, `gmem_a740.cpp`, `ib_writer.cpp`, `sysmem_3d.cpp`, `cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp` (each SPDX MIT) |
+| 0048 | new: restores upstream's own `nm_v2_batch_write_timestamp` (8af4aeb) and `nm_v2_host_test_copy_last_frozen_batch` (11518e0), both by huanmeng, which bd92010 dropped; `rust/native-metal-v2-ffi/src/lib.rs` (crate licence MIT) |
+
+## The series from 6 to 7 Dec 2026 (rebase onto NativeMetal f884d7e, Mesa pin mesa-iceland-nm)
 
 Until 5 Dec 2026 the series was 18 patches (0001-0017 and 0016b) on NativeMetal `b17c4b77bed15a6de105e2e8712ad1bd095e19e8`
 with Mesa `85fda3b36405bcaea8bffc64aa4f2651dc90770d`. It is now 46 patches on `f884d7e` (upstream's merges of its

@@ -1,0 +1,241 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 15:14:01 +0200
+Subject: [PATCH 45/46] pm4: keep the gen8 stream of f884d7e under upstream's
+ A750 changes (iceland NMUP7)
+
+The base moves from f884d7e to e6fc480 (upstream PR #69, A750 optimisations,
+breezecz, and PR #70, MC120 NM-V2 coherent perf, sheng / Jelly10086; MIT).
+Several emitter changes of PR #69 commit bd92010 are A7XX code that the
+templated emitter would also run on the A830 / A840. This patch holds them
+to the A7XX instance (nm::kPm4Gen8 / NM_PM4_GEN8), so that the A840 emits
+the same command stream as on f884d7e:
+
+- HW VSC binning: vsc_bo_ready and keep_a750_vsc_transient are false on
+  gen8 (pre-VSC GMEM path as before).
+- Sysmem demotion: all_persistent_tiled63_1x counts UBWC targets on the
+  A7XX only; on gen8 a scissored multi-tile UBWC pass stays in GMEM under
+  the scissor-union clip (0034 / 0041 rules).
+- A2D buffer copy: is_a2d_copy_buf_cmd is false on gen8 (CP_MEMCPY /
+  CP_MEM_TO_MEM as before).
+- Draws: IGNORE_VISIBILITY on gen8 (USE_VISIBILITY is for the A7XX VSC).
+- GMEM epilogue: no CP_SKIP_IB2_ENABLE_* / VPC_SO_OVERRIDE(A7XX) on gen8
+  (0x9306 is VPC_PS_RAST_CNTL on the A8XX).
+- SP_PS_OUTPUT_CONST_CNTL / MASK are not rewritten per pipeline on gen8
+  (alias.rt is off there, 0011; static init zeroes them).
+- End-of-segment barrier: clean without invalidate on gen8, as f884d7e
+  (Mesa tu_EndCommandBuffer); upstream went back to clean + invalidate.
+
+Check: the 8 metal-plan example batches of f884d7e give byte-identical
+A840 (0x44050a31) streams before and after the base move; the A7XX
+streams change as upstream intends. a8xx_perf_rules_test: the A740 GMEM
+case uses a linear target, because bd92010 sends multi-tile persistent
+UBWC passes on the A7XX to sysmem.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cpp/pm4-a740/src/emitter.cpp                | 17 +++++++++++++---
+ cpp/pm4-a740/src/gmem_a740.cpp              | 17 ++++++++++------
+ cpp/pm4-a740/src/ib_writer.cpp              |  4 +++-
+ cpp/pm4-a740/src/sysmem_3d.cpp              | 22 +++++++++++++++++----
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp |  3 ++-
+ 5 files changed, 48 insertions(+), 15 deletions(-)
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index b6ab2d1..3f15cbe 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -2534,6 +2534,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     rp.depth_stencil.load_action != NM_LOAD_ACTION_LOAD &&
+                                     rp.depth_stencil.store_action == NM_STORE_ACTION_DONT_CARE;
+                                 const bool keep_a750_vsc_transient =
++                                    !nm::kPm4Gen8 &&  // iceland NMUP7 (0047): no HW VSC on gen8
+                                     !hw_vsc_disabled() &&
+                                     vsc_gmem_tiled_1x_enabled() &&
+                                     limits.vsc_bo_va != 0ULL &&
+@@ -3758,7 +3759,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         // tile replay so CP skips invisible draws & empty tiles! Works cleanly even
+                         // when scissor_clip.active is true (full-screen or sub-rect draw scissors).
+                         NmA740VscPlan vsc_plan{};
++                        // iceland NMUP7 (0047): upstream's HW VSC binning (bd92010) is A7XX code; the A830 /
++                        // A840 keep the pre-VSC GMEM path they had on f884d7e.
+                         const bool vsc_bo_ready =
++                            !nm::kPm4Gen8 &&
+                             !hw_vsc_disabled() &&
+                             limits.vsc_bo_va != 0ULL &&
+                             limits.vsc_bo_bytes >= NM_A740_VSC_MIN_BO_BYTES;
+@@ -3834,7 +3838,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 any_att = true;
+                                 const bool has_io = (att.load_action == NM_LOAD_ACTION_LOAD) ||
+                                                     (att.store_action == NM_STORE_ACTION_STORE);
+-                                if ((att.layout != NM_LAYOUT_TILED_6_3 && att.layout != NM_LAYOUT_UBWC_4) ||
++                                // iceland NMUP7 (0047): upstream bd92010 counts UBWC targets here too (A750
++                                // policy); the A830 / A840 keep the TILE6_3-only rule of f884d7e, so a
++                                // scissored UBWC pass stays in GMEM under the scissor-union clip.
++                                if ((att.layout != NM_LAYOUT_TILED_6_3 &&
++                                     (nm::kPm4Gen8 || att.layout != NM_LAYOUT_UBWC_4)) ||
+                                     !has_io || att.va == 0ULL) {
+                                     ok = false;
+                                     break;
+@@ -3850,7 +3858,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     const uint32_t ss = (ds.flags >> NM_ATT_FLAG_STENCIL_STORE_SHIFT) & 0x3u;
+                                     if (sl == NM_LOAD_ACTION_LOAD || ss == NM_STORE_ACTION_STORE) has_io = true;
+                                 }
+-                                if ((ds.layout != NM_LAYOUT_TILED_6_3 && ds.layout != NM_LAYOUT_UBWC_4) ||
++                                if ((ds.layout != NM_LAYOUT_TILED_6_3 &&
++                                     (nm::kPm4Gen8 || ds.layout != NM_LAYOUT_UBWC_4)) ||
+                                     !has_io || ds.va == 0ULL) {
+                                     ok = false;
+                                 }
+@@ -5503,7 +5512,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 }();
+                 static std::atomic<uint64_t> g_cb_a2d_n{0}, g_cb_a2d_b{0}, g_cb_cp_n{0}, g_cb_cp_b{0}, g_cb_unaligned_b{0};
+                 auto is_a2d_copy_buf_cmd = [&](const NmCommandRecord &c) -> bool {
+-                    if (disable_a2d_copy_buf || c.opcode != NM_CMD_BLIT_COPY_BUFFER) return false;
++                    // iceland NMUP7 (0047): the A2D buffer copy (bd92010) is A7XX-only; gen8 keeps
++                    // CP_MEMCPY / CP_MEM_TO_MEM as on f884d7e.
++                    if (nm::kPm4Gen8 || disable_a2d_copy_buf || c.opcode != NM_CMD_BLIT_COPY_BUFFER) return false;
+                     const uint64_t s = c.inline_args[0], d = c.inline_args[1], sz = c.inline_args[2];
+                     if (s == 0 || d == 0 || sz < a2d_copy_min_bytes || ((s | d | sz) & 3u) != 0u) return false;
+                     if (((s & 63u) != (d & 63u))) return false;
+diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
+index ee85bfe..3a5c97c 100644
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -2884,12 +2884,17 @@ NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
+     const uint32_t vis_off = 0u;
+     st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_off, 1);
+     if (st != NM_EMIT_OK) return st;
+-    st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &vis_off, 1);
+-    if (st != NM_EMIT_OK) return st;
+-    st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_LOCAL, &vis_off, 1);
+-    if (st != NM_EMIT_OK) return st;
+-    st = writer.emit_reg32(VPC_SO_OVERRIDE(A7XX, .disable = false));
+-    if (st != NM_EMIT_OK) return st;
++    // iceland NMUP7 (0047): the IB2-skip and VPC_SO_OVERRIDE resets belong to upstream's A7XX HW VSC
++    // path (bd92010), which gen8 does not run; 0x9306 is VPC_PS_RAST_CNTL on the A8XX, not
++    // VPC_SO_OVERRIDE, so the A830 / A840 keep f884d7e's epilogue.
++    if constexpr (!nm::kPm4Gen8) {
++        st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &vis_off, 1);
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_LOCAL, &vis_off, 1);
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_reg32(VPC_SO_OVERRIDE(A7XX, .disable = false));
++        if (st != NM_EMIT_OK) return st;
++    }
+ 
+     // 3. Restore canonical SYSMEM bin/window/CCU state so any subsequent Sysmem pass or A2D blit
+     //    never inherits stale GMEM tile offsets or BINW/BINH.
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index b2ba285..e7fe5df 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -298,7 +298,9 @@ NmEmitStatus IbWriter::close_current_segment(bool emit_post_barrier) {
+         // before this segment/command-buffer finishes, because the next segment/CB opens with
+         // ensure_a740_3d_static_init() -> CCU_INVALIDATE_COLOR + CACHE_INVALIDATE7 (which would
+         // otherwise discard uncleaned dirty 256-byte cache lines from A2D blits / compute!).
+-        NmEmitStatus st = emit_a740_barrier(true, true, true);
++        // iceland NMUP7 (0047): gen8 keeps f884d7e's end-of-segment clean without the invalidate
++        // (Mesa tu_EndCommandBuffer); upstream bd92010 went back to clean + invalidate for the A7XX.
++        NmEmitStatus st = emit_a740_barrier(true, !nm::kPm4Gen8, true);
+         if (st != NM_EMIT_OK) return st;
+     }
+     segment_open_ = false;
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index 0820bfa..b1e6b34 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -15,6 +15,12 @@
+ #include <cstring>
+ #include <vector>
+ 
++namespace {
++// iceland NMUP7 (0047): upstream bd92010 draws with USE_VISIBILITY for its A7XX HW VSC path; gen8 has no
++// HW VSC here and keeps f884d7e's IGNORE_VISIBILITY.
++constexpr enum pc_di_vis_cull_mode kDrawVisCull = nm::kPm4Gen8 ? IGNORE_VISIBILITY : USE_VISIBILITY;
++}  // namespace
++
+ namespace nm::pm4 {
+ namespace {
+ 
+@@ -2251,10 +2257,14 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+         .rt4 = sp_rt_mask(4), .rt5 = sp_rt_mask(5),
+         .rt6 = sp_rt_mask(6), .rt7 = sp_rt_mask(7),
+     );
++#if !NM_PM4_GEN8
+     const auto sp_ps_out_const_cntl = SP_PS_OUTPUT_CONST_CNTL(
+         NM_PM4_CHIP, .enabled = (eff_out_const_mask != 0u));
+     const auto sp_ps_out_const_mask = SP_PS_OUTPUT_CONST_MASK(
+         NM_PM4_CHIP, .dword = eff_out_const_mask);
++#else
++    (void)eff_out_const_mask;  // iceland NMUP7 (0047): not written per pipeline on gen8, see below
++#endif
+     // Sync RB_PS_OUTPUT_MASK & RB_PS_MRT_CNTL with SP on every PSO bind (#354 #2, Mesa tu_shader.cc:2600,
+     // golden 03_liquid_glass & 04_system_apps:8221-8222) so sparse/empty-output or dual-src PSOs never stall RB.
+     const auto rb_ps_out_mask = A6XX_RB_PS_OUTPUT_MASK(.dword = static_cast<uint32_t>(sp_ps_out_mask.value));
+@@ -2596,8 +2606,12 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+             sp_ps_mrt_cntl,
+             rb_ps_mrt_cntl,
+             sp_ps_out_mask,
++#if !NM_PM4_GEN8
++            // iceland NMUP7 (0047): alias.rt is off on gen8 (0011), the A8XX static init already zeroes
++            // SP_PS_OUTPUT_CONST_CNTL / MASK, and f884d7e did not rewrite them per pipeline there.
+             sp_ps_out_const_cntl,
+             sp_ps_out_const_mask,
++#endif
+             rb_ps_out_mask,
+             sp_ps_out_cntl,
+             rb_ps_out_cntl,
+@@ -4090,7 +4104,7 @@ NmEmitStatus emit_draw_primitives(IbWriter &writer, uint32_t prim_type, uint32_t
+     const auto d0 = CP_DRAW_INDX_OFFSET_0(
+         .prim_type = pt,
+         .source_select = DI_SRC_SEL_AUTO_INDEX,
+-        .vis_cull = USE_VISIBILITY,
++        .vis_cull = kDrawVisCull,
+     );
+     const uint32_t pkt[3] = {
+         static_cast<uint32_t>(d0.value),
+@@ -4159,7 +4173,7 @@ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type,
+     const auto d0 = CP_DRAW_INDX_OFFSET_0(
+         .prim_type = pt,
+         .source_select = DI_SRC_SEL_DMA,
+-        .vis_cull = USE_VISIBILITY,
++        .vis_cull = kDrawVisCull,
+         .index_size = is_u32 ? INDEX4_SIZE_32_BIT : INDEX4_SIZE_16_BIT,
+     );
+     // Word 6 is MAX_INDICES (element count, NOT byte length; Mesa tu_cmd_buffer.cc:9085, #336 P0 #4).
+@@ -4209,7 +4223,7 @@ NmEmitStatus emit_draw_primitives_indirect(IbWriter &writer, uint32_t prim_type,
+     const uint32_t w0 =
+         A6XX_CP_DRAW_INDIRECT_MULTI_0_PRIM_TYPE(pt) |
+         A6XX_CP_DRAW_INDIRECT_MULTI_0_SOURCE_SELECT(DI_SRC_SEL_AUTO_INDEX) |
+-        A6XX_CP_DRAW_INDIRECT_MULTI_0_VIS_CULL(USE_VISIBILITY);
++        A6XX_CP_DRAW_INDIRECT_MULTI_0_VIS_CULL(kDrawVisCull);
+     const uint32_t w1 =
+         A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(INDIRECT_OP_NORMAL) |
+         A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(vs_dp_dst_off);
+@@ -4276,7 +4290,7 @@ NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t pr
+     const uint32_t w0 =
+         A6XX_CP_DRAW_INDIRECT_MULTI_0_PRIM_TYPE(pt) |
+         A6XX_CP_DRAW_INDIRECT_MULTI_0_SOURCE_SELECT(DI_SRC_SEL_DMA) |
+-        A6XX_CP_DRAW_INDIRECT_MULTI_0_VIS_CULL(USE_VISIBILITY) |
++        A6XX_CP_DRAW_INDIRECT_MULTI_0_VIS_CULL(kDrawVisCull) |
+         A6XX_CP_DRAW_INDIRECT_MULTI_0_INDEX_SIZE(is_u32 ? INDEX4_SIZE_32_BIT : INDEX4_SIZE_16_BIT);
+     const uint32_t w1 =
+         A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(INDIRECT_OP_INDEXED) |
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index 261a6a3..ef6710f 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -521,7 +521,8 @@ void test_pass_mode_rules(bool on, bool comp_off, uint32_t sf_mode, const char *
+          false, true, true},
+         {"A840 linear 3392x2400 9 draws", kA840, true, {NM_RENDER_MODE_GMEM, 3392, 2400, 9, NM_LOAD_ACTION_LOAD},
+          false},
+-        {"A740 UBWC 1024x768 9 draws", kA740, false, {NM_RENDER_MODE_GMEM, 1024, 768, 9, NM_LOAD_ACTION_LOAD, true},
++        // A740 linear (upstream bd92010 sends multi-tile persistent UBWC passes on the A7XX to sysmem).
++        {"A740 linear 1024x768 9 draws", kA740, false, {NM_RENDER_MODE_GMEM, 1024, 768, 9, NM_LOAD_ACTION_LOAD},
+          false},
+         // Scissored passes (SET_VIEWPORT_SCISSOR in the pass): upstream's rule, both A840 rules leave them in GMEM.
+         {"A840 256x256 1 draw scissored", kA840, true, {NM_RENDER_MODE_GMEM, 256, 256, 1, NM_LOAD_ACTION_LOAD},
+-- 
+2.43.0
+

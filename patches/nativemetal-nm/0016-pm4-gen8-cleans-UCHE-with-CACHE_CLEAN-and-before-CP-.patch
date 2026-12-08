@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 05:01:47 +0200
-Subject: [PATCH 16/22] pm4: gen8 cleans UCHE with CACHE_CLEAN and before CP
+Subject: [PATCH 15/46] pm4: gen8 cleans UCHE with CACHE_CLEAN and before CP
  reads (iceland M5 0012)
 
 On the A840 (gen8) the barrier cleaned UCHE with CACHE_FLUSH7; Turnip on the
@@ -15,15 +15,19 @@ copy stale words (iceland m5b: ~1420 of 65536 words, varying per run).
 
 Licence: MIT (this patch); NativeMetal MIT.
 
-Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cpp/pm4-a740/src/emitter.cpp   |  7 ++++++-
+ cpp/pm4-a740/src/ib_writer.cpp | 10 +++++++---
+ 2 files changed, 13 insertions(+), 4 deletions(-)
 
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
-index 7ac9adc..9ef45a3 100644
+index c79265e..62f6fd4 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
-@@ -4785,10 +4785,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
-                         (ci + 1u < hdr.command_count) &&
-                         (commands[ci + 1u].opcode == NM_CMD_BLIT_COPY_BUFFER);
+@@ -5412,10 +5412,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         (commands[ci + 1u].opcode == NM_CMD_BLIT_COPY_BUFFER) &&
+                         !is_a2d_copy_buf_cmd(commands[ci + 1u]);
                      if (!prev_is_cp_copy) {
 -                        st = writer.ensure_budget(4, n_bos + 2, n_relocs, NM_IB_SEG_CONTAINS_BLIT);
 +                        st = writer.ensure_budget(32, n_bos + 2, n_relocs, NM_IB_SEG_CONTAINS_BLIT);
@@ -39,26 +43,31 @@ index 7ac9adc..9ef45a3 100644
                          if (st != NM_EMIT_OK) return st;
                          st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
 diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
-index 97f71dc..6b634b5 100644
+index ff2e4b6..6bcaefa 100644
 --- a/cpp/pm4-a740/src/ib_writer.cpp
 +++ b/cpp/pm4-a740/src/ib_writer.cpp
-@@ -660,7 +660,7 @@ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_read
+@@ -913,7 +913,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
      const bool want_ccu_inv =
-         (clean_ccu && invalidate_reads) && (did_clean || !barrier_ccu_invalidated_);
+         (eff_clean_ccu && invalidate_reads) && (did_clean || !barrier_ccu_invalidated_);
      const bool want_uche_inv =
 -        (invalidate_reads || (is_a750() && want_uche_clean)) &&
 +        (invalidate_reads || (is_a7xx_gen3_or_gen8() && want_uche_clean)) &&
          (did_clean || !barrier_uche_invalidated_);
      if (!did_clean && !want_ccu_inv && !want_uche_inv && barrier_wfi_done_) {
          return NM_EMIT_OK;
-@@ -700,9 +700,13 @@ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_read
-             NmEmitStatus st = emit_ev(CCU_RESOLVE_CLEAN);
+@@ -959,7 +959,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
              if (st != NM_EMIT_OK) return st;
+             emitted_resolve_clean = true;
          }
 -        if (is_a750()) {
 +        if (is_a7xx_gen3_or_gen8()) {
+             if (log_fast_sync_enabled()) {
+                 g_fs_d_uche_clean.fetch_add(1u, std::memory_order_relaxed);
+                 if (src_stages == 0u || dst_stages == 0u) {
+@@ -972,6 +972,10 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
+             }
              // Adreno 750 ubwc_coherency_quirk (Mesa tu_cmd_buffer.cc:10298):
-             // emit CACHE_CLEAN before WFI + CACHE_INVALIDATE7.
+             // emit CACHE_CLEAN before CACHE_INVALIDATE7.
 +            // M5 (0012): gen8 too. Turnip cleans UCHE with CACHE_CLEAN (fd_gpu_events<A7XX+> FD_CACHE_CLEAN,
 +            // MIT) and never emits CACHE_FLUSH7; its A840 cs_ssbo stream (m4kit2 20261205-033219) is
 +            // CCU_CLEAN_COLOR, CCU_CLEAN_DEPTH, CACHE_CLEAN after CP_EXEC_CS, and our kernel's fence event is
@@ -66,7 +75,7 @@ index 97f71dc..6b634b5 100644
              NmEmitStatus st = emit_ev(CACHE_CLEAN);
              if (st != NM_EMIT_OK) return st;
          } else {
-@@ -780,7 +784,7 @@ NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
+@@ -1099,7 +1103,7 @@ NmEmitStatus IbWriter::emit_a740_fb_fetch_barrier() {
      if (st != NM_EMIT_OK) return st;
      st = emit_ev(CCU_RESOLVE_CLEAN);
      if (st != NM_EMIT_OK) return st;
@@ -75,3 +84,6 @@ index 97f71dc..6b634b5 100644
          st = emit_ev(CACHE_CLEAN);
          if (st != NM_EMIT_OK) return st;
      }
+-- 
+2.43.0
+

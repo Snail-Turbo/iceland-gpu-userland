@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 07:07:42 +0200
-Subject: [PATCH 01/22] a830: import Elden's OS-neutral A830 (gen8) delta onto
+Subject: [PATCH 01/46] a830: import Elden's OS-neutral A830 (gen8) delta onto
  87877edc
 
 Source: Thxsry/unixnu-elden 79eaf1d gpu-metal/native-metal-a830/
@@ -32,10 +32,43 @@ gate now takes A740, A750 and A830; revision string
 air-to-nir-v13-a750r3+a830.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../include/air_to_nir/air_to_nir_cabi.h      |   11 +-
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp        |   10 +-
+ cpp/air-to-nir/src/ir3_pipeline.cpp           |   19 +-
+ cpp/air-to-nir/tests/test_air_a830.cpp        |  314 +++++
+ .../generated/a8xx_descriptors.xml.h          |  451 ++++++
+ .../mesa-registers/generated/a8xx_enums.xml.h |  319 +++++
+ .../include/pm4_a830/descriptors_a830.h       |  185 +++
+ .../include/pm4_a830/mesa_a830_regs.hpp       |   61 +
+ cpp/pm4-a830/include/pm4_a830/pm4_a830.hpp    |  195 +++
+ cpp/pm4-a830/src/descriptors_a830.cpp         |  746 ++++++++++
+ cpp/pm4-a830/src/pm4_a830.cpp                 | 1231 +++++++++++++++++
+ cpp/pm4-a830/tests/pm4_a830_test.cpp          |  321 +++++
+ ...y-to-ssa-follow-chained-removed-phis.patch |   32 +
+ ...nir-opt-preamble-promote-load-global.patch |   24 +
+ ...04-darwin-host-freedreno-tools-build.patch |   94 ++
+ rust/backend-xnu-adreno/src/chip.rs           |  179 +++
+ rust/backend-xnu-adreno/src/lib.rs            |    1 +
+ .../include/native_metal/resource_contract.h  |   20 +
+ schema/rust/src/resource.rs                   |   21 +
+ 19 files changed, 4223 insertions(+), 11 deletions(-)
+ create mode 100644 cpp/air-to-nir/tests/test_air_a830.cpp
+ create mode 100644 cpp/pm4-a740/third_party/mesa-registers/generated/a8xx_descriptors.xml.h
+ create mode 100644 cpp/pm4-a740/third_party/mesa-registers/generated/a8xx_enums.xml.h
+ create mode 100644 cpp/pm4-a830/include/pm4_a830/descriptors_a830.h
+ create mode 100644 cpp/pm4-a830/include/pm4_a830/mesa_a830_regs.hpp
+ create mode 100644 cpp/pm4-a830/include/pm4_a830/pm4_a830.hpp
+ create mode 100644 cpp/pm4-a830/src/descriptors_a830.cpp
+ create mode 100644 cpp/pm4-a830/src/pm4_a830.cpp
+ create mode 100644 cpp/pm4-a830/tests/pm4_a830_test.cpp
+ create mode 100644 patches/0002-ir3-array-to-ssa-follow-chained-removed-phis.patch
+ create mode 100644 patches/0003-ir3-nir-opt-preamble-promote-load-global.patch
+ create mode 100644 patches/0004-darwin-host-freedreno-tools-build.patch
+ create mode 100644 rust/backend-xnu-adreno/src/chip.rs
 
 diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
-index 31b6db3..b9ba518 100644
+index cb85887..3bb2e30 100644
 --- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
 +++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
 @@ -14,6 +14,8 @@ extern "C" {
@@ -47,7 +80,7 @@ index 31b6db3..b9ba518 100644
  #define NM_AIR_CABI_VERSION         UINT32_C(5) /* v5: NmAirFuncConstValue 32-byte data[32] for 64-bit/bfloat FCs */
  #define NM_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
  #define NM_AIR_INVALID_REGID        UINT32_C(0xFC)
-@@ -81,9 +83,11 @@ enum NmAirReflectionFlags {
+@@ -82,9 +84,11 @@ enum NmAirReflectionFlags {
      NM_AIR_REFL_WRITES_PSIZE      = 1u << 17, /* Writes VARYING_SLOT_PSIZ */
      NM_AIR_REFL_PVTMEM_PER_WAVE   = 1u << 18, /* SP_*_PVT_MEM_SIZE.PERWAVEMEMLAYOUT */
      NM_AIR_REFL_FRAG_FACE         = 1u << 19, /* GRAS_CL_INTERP_CNTL / RB_PS_INPUT_CNTL.FACENESS */
@@ -62,7 +95,7 @@ index 31b6db3..b9ba518 100644
  };
  
  typedef enum NmAirBindingKind {
-@@ -440,6 +444,7 @@ typedef struct NmAirFunctionDesc {
+@@ -441,6 +445,7 @@ typedef struct NmAirFunctionDesc {
  NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler);
  void        nm_air_compiler_destroy(NmAirCompiler *compiler);
  int         nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler);
@@ -71,10 +104,10 @@ index 31b6db3..b9ba518 100644
  
  NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,
 diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-index e7ec2f6..d9f2437 100644
+index 4390325..d567832 100644
 --- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-@@ -195,9 +195,9 @@ extern "C" {
+@@ -221,9 +221,9 @@ extern "C" {
  NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler) {
      if (!out_compiler) return NM_AIR_ERR_INVALID_ARGUMENT;
      *out_compiler = nullptr;
@@ -87,7 +120,7 @@ index e7ec2f6..d9f2437 100644
  
      auto *ctx = static_cast<NmAirCompiler *>(std::calloc(1, sizeof(NmAirCompiler)));
      if (!ctx) return NM_AIR_ERR_OUT_OF_MEMORY;
-@@ -206,7 +206,9 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
+@@ -232,7 +232,9 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
  #ifdef NM_AIR_HAS_MESA
      ctx->dev_id.chip_id = chip_id;
      const struct fd_dev_info *info = fd_dev_info_raw(&ctx->dev_id);
@@ -99,10 +132,10 @@ index e7ec2f6..d9f2437 100644
          return NM_AIR_ERR_UNSUPPORTED_CHIP;
      }
 diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
-index bde479a..822c2e2 100644
+index 28ce88b..eeeb3bd 100644
 --- a/cpp/air-to-nir/src/ir3_pipeline.cpp
 +++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
-@@ -671,9 +671,12 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+@@ -774,9 +774,12 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
      }
  
      struct ir3_shader_options sh_opts{};
@@ -118,16 +151,16 @@ index bde479a..822c2e2 100644
          sh_opts.api_wavesize = IR3_SINGLE_ONLY;
          sh_opts.real_wavesize = IR3_SINGLE_ONLY;
      } else {
-@@ -713,7 +716,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
-         ir3_shader_destroy(shader);
+@@ -822,7 +825,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
          if (spill_retry_nir) ralloc_free(spill_retry_nir);
+         if (safe_delay_nir) ralloc_free(safe_delay_nir);
          res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
 -        res.error_detail = "ir3_shader_get_variant failed to emit Adreno 740 IR3 binary";
 +        res.error_detail = "ir3_shader_get_variant failed to emit Adreno IR3 binary";
          return res;
      }
  
-@@ -807,6 +810,14 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+@@ -940,6 +943,14 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
      if (entry.stage == AirStage::Compute && v->cs.force_linear_dispatch) refl.flags |= NM_AIR_REFL_CS_FORCE_LINEAR;
      if (entry.stage == AirStage::Compute && v->cs.round_robin_mode)      refl.flags |= NM_AIR_REFL_CS_ROUND_ROBIN;
      if (entry.stage == AirStage::Compute && v->has_barrier)              refl.flags |= NM_AIR_REFL_CS_HAS_BARRIER;
@@ -4373,7 +4406,7 @@ index 0000000..2ffc6fd
 +    }
 +}
 diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
-index c69d3d4..37acd2f 100644
+index 68b9539..2422e75 100644
 --- a/rust/backend-xnu-adreno/src/lib.rs
 +++ b/rust/backend-xnu-adreno/src/lib.rs
 @@ -8,6 +8,7 @@
@@ -4447,3 +4480,6 @@ index f62b67e..44573de 100644
  #[repr(u32)]
  #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
  pub enum BackendKind {
+-- 
+2.43.0
+

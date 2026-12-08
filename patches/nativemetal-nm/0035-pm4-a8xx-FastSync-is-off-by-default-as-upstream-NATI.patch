@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 22:18:20 +0200
-Subject: [PATCH 35/36] pm4-a8xx: FastSync is off by default, as upstream;
+Subject: [PATCH 33/46] pm4-a8xx: FastSync is off by default, as upstream;
  NATIVE_METAL_ENABLE_FAST_SYNC=1 turns it on
 
 FastSync (0025) is a performance change, not a hardware need: an A840
@@ -33,10 +33,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  4 files changed, 32 insertions(+), 18 deletions(-)
 
 diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-index 72db12d..dfdb540 100644
+index 0cfe06b..ba4472e 100644
 --- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 +++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-@@ -357,7 +357,7 @@ private:
+@@ -371,7 +371,7 @@ private:
      NmEmitStatus claim_ib1_words(uint32_t count);
      void append_claimed_words(const uint32_t *words, uint32_t count);
  #if NM_PM4_GEN8
@@ -46,10 +46,10 @@ index 72db12d..dfdb540 100644
      NmEmitStatus emit_a840_fast_sync_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
  #endif
 diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
-index de9a19f..8990f18 100644
+index e6a6d55..94e77ea 100644
 --- a/cpp/pm4-a740/src/ib_writer.cpp
 +++ b/cpp/pm4-a740/src/ib_writer.cpp
-@@ -13,13 +13,20 @@ namespace nm::pm4 {
+@@ -48,13 +48,20 @@ std::atomic<uint64_t> g_fs_d_uche_clean_cs_tex{0};
  std::atomic<uint64_t> g_pm4_a840_fast_sync_barriers{0};
  
  namespace {
@@ -76,9 +76,9 @@ index de9a19f..8990f18 100644
  }
  
  // The cache domains a type-7 packet may leave dirty. Draws write colour and depth through the CCUs and buffers
-@@ -806,7 +813,7 @@ NmEmitStatus IbWriter::emit_a840_fast_sync_barrier(bool flush_writes, bool inval
- 
- NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu) {
+@@ -960,7 +967,7 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
+                                             uint32_t src_stages, uint32_t dst_stages,
+                                             uint32_t resource_hints) {
  #if NM_PM4_GEN8
 -    if (is_a840() && !a840_fast_sync_disabled()) {
 +    if (is_a840() && a840_fast_sync_enabled()) {

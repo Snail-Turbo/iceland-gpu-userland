@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 21:04:39 +0200
-Subject: [PATCH] objc: the boot word nm-disk-cache=0 turns the disk shader
- caches off in every process
+Subject: [PATCH 29/46] objc: the boot word nm-disk-cache=0 turns the disk
+ shader caches off in every process
 
 Every-process NativeMetal boots (fpsxall) start with a warm on-disk AIR
 cache written by earlier builds. The cache key's revision changes only
@@ -22,14 +22,14 @@ the line and the behaviour are those of patch 0030.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- .../NativeAdrenoMetalV2.mm                    | 53 +++++++++++++++----
- 1 file changed, 44 insertions(+), 9 deletions(-)
+ .../NativeAdrenoMetalV2.mm                    | 56 +++++++++++++++----
+ 1 file changed, 45 insertions(+), 11 deletions(-)
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index e155c1b..92de6c6 100644
+index 00da7bd..3cb649f 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -400,13 +400,41 @@ static inline uint64_t nm_v2_fence_wait_timeout_ns(void) {
+@@ -549,13 +549,41 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
  #endif
  
  #if NM_V2_HAS_AIR_CACHE
@@ -73,7 +73,7 @@ index e155c1b..92de6c6 100644
              return;
          }
          NSFileManager *fm = [NSFileManager defaultManager];
-@@ -536,8 +564,7 @@ static const char *nm_v2_system_air_cache_dir(void) {
+@@ -649,8 +677,7 @@ static const char *nm_v2_system_air_cache_dir(void) {
      const int cur = sState.load(std::memory_order_acquire);
      if (cur == 1) return "/Library/GPUBundles/NMAdrenoMetal.cache/air-v3";
      if (cur == -1) return nullptr;
@@ -83,17 +83,18 @@ index e155c1b..92de6c6 100644
          sState.store(-1, std::memory_order_release);
          return nullptr;
      }
-@@ -14844,8 +14871,7 @@ static const char *nm_v2_bundle_air_seed_cache_dir(void) {
+@@ -15516,9 +15543,8 @@ static const char *nm_v2_bundle_air_seed_cache_dir(void) {
      static BOOL sSeedEnabled = NO;
      static dispatch_once_t once;
      dispatch_once(&once, ^{
 -        const char *disableEnv = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
--        if (disableEnv && disableEnv[0] == '1') {
-+        if (nm_v2_disk_cache_disabled()) {
+         const char *disableSeedEnv = getenv("NATIVE_METAL_DISABLE_SEED_CACHE");
+-        if ((disableEnv && disableEnv[0] == '1') || (disableSeedEnv && disableSeedEnv[0] == '1')) {
++        if (nm_v2_disk_cache_disabled() || (disableSeedEnv && disableSeedEnv[0] == '1')) {
              return;
          }
          NSString *dir = nil;
-@@ -14883,8 +14909,7 @@ static const char *nm_v2_bundle_air_seed_pack_path(BOOL *outAllowMmap) {
+@@ -15556,8 +15582,7 @@ static const char *nm_v2_bundle_air_seed_pack_path(BOOL *outAllowMmap) {
      static BOOL sPackAllowMmap = NO;
      static dispatch_once_t once;
      dispatch_once(&once, ^{
@@ -103,7 +104,7 @@ index e155c1b..92de6c6 100644
              return;
          }
          NSString *path = nil;
-@@ -15349,7 +15374,17 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+@@ -16033,7 +16058,17 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
          }
          {
              const uint32_t q = sAirCacheTotalQueries.fetch_add(1u, std::memory_order_relaxed) + 1u;
@@ -122,6 +123,16 @@ index e155c1b..92de6c6 100644
                  os_log(nm_v2_os_log(),
                         "nmv2-air-cache q=%u writable=%u sys=%u pack=%u seed=%u cold=%u",
                         q,
+@@ -33377,8 +33412,7 @@ static NSString *nm_v2_msl_cache_dir(BOOL *outMetalSandboxNaming) {
+     static BOOL sMetalNaming = NO;
+     static dispatch_once_t once;
+     dispatch_once(&once, ^{
+-        const char *disableEnv = getenv("NATIVE_METAL_DISABLE_DISK_CACHE");
+-        if (disableEnv && disableEnv[0] == '1') {
++        if (nm_v2_disk_cache_disabled()) {  // NATIVE_METAL_DISABLE_DISK_CACHE=1 or the boot word nm-disk-cache=0
+             return;
+         }
+         BOOL metalNaming = NO;
 -- 
 2.43.0
 

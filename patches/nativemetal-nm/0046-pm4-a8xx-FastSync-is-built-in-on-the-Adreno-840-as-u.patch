@@ -1,7 +1,7 @@
-From ed928abbc8606e984ef1a713daa714765601dbfe Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Tue, 8 Dec 2026 01:50:16 +0200
-Subject: [PATCH 46/46] pm4-a8xx: FastSync is built in on the Adreno 840, as
+Subject: [PATCH 44/46] pm4-a8xx: FastSync is built in on the Adreno 840, as
  upstream runs it
 
 Lane I76S (8 Dec). 0025 ported pull request 69's FastSync barrier to
@@ -47,10 +47,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  6 files changed, 72 insertions(+), 26 deletions(-)
 
 diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-index 941a18b..f4fc21f 100644
+index fc44785..8feccf1 100644
 --- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 +++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-@@ -364,7 +364,7 @@ private:
+@@ -378,7 +378,7 @@ private:
      NmEmitStatus claim_ib1_words(uint32_t count);
      void append_claimed_words(const uint32_t *words, uint32_t count);
  #if NM_PM4_GEN8
@@ -59,7 +59,7 @@ index 941a18b..f4fc21f 100644
      // limited to dirty domains, cleans and invalidates behind one CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE.
      NmEmitStatus emit_a840_fast_sync_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
  #endif
-@@ -630,6 +630,9 @@ NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t pr
+@@ -660,6 +660,9 @@ NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t pr
  // so every unit test can cross-check emitted PM4 with cffdump.
  #if NM_PM4_GEN8
  extern std::atomic<uint64_t> g_pm4_a840_fast_sync_barriers;
@@ -70,10 +70,10 @@ index 941a18b..f4fc21f 100644
  // iceland FBF (0038): the single-prim mode of a sysmem pass whose draws read its attachments (sysmem_3d.cpp;
  // NATIVE_METAL_FB_FETCH_SPM=1 on the Adreno 840 picks FLUSH_PER_OVERLAP).
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
-index 6cd9988..92c2351 100644
+index adb3d19..b6ab2d1 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
-@@ -6820,6 +6820,10 @@ uint64_t nm_pm4_a8xx_get_a840_fast_sync_barriers(void) {
+@@ -7536,6 +7536,10 @@ uint64_t nm_pm4_a8xx_get_a840_fast_sync_barriers(void) {
      return nm::pm4::g_pm4_a840_fast_sync_barriers.load(std::memory_order_relaxed);
  }
  
@@ -85,12 +85,12 @@ index 6cd9988..92c2351 100644
      return nm::pm4::g_pm4_a840_compositor_sysmem.load(std::memory_order_relaxed);
  }
 diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
-index 44769e2..0d0ac18 100644
+index a272ba9..b2ba285 100644
 --- a/cpp/pm4-a740/src/ib_writer.cpp
 +++ b/cpp/pm4-a740/src/ib_writer.cpp
-@@ -6,29 +6,52 @@
- #include <cstdlib>
+@@ -9,6 +9,10 @@
  #include <cstring>
+ #include <unistd.h>
  
 +#if NM_PM4_GEN8 && defined(__APPLE__)
 +#include <sys/sysctl.h>  // kern.bootargs (iceland I76S 0046: the boot word nm-fast-sync=0)
@@ -98,7 +98,8 @@ index 44769e2..0d0ac18 100644
 +
  namespace nm::pm4 {
  
- #if NM_PM4_GEN8
+ namespace {
+@@ -47,23 +51,42 @@ std::atomic<uint64_t> g_fs_d_uche_clean_cs_tex{0};
  // Barriers the Adreno 840 FastSync path emitted (nm_pm4_a8xx_get_a840_fast_sync_barriers).
  std::atomic<uint64_t> g_pm4_a840_fast_sync_barriers{0};
  
@@ -273,10 +274,10 @@ index 847a001..261a6a3 100644
                      ? "A840 sysmem depth passes run with LRZ in the 3-slice layout and are counted, a loaded depth "
                        "target reuses its slot; the A830, colour-only passes and targets too large for a slot do not"
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 8216f62..068bc14 100644
+index 61d8642..5c8855e 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -7175,6 +7175,9 @@ nmv2_ios_root_unlocked:
+@@ -7339,6 +7339,9 @@ nmv2_ios_root_unlocked:
              if (self->_devInfo.chip_id == NM_ADRENO840_CHIP_ID) {
                  os_log(nm_v2_os_log(), "nmv2-force-sysmem on=%u (A840 WindowServer default; off: nm-force-sysmem=0)",
                         nm_v2_force_sysmem() ? 1u : 0u);

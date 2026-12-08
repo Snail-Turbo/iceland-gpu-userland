@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 08:00:01 +0200
-Subject: [PATCH 18/22] air: trim the shared VS+FS const file like Turnip
+Subject: [PATCH 17/46] air: trim the shared VS+FS const file like Turnip
  (iceland WSNM 0014)
 
 On the A840 every WindowServer render pipeline failed with
@@ -34,10 +34,17 @@ ir3_compiler.c const limits, Turnip tu_pipeline.cc / tu_shader.cc (MIT).
 Licence: MIT (this patch); NativeMetal MIT.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ .../include/air_to_nir/air_to_nir.hpp         |  1 +
+ .../include/air_to_nir/air_to_nir_cabi.h      | 15 +++++
+ cpp/air-to-nir/src/air_cache.cpp              |  2 +-
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp        | 38 +++++++++--
+ cpp/air-to-nir/src/ir3_pipeline.cpp           |  3 +
+ .../NativeAdrenoMetalV2.mm                    | 64 +++++++++++++++++--
+ 6 files changed, 112 insertions(+), 11 deletions(-)
 
 diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
-index d549d64..77d548e 100644
+index 0442008..3fbabbb 100644
 --- a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
 +++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
 @@ -51,6 +51,7 @@ struct LoweringOptions {
@@ -49,10 +56,10 @@ index d549d64..77d548e 100644
      uint32_t local_size_override[3] = {0, 0, 0};
      std::unordered_map<uint32_t, FuncConstBinding> func_constants;
 diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
-index b631869..dded020 100644
+index dca218d..3bc7d47 100644
 --- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
 +++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
-@@ -61,6 +61,13 @@ enum NmAirCompileFlags {
+@@ -62,6 +62,13 @@ enum NmAirCompileFlags {
      NM_AIR_FLAG_RASTER_SAMPLES_4 = 1u << 7, /* Render pipeline rasterSampleCount == 4 (air.get_num_samples) */
      NM_AIR_FLAG_SINGLE_SAMPLE    = 1u << 8, /* Lower texture2d_ms/MS fb-fetch/sample queries to 1x 2D */
      NM_AIR_FLAG_TIER2_ARGBUF     = 1u << 9, /* Lower air.indirect_buffer pointers as Tier-2 64-bit GlobalAddr / desc_set 2&3 */
@@ -66,7 +73,7 @@ index b631869..dded020 100644
  };
  
  enum NmAirReflectionFlags {
-@@ -591,6 +598,14 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
+@@ -592,6 +599,14 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
                                const NmAirReflection *fs,
                                NmAirVsFsLinkage *out_link);
  
@@ -82,10 +89,10 @@ index b631869..dded020 100644
  }
  #endif
 diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
-index e46c179..d7d9884 100644
+index d73b486..fa0ffed 100644
 --- a/cpp/air-to-nir/src/air_cache.cpp
 +++ b/cpp/air-to-nir/src/air_cache.cpp
-@@ -32,7 +32,7 @@ constexpr size_t kMaxCacheFileBytes = 64u * 1024u * 1024u;
+@@ -33,7 +33,7 @@ constexpr size_t kMaxCacheFileBytes = 64u * 1024u * 1024u;
  constexpr uint32_t kSemanticCompileFlagsMask =
      NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
      NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
@@ -95,10 +102,10 @@ index e46c179..d7d9884 100644
  std::atomic<uint64_t> g_tmp_seq{1};
  
 diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-index c659a9d..be35a9b 100644
+index 77bc6de..68d8aae 100644
 --- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-@@ -63,7 +63,7 @@ uint32_t last_bit_u32(uint32_t mask) {
+@@ -86,7 +86,7 @@ uint32_t last_bit_u32(uint32_t mask) {
  constexpr uint32_t kHarvestSemanticFlagsMask =
      NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
      NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
@@ -107,7 +114,7 @@ index c659a9d..be35a9b 100644
  
  std::mutex g_fc_harvest_mu;
  std::unordered_set<std::string> g_fc_harvest_seen;
-@@ -1584,6 +1584,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+@@ -1662,6 +1662,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
      lopts.tier2_argbuf = (req->flags & NM_AIR_FLAG_TIER2_ARGBUF) != 0;
      lopts.capture_disasm = (req->flags & NM_AIR_FLAG_CAPTURE_DISASM) != 0;
      lopts.capture_nir = (req->flags & NM_AIR_FLAG_CAPTURE_NIR) != 0;
@@ -115,7 +122,7 @@ index c659a9d..be35a9b 100644
      lopts.raster_sample_count = lopts.single_sample
          ? 1u
          : ((req->flags & NM_AIR_FLAG_RASTER_SAMPLES_4)
-@@ -2185,6 +2186,34 @@ void nm_air_shader_free(NmAirCompiledShader *shader) {
+@@ -2264,6 +2265,34 @@ void nm_air_shader_free(NmAirCompiledShader *shader) {
      std::memset(shader, 0, sizeof(*shader));
  }
  
@@ -150,7 +157,7 @@ index c659a9d..be35a9b 100644
  NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
                                const NmAirReflection *fs,
                                NmAirVsFsLinkage *out_link) {
-@@ -2205,10 +2234,11 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
+@@ -2284,10 +2313,11 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
      out_link->num_nonpos_var = fs ? fs->total_in : 0u;
  
      // A740 combined VS+FS constant file budget check (max_const_pipeline = 512 vec4s, 4-vec4 aligned).
@@ -166,10 +173,10 @@ index c659a9d..be35a9b 100644
          }
      }
 diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
-index b4831db..eca47ff 100644
+index 186b50f..9a263de 100644
 --- a/cpp/air-to-nir/src/ir3_pipeline.cpp
 +++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
-@@ -710,6 +710,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+@@ -818,6 +818,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
      }
  
      struct ir3_shader_key key{};
@@ -180,20 +187,20 @@ index b4831db..eca47ff 100644
          ir3_shader_get_variant(shader, &key, false, opts.capture_disasm, nullptr, nullptr);
      if (!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) {
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 6710f64..84f6a1a 100644
+index 02f466f..996b07e 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -15053,7 +15053,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+@@ -15726,7 +15726,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                                            NSError **error,
                                            uint32_t rasterSampleCount = 1u,
-                                           NSArray *preloadedLibraries = nil,
--                                          const uint32_t *localSizeOverride = nullptr) {
-+                                          const uint32_t *localSizeOverride = nullptr,
+                                           const uint32_t *localSizeOverride = nullptr,
+-                                          NSArray *preloadedLibraries = nil) {
++                                          NSArray *preloadedLibraries = nil,
 +                                          uint32_t extraAirFlags = 0u) {
      if (outDeferred) *outDeferred = NO;
      if (fn && ![fn _ensureGlirCompiled:error]) {
          return NO;
-@@ -15088,6 +15089,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+@@ -15761,6 +15762,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
          // P0-2 fast-path: if another thread already compiled this unspecialized/unlinked MTLFunction,
          // reuse its immutable IR3 + reflection immediately without freeing or rewriting ivars.
          if (!constantValues && resolvedLinked.count == 0 && rasterSampleCount <= 1u && !hasLocalOverride &&
@@ -201,7 +208,7 @@ index 6710f64..84f6a1a 100644
              fn->_hasAirCompiled && fn->_ir3Bytecode && fn->_ir3Bytecode.length > 0) {
              return YES;
          }
-@@ -15136,7 +15138,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+@@ -15809,7 +15811,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                  (fn->_specializedName && fn->_specializedName.length > 0) ? fn->_specializedName : fn->_name;
              req.function_name = bundle.internNS(entrySym);
          }
@@ -210,7 +217,7 @@ index 6710f64..84f6a1a 100644
          const BOOL singleSampleMode = nm_v2_single_sample_enabled();
          if (singleSampleMode) {
              req.flags |= NM_AIR_FLAG_SINGLE_SAMPLE;
-@@ -33526,11 +33528,13 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -35140,11 +35142,13 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
              return nil;
          }
      }
@@ -223,8 +230,8 @@ index 6710f64..84f6a1a 100644
 +            fsCompileSamples = pipelineSamples;
              NMV2Function *specializedFs = nm_v2_clone_function_for_compile(fsFn);
              if (!nm_v2_compile_air_function_ex(st, specializedFs, nil, descriptor.fragmentLinkedFunctions,
-                                                NO, YES, nullptr, error, pipelineSamples, fsPreloaded)) {
-@@ -33553,6 +33557,51 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+                                                NO, YES, nullptr, error, pipelineSamples, nullptr, fsPreloaded)) {
+@@ -35167,6 +35171,51 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
              }
          }
      }
@@ -243,7 +250,7 @@ index 6710f64..84f6a1a 100644
 +        if ((trim & NM_AIR_TRIM_VS) != 0u && vsHasAirSource) {
 +            NMV2Function *safeVs = nm_v2_clone_function_for_compile(vsFn);
 +            if (!nm_v2_compile_air_function_ex(st, safeVs, nil, descriptor.vertexLinkedFunctions, NO, NO, nullptr,
-+                                               error, 1u, vsPreloaded, nullptr, NM_AIR_FLAG_SAFE_CONSTLEN)) {
++                                               error, 1u, nullptr, vsPreloaded, NM_AIR_FLAG_SAFE_CONSTLEN)) {
 +                nm_v2_diag_logf("newRenderPipelineState -> nil (vs safe-constlen compile failed vs=%s err=%s)",
 +                                vsFn->_name.UTF8String ?: "",
 +                                (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -254,7 +261,7 @@ index 6710f64..84f6a1a 100644
 +        if ((trim & NM_AIR_TRIM_FS) != 0u && !synthesizedEmptyDepthFs && fnHasAirSource(fsFn)) {
 +            NMV2Function *safeFs = nm_v2_clone_function_for_compile(fsFn);
 +            if (!nm_v2_compile_air_function_ex(st, safeFs, nil, descriptor.fragmentLinkedFunctions, NO, YES, nullptr,
-+                                               error, fsCompileSamples, fsPreloaded, nullptr,
++                                               error, fsCompileSamples, nullptr, fsPreloaded,
 +                                               NM_AIR_FLAG_SAFE_CONSTLEN)) {
 +                nm_v2_diag_logf("newRenderPipelineState -> nil (fs safe-constlen compile failed fs=%s err=%s)",
 +                                fsFn->_name.UTF8String ?: "",
@@ -276,7 +283,7 @@ index 6710f64..84f6a1a 100644
  #else
      (void)synthesizedEmptyDepthFs;
      if (vsResolvedLinked.count > 0) missingLinked += (uint32_t)vsResolvedLinked.count;
-@@ -34069,15 +34118,18 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+@@ -35702,15 +35751,18 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
          const NmAirStatus linkSt = nm_air_link_vs_fs(&vsFn->_airCompiled.reflection, fsReflPtr, &link);
          if (linkSt != NM_AIR_OK) {
              // D1-P0.1: NEVER silently fall back to broken legacy 4-slot linkage when AIR VS-FS link fails!
@@ -299,3 +306,6 @@ index 6710f64..84f6a1a 100644
              }
              return nil;
          }
+-- 
+2.43.0
+

@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 22:14:34 +0200
-Subject: [PATCH 33/36] pm4-a8xx: the A840 sysmem rules leave scissored passes
+Subject: [PATCH 31/46] pm4-a8xx: the A840 sysmem rules leave scissored passes
  in GMEM, as upstream's rule does
 
 Owner's decision (6 Dec): apply our two rules only to unclipped passes,
@@ -40,10 +40,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 60 insertions(+), 28 deletions(-)
 
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
-index 1329814..1d4c607 100644
+index 21de152..462958e 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
-@@ -2232,9 +2232,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -2427,9 +2427,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                  // of its area plus two CCU mode switches for almost no rendering. A linear
                                  // sysmem target fills slower than GMEM, so the rule is held to small areas, where
                                  // the fixed GMEM cost dominates. Passes into UBWC targets are taken by the
@@ -58,7 +58,7 @@ index 1329814..1d4c607 100644
                                      (early_draw_count < 5u) &&
                                      !has_transient_color && !has_memoryless_ds &&
                                      (static_cast<uint64_t>(rp.render_width) * rp.render_height <=
-@@ -2245,12 +2249,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -2440,12 +2444,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                  // keeps it for its A750, drivers/PadNativeMetal emitter.cpp, MIT), held to UBWC
                                  // targets: compressed sysmem targets are what that rule relies on, and a pass
                                  // into a linear target (an imported IOSurface) or with a depth attachment keeps

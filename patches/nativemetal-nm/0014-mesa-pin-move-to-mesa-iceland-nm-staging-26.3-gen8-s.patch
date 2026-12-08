@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 01:57:26 +0200
-Subject: [PATCH 14/22] mesa pin: move to mesa-iceland-nm (staging/26.3 + gen8
+Subject: [PATCH 13/46] mesa pin: move to mesa-iceland-nm (staging/26.3 + gen8
  series)
 
 The Mesa pin moves from 85fda3b36405 to 8f28923772f1, the head of the
@@ -23,26 +23,61 @@ same hardware uses (list with sources: SERIES.md in that branch).
 
 Mesa is MIT (Copyright Mesa contributors).
 
-Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp        |   8 +-
+ cpp/air-to-nir/src/ir3_pipeline.cpp           |   2 +-
+ cpp/air-to-nir/tests/test_air_v6_unit.cpp     |   2 +-
+ cpp/air-to-nir/tools/precompile_corpus.py     |   2 +-
+ cpp/air-to-nir/tools/run_air_tests.py         |   4 +-
+ cpp/compiler-shim/src/compiler_shim.cpp       |   2 +-
+ .../tests/compiler_shim_test.cpp              |   2 +-
+ cpp/pm4-a740/src/emitter.cpp                  |   2 +-
+ cpp/pm4-a740/src/ib_writer.cpp                |   2 +-
+ .../mesa-registers/generated/a6xx-pack.xml.h  | 576 ++++++++++++++----
+ .../mesa-registers/generated/a6xx.xml.h       | 240 +++++++-
+ .../generated/adreno-pm4-pack.xml.h           |  58 +-
+ .../generated/adreno_control_regs.xml.h       |  31 +
+ .../mesa-registers/generated/adreno_pm4.xml.h |  65 +-
+ .../mesa-registers/generated/freedreno_pm4.h  |   4 +-
+ .../mesa-registers/xml/adreno/a6xx.xml        |  70 ++-
+ .../mesa-registers/xml/adreno/a6xx_gmu.xml    |   2 +
+ .../xml/adreno/adreno_control_regs.xml        |  11 +-
+ .../mesa-registers/xml/adreno/adreno_pm4.xml  |  42 +-
+ .../mesa-registers/xml/gen_header.py          |   2 +-
+ ...y-to-ssa-follow-chained-removed-phis.patch |  32 -
+ ...nir-opt-preamble-promote-load-global.patch |  13 +-
+ ...04-darwin-host-freedreno-tools-build.patch |  27 +-
+ 23 files changed, 894 insertions(+), 305 deletions(-)
+ delete mode 100644 patches/0002-ir3-array-to-ssa-follow-chained-removed-phis.patch
 
 diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-index 9a2d479..c659a9d 100644
+index 3cbfef3..77bc6de 100644
 --- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-@@ -19,7 +19,7 @@
+@@ -36,13 +36,13 @@ bool preamble_consts_disabled() {
+ }
  
- namespace {
- 
--constexpr const char *kRevision = "air-to-nir-v25-a740a750r3+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
-+constexpr const char *kRevision = "air-to-nir-v25-a740a750r3+mesa-8f28923772f1f1909f2c84eb42feb0889d95392d";
+ constexpr const char *kRevisionAliasRtPre =
+-    "air-to-nir-v33-a750r3-up66-aliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v33-a750r3-up66-aliasrt-preimm+mesa-8f28923772f1f1909f2c84eb42feb0889d95392d";
+ constexpr const char *kRevisionNoAliasRtPre =
+-    "air-to-nir-v33-a750r3-up66-noaliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v33-a750r3-up66-noaliasrt-preimm+mesa-8f28923772f1f1909f2c84eb42feb0889d95392d";
+ constexpr const char *kRevisionAliasRtNoPre =
+-    "air-to-nir-v33-a750r3-up66-aliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v33-a750r3-up66-aliasrt-nopreimm+mesa-8f28923772f1f1909f2c84eb42feb0889d95392d";
+ constexpr const char *kRevisionNoAliasRtNoPre =
+-    "air-to-nir-v33-a750r3-up66-noaliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v33-a750r3-up66-noaliasrt-nopreimm+mesa-8f28923772f1f1909f2c84eb42feb0889d95392d";
  
  char *dup_string(const std::string &s, size_t *out_len = nullptr) {
      if (s.empty()) {
 diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
-index bef6766..b4831db 100644
+index 7144b03..186b50f 100644
 --- a/cpp/air-to-nir/src/ir3_pipeline.cpp
 +++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
-@@ -63,7 +63,7 @@ void promote_readonly_ssbo_can_reorder(nir_shader *nir) {
+@@ -243,7 +243,7 @@ void promote_readonly_ssbo_can_reorder(nir_shader *nir) {
                      case nir_intrinsic_ssbo_atomic:
                      case nir_intrinsic_ssbo_atomic_swap:
                      case nir_intrinsic_store_global:
@@ -119,10 +154,10 @@ index 01ca0f9..2fee4b0 100644
      // 1. Contract 7: Missing linked function MUST error explicitly (never stubbed!)
      const uint32_t valid_spirv_hdr[5] = {NM_SPIRV_MAGIC, 0x00010500u, 0, 1, 0};
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
-index 815cc46..476521d 100644
+index d31a991..e424ffa 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
-@@ -5792,7 +5792,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -6487,7 +6487,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                  const auto r2m0 = CP_REG_TO_MEM_0(
                      .reg = nm::kPm4Gen8 ? REG_A8XX_CP_ALWAYS_ON_COUNTER : REG_A6XX_CP_ALWAYS_ON_COUNTER,
                      .cnt = 2,
@@ -131,6 +166,19 @@ index 815cc46..476521d 100644
                  );
                  const uint32_t pkt[3] = {
                      static_cast<uint32_t>(r2m0.value),
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index 17ba77b..ff2e4b6 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -615,7 +615,7 @@ NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
+             case CP_WAIT_REG_MEM:
+             case CP_REG_TO_MEM:
+             case CP_COND_WRITE5:
+-            case CP_MEM_TO_SCRATCH_MEM:
++            case CP_MEM_TO_OC_MEM:  // CP_MEM_TO_SCRATCH_MEM before the 26.3 pin
+             case CP_BV_BR_COUNT_OPS:
+                 break;
+             case CP_EXEC_CS:
 diff --git a/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx-pack.xml.h b/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx-pack.xml.h
 index 67fe01c..bdd00a6 100644
 --- a/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx-pack.xml.h
@@ -2435,3 +2483,6 @@ index 8a7aff5..4d7049b 100644
      char *disasm_data = NULL;
      size_t disasm_size = 0;
      FILE *disasm_stream = open_memstream(&disasm_data, &disasm_size);
+-- 
+2.43.0
+

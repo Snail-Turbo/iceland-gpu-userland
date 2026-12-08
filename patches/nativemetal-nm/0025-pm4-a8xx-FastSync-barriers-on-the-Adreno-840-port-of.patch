@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 13:20:05 +0200
-Subject: [PATCH] pm4-a8xx: FastSync barriers on the Adreno 840 (port of
+Subject: [PATCH 23/46] pm4-a8xx: FastSync barriers on the Adreno 840 (port of
  upstream pull request 69)
 
 Every pass ends with IbWriter::emit_a740_barrier(true, true, true):
@@ -56,10 +56,18 @@ A840 stream has the one-wait barrier and one CP_WAIT_FOR_IDLE fewer
 have the two-wait sequence. Not run on a GPU.
 
 Co-authored-by: breezecz <230929791+breezeczz@users.noreply.github.com>
-Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cpp/pm4-a740/include/pm4_a740/ib_writer.hpp   |  26 ++-
+ cpp/pm4-a740/src/emitter.cpp                  |   5 +
+ cpp/pm4-a740/src/ib_writer.cpp                | 186 +++++++++++++++++-
+ cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h |   2 +
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   |  93 ++++++++-
+ .../NativeAdrenoMetalV2.mm                    |   6 +-
+ 6 files changed, 306 insertions(+), 12 deletions(-)
 
 diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-index b87a004..44e899a 100644
+index e3699b7..5eedbb3 100644
 --- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 +++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 @@ -4,6 +4,7 @@
@@ -70,28 +78,32 @@ index b87a004..44e899a 100644
  #include <cstddef>
  #include <cstdint>
  #include <vector>
-@@ -262,6 +263,19 @@ public:
-     // Emit A740 barrier sequence (CP_EVENT_WRITE7 + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE).
-     NmEmitStatus emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
- 
-+#if NM_PM4_GEN8
+@@ -271,9 +272,21 @@ public:
+         NM_DIRTY_CP_MEM_WRITE = 1u << 5,
+         NM_DIRTY_ALL          = 0x3Fu,
+     };
+-    void mark_dirty(uint32_t domains) { dirty_domains_ |= domains; }
++    // Gen8 (patch 0025): the A840 FastSync barrier keeps its own domain model (a840_pkt7_dirty_domains in
++    // ib_writer.cpp); the A7XX callers' hints add nothing there, and the A7XX compute-to-compute shortcut
++    // (emit_a740_uche_coherent_barrier, chosen when only UCHE is dirty) is never taken on gen8.
++    void mark_dirty(uint32_t domains) {
++        if constexpr (!nm::kPm4Gen8) dirty_domains_ |= domains;
++        else (void)domains;
++    }
+     [[nodiscard]] uint32_t dirty_domains() const { return dirty_domains_; }
+-    [[nodiscard]] bool is_pure_uche_dirty() const { return dirty_domains_ == NM_DIRTY_UCHE_WRITE; }
++    [[nodiscard]] bool is_pure_uche_dirty() const {
++        return !nm::kPm4Gen8 && dirty_domains_ == NM_DIRTY_UCHE_WRITE;
++    }
 +    // FastSync on the Adreno 840: the caches that packets emitted since their last clean may have written
 +    // (the per-domain model of UniXNU/NativeMetal pull request 69, after Turnip's tu_cache_state). A barrier
-+    // cleans only the domains set here; see emit_a840_fast_sync_barrier.
-+    enum NmDirtyDomain : uint32_t {
-+        NM_DIRTY_CCU_COLOR  = 1u << 0,
-+        NM_DIRTY_CCU_DEPTH  = 1u << 1,
-+        NM_DIRTY_BLIT_CACHE = 1u << 2,
-+        NM_DIRTY_UCHE_WRITE = 1u << 3,
-+        NM_DIRTY_ALL        = 0xFu,
-+    };
-+#endif
-+
-     // Emit lightweight SYSMEM RB-color -> TPL1 framebuffer-fetch barrier:
-     // CCU_CLEAN_COLOR + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE + CACHE_INVALIDATE7
-     // (keeps CCU color/depth lines hot without CCU_INVALIDATE or CACHE_CLEAN).
-@@ -342,6 +356,11 @@ private:
-     // appends exactly `count` words to batch_.words.
++    // cleans only the domains set here; see emit_a840_fast_sync_barrier. Gen8 uses the CCU colour, CCU depth,
++    // blit cache and UCHE bits of NmDirtyDomain only.
+ 
+     // Emit A740 barrier sequence (CP_EVENT_WRITE7 + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE).
+     NmEmitStatus emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
+@@ -357,6 +370,11 @@ private:
+     NmEmitStatus close_current_segment(bool emit_post_barrier);
      NmEmitStatus claim_ib1_words(uint32_t count);
      void append_claimed_words(const uint32_t *words, uint32_t count);
 +#if NM_PM4_GEN8
@@ -102,18 +114,7 @@ index b87a004..44e899a 100644
      void reset_barrier_state() {
          barrier_uche_flushed_ = false;
          barrier_ccu_flushed_ = false;
-@@ -364,6 +383,10 @@ private:
-     bool barrier_uche_invalidated_ = false;
-     bool barrier_ccu_invalidated_ = false;
-     bool barrier_wfi_done_ = false;
-+#if NM_PM4_GEN8
-+    // Unknown until the first clean: an earlier submission may have left any cache dirty.
-+    uint32_t dirty_domains_ = NM_DIRTY_ALL;
-+#endif
-     uint32_t current_segment_ib2_dwords_ = 0;
-     uint32_t active_pass_id_ = 0;
-     bool pass_unsplittable_ = false;
-@@ -594,6 +617,10 @@ NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t pr
+@@ -629,6 +647,10 @@ NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t pr
  
  // Serialize a SegmentedBatch to a standard Mesa .rd file (chip_id = 0x43050a01)
  // so every unit test can cross-check emitted PM4 with cffdump.
@@ -125,10 +126,10 @@ index b87a004..44e899a 100644
                                               uint64_t base_ib_va,
                                               std::vector<uint8_t> &rd_out);
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
-index e422e76..b5461bd 100644
+index 22a1bbf..1ccbb99 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
-@@ -6500,6 +6500,7 @@ void nm_pm4_a740_reset_pass_emit_stats(void) {
+@@ -7205,6 +7205,7 @@ void nm_pm4_a740_reset_pass_emit_stats(void) {
      nm::pm4::g_pm4_msaa_gmem_emitted.store(0ULL, std::memory_order_relaxed);
  #if NM_PM4_GEN8
      nm::pm4::g_pm4_a840_small_sysmem.store(0ULL, std::memory_order_relaxed);
@@ -136,7 +137,7 @@ index e422e76..b5461bd 100644
  #endif
  }
  
-@@ -6507,6 +6508,10 @@ void nm_pm4_a740_reset_pass_emit_stats(void) {
+@@ -7212,6 +7213,10 @@ void nm_pm4_a740_reset_pass_emit_stats(void) {
  uint64_t nm_pm4_a8xx_get_a840_small_sysmem(void) {
      return nm::pm4::g_pm4_a840_small_sysmem.load(std::memory_order_relaxed);
  }
@@ -148,18 +149,12 @@ index e422e76..b5461bd 100644
  
  int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap, uint32_t *cmd_index_out,
 diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
-index 0b1912e..de9a19f 100644
+index 40417bc..e6a6d55 100644
 --- a/cpp/pm4-a740/src/ib_writer.cpp
 +++ b/cpp/pm4-a740/src/ib_writer.cpp
-@@ -2,10 +2,62 @@
- #include "pm4_a740/ib_writer.hpp"
- 
- #include <algorithm>
-+#include <atomic>
-+#include <cstdlib>
- #include <cstring>
- 
- namespace nm::pm4 {
+@@ -43,6 +43,56 @@ std::atomic<uint64_t> g_fs_d_uche_clean_zero{0};
+ std::atomic<uint64_t> g_fs_d_uche_clean_cs_tex{0};
+ } // namespace
  
 +#if NM_PM4_GEN8
 +// Barriers the Adreno 840 FastSync path emitted (nm_pm4_a8xx_get_a840_fast_sync_barriers).
@@ -214,26 +209,46 @@ index 0b1912e..de9a19f 100644
  IbWriter::IbWriter(IbLimits limits) : limits_(limits) {
      if (limits_.max_segments == 0 || limits_.max_segments > NM_MAX_IB_SEGMENTS_PER_SUBMIT) {
          limits_.max_segments = NM_MAX_IB_SEGMENTS_PER_SUBMIT;
-@@ -573,6 +625,9 @@ NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
-                 break;
-             default:
-                 reset_barrier_state();
-+#if NM_PM4_GEN8
-+                dirty_domains_ |= a840_pkt7_dirty_domains(opcode, payload, count);
-+#endif
-                 break;
-         }
-     }
-@@ -644,13 +699,117 @@ NmEmitStatus IbWriter::emit_raw_words(const uint32_t *words, uint32_t count) {
+@@ -593,6 +643,30 @@ NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
          return NM_EMIT_ERR_INVALID_ARGUMENT;
      }
-     reset_barrier_state();
+     if (!in_barrier_emit_) {
 +#if NM_PM4_GEN8
-+    dirty_domains_ = NM_DIRTY_ALL;
++        // Gen8 (patch 0025): f884d7e's packet classes. Every packet but these ends the coalescing of two
++        // barriers, and the A840 FastSync domains come from a840_pkt7_dirty_domains, not from the A7XX
++        // model of upstream pull request 69 below.
++        switch (opcode) {
++            case CP_NOP:
++            case CP_SET_MODE:
++            case CP_THREAD_CONTROL:
++            case CP_SET_MARKER:
++            case CP_SKIP_IB2_ENABLE_GLOBAL:
++            case CP_SKIP_IB2_ENABLE_LOCAL:
++            case CP_SET_VISIBILITY_OVERRIDE:
++            case CP_SET_DRAW_STATE:
++            case CP_CONTEXT_REG_BUNCH:
++            case CP_WAIT_FOR_IDLE:
++            case CP_WAIT_MEM_WRITES:
++            case CP_WAIT_FOR_ME:
++                break;
++            default:
++                reset_barrier_state();
++                dirty_domains_ |= a840_pkt7_dirty_domains(opcode, payload, count);
++                break;
++        }
++#else
+         switch (opcode) {
+             case CP_NOP:
+             case CP_SET_MODE:
+@@ -648,6 +722,7 @@ NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
+                                   NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE;
+                 break;
+         }
 +#endif
-     const NmEmitStatus st = claim_ib1_words(count);
+     }
+     const NmEmitStatus st = claim_ib1_words(1u + count);
      if (st != NM_EMIT_OK) return st;
-     append_claimed_words(words, count);
+@@ -724,12 +799,108 @@ NmEmitStatus IbWriter::emit_raw_words(const uint32_t *words, uint32_t count) {
      return NM_EMIT_OK;
  }
  
@@ -334,14 +349,42 @@ index 0b1912e..de9a19f 100644
 +#endif
 +
  NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu) {
+     return emit_a740_barrier_ex(flush_writes, invalidate_reads, clean_ccu, 0u, 0u, 0u);
+ }
+ 
+ NmEmitStatus IbWriter::emit_a740_uche_coherent_barrier() {
+-    if (fast_sync_disabled()) {
++    if (nm::kPm4Gen8 || fast_sync_disabled()) {
+         return emit_a740_barrier(true, true, true);
+     }
+     const uint64_t b_idx = g_fs_barriers.fetch_add(1u, std::memory_order_relaxed) + 1u;
+@@ -788,7 +959,14 @@ NmEmitStatus IbWriter::emit_a740_uche_coherent_barrier() {
+ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_reads, bool clean_ccu,
+                                             uint32_t src_stages, uint32_t dst_stages,
+                                             uint32_t resource_hints) {
+-    const bool fast_sync = !fast_sync_disabled();
 +#if NM_PM4_GEN8
 +    if (is_a840() && !a840_fast_sync_disabled()) {
 +        return emit_a840_fast_sync_barrier(flush_writes, invalidate_reads, clean_ccu);
 +    }
 +#endif
-     // Coalesce redundant back-to-back barriers when no GPU memory/draw/dispatch/blit work
-     // has been emitted since the previous barrier satisfied the requested clean/invalidate phases.
-     const bool want_ccu_clean = clean_ccu && !barrier_ccu_flushed_;
++    // Gen8 other than the A840 FastSync path above (the A830, or NATIVE_METAL_DISABLE_FAST_SYNC=1): the
++    // two-wait sequence, as f884d7e. Upstream's FastSync model and its stage / resource hints are A7XX only.
++    const bool fast_sync = !nm::kPm4Gen8 && !fast_sync_disabled();
+     const uint64_t b_idx = g_fs_barriers.fetch_add(1u, std::memory_order_relaxed) + 1u;
+     if (log_fast_sync_enabled()) {
+         if (src_stages == 0u || dst_stages == 0u) {
+@@ -1168,7 +1346,9 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+     if (st != NM_EMIT_OK) return st;
+     st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+     if (st != NM_EMIT_OK) return st;
+-    dirty_domains_ = 0u;
++#if !NM_PM4_GEN8
++    dirty_domains_ = 0u;  // gen8 (patch 0025): the A840 domains stay as the packets above left them
++#endif
+ 
+     st = emit_reg32(SP_UPDATE_CNTL(
+         NM_PM4_CHIP,
 diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
 index a5af326..0c6b630 100644
 --- a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
@@ -491,10 +534,10 @@ index cf364c6..08ffa91 100644
      return 0;
  }
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 6ef7541..a965b82 100644
+index 0be4880..6b5a7cc 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -6710,6 +6710,7 @@ nmv2_ios_root_unlocked:
+@@ -6874,6 +6874,7 @@ nmv2_ios_root_unlocked:
              }
              const uint64_t msaaGmem = statsGen8 ? nm_pm4_a8xx_get_msaa_gmem_emitted() : nm_pm4_a740_get_msaa_gmem_emitted();
              const uint64_t a840Small = statsGen8 ? nm_pm4_a8xx_get_a840_small_sysmem() : 0ULL;
@@ -502,7 +545,7 @@ index 6ef7541..a965b82 100644
              const uint64_t poolH = self->_diagOwnedPoolHits.load(std::memory_order_relaxed);
              const uint64_t poolM = self->_diagOwnedPoolMisses.load(std::memory_order_relaxed);
              const uint64_t stageA = self->_diagStagingBoAllocs.load(std::memory_order_relaxed);
-@@ -6736,7 +6737,7 @@ nmv2_ios_root_unlocked:
+@@ -6900,7 +6901,7 @@ nmv2_ios_root_unlocked:
                     "nmv2-pass-emit submits=%u gmem=%llu sysmem=%llu a740_demote=%llu msaa_gmem=%llu "
                     "fb_gmem=%llu fb_sysmem=%llu pool_h=%llu pool_m=%llu stage_a=%llu "
                     "ios_h=%llu ios_ah=%llu ios_m=%llu ios_e=%llu ios_rej=%llu/%llu/%llu/%llu nc_h=%llu nc_m=%llu th=%llu tm=%llu sa=%llu "
@@ -511,7 +554,7 @@ index 6ef7541..a965b82 100644
                     n,
                     (unsigned long long)ps.gmem_emitted,
                     (unsigned long long)ps.sysmem_emitted,
-@@ -6760,7 +6761,8 @@ nmv2_ios_root_unlocked:
+@@ -6924,7 +6925,8 @@ nmv2_ios_root_unlocked:
                     (unsigned long long)transH,
                     (unsigned long long)transM,
                     (unsigned long long)slabA,
@@ -521,3 +564,6 @@ index 6ef7541..a965b82 100644
          }
      };
      if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
+-- 
+2.43.0
+

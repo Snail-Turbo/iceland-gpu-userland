@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 10:17:55 +0200
-Subject: [PATCH] pm4-a8xx: in an A840 sysmem pass a draw that reads its
+Subject: [PATCH 36/46] pm4-a8xx: in an A840 sysmem pass a draw that reads its
  attachments waits behind a CCU clean and a UCHE invalidate
 
 With NativeMetal drawing WindowServer on the Adreno 840, closed menus and
@@ -87,10 +87,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  7 files changed, 526 insertions(+), 14 deletions(-)
 
 diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-index dfdb540..941a18b 100644
+index ba4472e..fc44785 100644
 --- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 +++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-@@ -286,6 +286,13 @@ public:
+@@ -306,6 +306,13 @@ public:
      // (zero CCU_CLEAN_COLOR, zero DDR flush).
      NmEmitStatus emit_a740_gmem_fb_fetch_barrier();
  
@@ -104,7 +104,7 @@ index dfdb540..941a18b 100644
      // Emit mandatory Adreno 740/750 static non-context + context init
      // once per IB1 segment (matching Mesa 85fda3b36405 tu_init_hw/fd6_emit_restore).
      NmEmitStatus ensure_a740_3d_static_init();
-@@ -624,6 +631,9 @@ NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t pr
+@@ -654,6 +661,9 @@ NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t pr
  #if NM_PM4_GEN8
  extern std::atomic<uint64_t> g_pm4_a840_fast_sync_barriers;
  #endif
@@ -115,7 +115,7 @@ index dfdb540..941a18b 100644
  NmEmitStatus serialize_segmented_batch_to_rd(const SegmentedBatch &batch,
                                               uint64_t base_ib_va,
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
-index b0e8394..e76b61b 100644
+index 545243e..a8a41bc 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
 @@ -6,6 +6,7 @@
@@ -126,9 +126,9 @@ index b0e8394..e76b61b 100644
  #endif
  
  #include <atomic>
-@@ -15,6 +16,9 @@
- #include <cstring>
+@@ -16,6 +17,9 @@
  #include <new>
+ #include <unistd.h>
  #include <vector>
 +#if NM_PM4_GEN8 && defined(__APPLE__)
 +#include <sys/sysctl.h>  // kern.bootargs (iceland FBF 0038: the boot word nm-fbfetch-drain=0)
@@ -136,7 +136,7 @@ index b0e8394..e76b61b 100644
  
  namespace {
  thread_local char g_pm4_err_detail[256] = "";
-@@ -92,6 +96,48 @@ bool a840_sysmem_clear_area_enabled() {
+@@ -102,6 +106,48 @@ bool a840_sysmem_clear_area_enabled() {
      }();
      return on;
  }
@@ -185,7 +185,7 @@ index b0e8394..e76b61b 100644
  #endif
  // NM0: RD_CHIP_ID of the A8XX instantiation = chip of the last emit_batch (A830 or A840).
  std::atomic<uint32_t> g_rd_chip_id{NM_ADRENO840_CHIP_ID};
-@@ -802,6 +848,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -860,6 +906,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
          NmSysmemLrzState lrz{};
          bool pipe_has_a2c_or_sample_shading = false;
          bool pipe_base_late_z = false;
@@ -197,7 +197,7 @@ index b0e8394..e76b61b 100644
          uint64_t oq_vis_buf_va = 0ULL;
          uint64_t oq_vis_buf_size = 0ULL;
          uint64_t oq_scratch_va = 0ULL;
-@@ -840,7 +891,40 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -898,7 +949,40 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
      uint64_t batch_a840_compositor_sysmem = 0ULL;
      uint64_t batch_a840_ubwc_passes = 0ULL;
      uint64_t batch_a840_lrz_passes = 0ULL;
@@ -238,7 +238,7 @@ index b0e8394..e76b61b 100644
      auto invalidate_lrz_va = [&](uint64_t va) {
          if (!limits.lrz_tracker || va == 0ULL) return;
          for (uint32_t si = 0u; si < NM_PM4_LRZ_MAX_SLOTS; ++si) {
-@@ -1176,6 +1260,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -1239,6 +1323,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                      }
                  }
                  pstate.pipe_bound = true;
@@ -246,12 +246,12 @@ index b0e8394..e76b61b 100644
                  pstate.cull_mode = rp_pl.cull_mode;
                  pstate.front_cw = (rp_pl.front_facing_cw != 0u);
                  pstate.vs_dp_offset = ext2_ptr ? ext2_ptr->vs_driver_param_offset_vec4 : 0u;
-@@ -1536,11 +1621,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -1657,11 +1742,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                  const uint32_t binst = static_cast<uint32_t>(c.inline_args[2] >> 32);
                  if (!record_only) {
                      const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
--                    rs = dst_writer.ensure_budget(34u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
-+                    rs = dst_writer.ensure_budget(34u + oq_dw + fbd_draw_dwords(pstate, record_only), n_new_bo, n_rel,
+-                    rs = dst_writer.ensure_budget(38u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
++                    rs = dst_writer.ensure_budget(38u + oq_dw + fbd_draw_dwords(pstate, record_only), n_new_bo, n_rel,
 +                                                  NM_IB_SEG_CONTAINS_RENDER_PASS);
                      if (rs != NM_EMIT_OK) return rs;
                      rs = attach_refs_for(idx);
@@ -262,12 +262,12 @@ index b0e8394..e76b61b 100644
                  if (pstate.gfx_bindless_dirty) {
                      rs = emit_graphics_bindless_update(dst_writer);
                      if (rs != NM_EMIT_OK) return rs;
-@@ -1583,11 +1671,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -1704,11 +1792,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                  }
                  if (!record_only) {
                      const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
--                    rs = dst_writer.ensure_budget(42u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
-+                    rs = dst_writer.ensure_budget(42u + oq_dw + fbd_draw_dwords(pstate, record_only), n_new_bo, n_rel,
+-                    rs = dst_writer.ensure_budget(46u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
++                    rs = dst_writer.ensure_budget(46u + oq_dw + fbd_draw_dwords(pstate, record_only), n_new_bo, n_rel,
 +                                                  NM_IB_SEG_CONTAINS_RENDER_PASS);
                      if (rs != NM_EMIT_OK) return rs;
                      rs = attach_refs_for(idx);
@@ -278,12 +278,12 @@ index b0e8394..e76b61b 100644
                  if (pstate.gfx_bindless_dirty) {
                      rs = emit_graphics_bindless_update(dst_writer);
                      if (rs != NM_EMIT_OK) return rs;
-@@ -1626,11 +1717,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -1747,11 +1838,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                  const uint32_t stride = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
                  if (!record_only) {
                      const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
--                    rs = dst_writer.ensure_budget(28u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
-+                    rs = dst_writer.ensure_budget(28u + oq_dw + fbd_draw_dwords(pstate, record_only), n_new_bo, n_rel,
+-                    rs = dst_writer.ensure_budget(32u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
++                    rs = dst_writer.ensure_budget(32u + oq_dw + fbd_draw_dwords(pstate, record_only), n_new_bo, n_rel,
 +                                                  NM_IB_SEG_CONTAINS_RENDER_PASS);
                      if (rs != NM_EMIT_OK) return rs;
                      rs = attach_refs_for(idx);
@@ -294,12 +294,12 @@ index b0e8394..e76b61b 100644
                  if (pstate.gfx_bindless_dirty) {
                      rs = emit_graphics_bindless_update(dst_writer);
                      if (rs != NM_EMIT_OK) return rs;
-@@ -1674,11 +1768,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -1795,11 +1889,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                  }
                  if (!record_only) {
                      const uint32_t oq_dw = (pstate.oq_slot_idx >= 0 && !pstate.oq_hw_open) ? 8u : 0u;
--                    rs = dst_writer.ensure_budget(34u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
-+                    rs = dst_writer.ensure_budget(34u + oq_dw + fbd_draw_dwords(pstate, record_only), n_new_bo, n_rel,
+-                    rs = dst_writer.ensure_budget(38u + oq_dw, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
++                    rs = dst_writer.ensure_budget(38u + oq_dw + fbd_draw_dwords(pstate, record_only), n_new_bo, n_rel,
 +                                                  NM_IB_SEG_CONTAINS_RENDER_PASS);
                      if (rs != NM_EMIT_OK) return rs;
                      rs = attach_refs_for(idx);
@@ -310,7 +310,7 @@ index b0e8394..e76b61b 100644
                  if (pstate.gfx_bindless_dirty) {
                      rs = emit_graphics_bindless_update(dst_writer);
                      if (rs != NM_EMIT_OK) return rs;
-@@ -3854,6 +3951,21 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -4217,6 +4314,21 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                      }
                                  }
                              }
@@ -332,9 +332,9 @@ index b0e8394..e76b61b 100644
                              const uint32_t est_dw32 =
                                  (est_dw > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(est_dw);
                              st = writer.prepare_segment_for_pass(
-@@ -4092,6 +4204,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
-                         (rp.depth_stencil.pixel_format == NM_FMT_STENCIL8 ||
-                          rp.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+@@ -4467,6 +4579,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                          rp.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
+                          has_sep_stencil);
                      cur_pass_state.color_count = rp.color_count;
 +#if NM_PM4_GEN8
 +                    // iceland FBF (0038): this pass's draws may wait behind the framebuffer-fetch drain (A840 only).
@@ -347,7 +347,7 @@ index b0e8394..e76b61b 100644
                      active_sysmem_samples = rp.sample_count ? rp.sample_count : 1u;
                      for (uint32_t i = 0; i < rp.color_count; ++i) {
                          if ((resolve_mask & (1u << i)) != 0u &&
-@@ -6082,6 +6202,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -6804,6 +6924,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
          if (batch_a840_lrz_passes > 0ULL) {
              g_pm4_a840_lrz_passes.fetch_add(batch_a840_lrz_passes, std::memory_order_relaxed);
          }
@@ -363,7 +363,7 @@ index b0e8394..e76b61b 100644
  #endif
      }
      return st;
-@@ -6610,6 +6739,9 @@ void nm_pm4_a740_reset_pass_emit_stats(void) {
+@@ -7326,6 +7455,9 @@ void nm_pm4_a740_reset_pass_emit_stats(void) {
      nm::pm4::g_pm4_a840_compositor_sysmem.store(0ULL, std::memory_order_relaxed);
      nm::pm4::g_pm4_a840_ubwc_passes.store(0ULL, std::memory_order_relaxed);
      nm::pm4::g_pm4_a840_lrz_passes.store(0ULL, std::memory_order_relaxed);
@@ -373,7 +373,7 @@ index b0e8394..e76b61b 100644
  #endif
  }
  
-@@ -6633,6 +6765,15 @@ uint64_t nm_pm4_a8xx_get_a840_ubwc_passes(void) {
+@@ -7349,6 +7481,15 @@ uint64_t nm_pm4_a8xx_get_a840_ubwc_passes(void) {
  uint64_t nm_pm4_a8xx_get_a840_lrz_passes(void) {
      return nm::pm4::g_pm4_a840_lrz_passes.load(std::memory_order_relaxed);
  }
@@ -390,10 +390,10 @@ index b0e8394..e76b61b 100644
  
  int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap, uint32_t *cmd_index_out,
 diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
-index 8990f18..44769e2 100644
+index 94e77ea..a272ba9 100644
 --- a/cpp/pm4-a740/src/ib_writer.cpp
 +++ b/cpp/pm4-a740/src/ib_writer.cpp
-@@ -985,6 +985,41 @@ NmEmitStatus IbWriter::emit_a740_gmem_fb_fetch_barrier() {
+@@ -1323,6 +1323,41 @@ NmEmitStatus IbWriter::emit_a740_gmem_fb_fetch_barrier() {
      return emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
  }
  
@@ -436,7 +436,7 @@ index 8990f18..44769e2 100644
      if (hw_3d_init_emitted_ || !limits_.emit_ib1_preamble) {
          return NM_EMIT_OK;
 diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
-index c13f772..e6bc493 100644
+index 7228f3e..0820bfa 100644
 --- a/cpp/pm4-a740/src/sysmem_3d.cpp
 +++ b/cpp/pm4-a740/src/sysmem_3d.cpp
 @@ -11,6 +11,7 @@
@@ -447,7 +447,7 @@ index c13f772..e6bc493 100644
  #include <cstring>
  #include <vector>
  
-@@ -627,6 +628,28 @@ uint32_t sysmem_color_bpp(uint16_t fmt) {
+@@ -626,6 +627,28 @@ uint32_t sysmem_color_bpp(uint16_t fmt) {
  
  } // namespace
  
@@ -476,7 +476,7 @@ index c13f772..e6bc493 100644
  NmEmitStatus emit_sysmem_render_pass_begin(IbWriter &writer, const NmRenderPassBeginPayload &pl,
                                             const NmRenderPassAttachmentDesc *resolve_color0) {
      NmRenderPassAttachmentDesc resolves[8]{};
-@@ -1190,7 +1213,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+@@ -1240,7 +1263,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
      );
      const auto gras_sc = GRAS_SC_CNTL(
          NM_PM4_CHIP,
@@ -834,10 +834,10 @@ index 6e03f96..cc3e25c 100644
                  ((on || comp_off) && !clip_off) ? "a corner-scissored A840 GMEM pass replays fewer tiles"
                                                  : "every GMEM pass replays every tile");
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 079e4e0..f489880 100644
+index 1697cce..713edbe 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -6889,6 +6889,28 @@ nmv2_ios_root_unlocked:
+@@ -7053,6 +7053,28 @@ nmv2_ios_root_unlocked:
      });
      static std::atomic<uint32_t> sPassEmitLogSubmits{0u};
      auto logPassEmitPeriodic = [self]() {
@@ -866,7 +866,7 @@ index 079e4e0..f489880 100644
          const uint32_t n = sPassEmitLogSubmits.fetch_add(1u, std::memory_order_relaxed) + 1u;
          if (n == 16u || n == 64u || (n & 255u) == 0u) {
              NmPm4PassEmitStats ps{};
-@@ -6908,6 +6930,8 @@ nmv2_ios_root_unlocked:
+@@ -7072,6 +7094,8 @@ nmv2_ios_root_unlocked:
              const uint64_t a840Ubwc = statsGen8 ? nm_pm4_a8xx_get_a840_ubwc_passes() : 0ULL;
              const uint64_t a840Comp = statsGen8 ? nm_pm4_a8xx_get_a840_compositor_sysmem() : 0ULL;
              const uint64_t a840Lrz = statsGen8 ? nm_pm4_a8xx_get_a840_lrz_passes() : 0ULL;
@@ -875,7 +875,7 @@ index 079e4e0..f489880 100644
              const uint64_t boTrimN = self->_diagBoTrimEvents.load(std::memory_order_relaxed);
              const uint64_t boTrimB = self->_diagBoTrimBytes.load(std::memory_order_relaxed);
              const uint64_t poolRi = self->_diagPoolReinitN.load(std::memory_order_relaxed);
-@@ -6940,7 +6964,7 @@ nmv2_ios_root_unlocked:
+@@ -7104,7 +7128,7 @@ nmv2_ios_root_unlocked:
                     "fb_gmem=%llu fb_sysmem=%llu pool_h=%llu pool_m=%llu stage_a=%llu "
                     "ios_h=%llu ios_ah=%llu ios_m=%llu ios_e=%llu ios_rej=%llu/%llu/%llu/%llu nc_h=%llu nc_m=%llu th=%llu tm=%llu sa=%llu "
                     "a840_small=%llu a840_fsync=%llu a840_ubwc=%llu a840_comp=%llu a840_lrz=%llu bo_trim_n=%llu bo_trim_b=%llu "
@@ -884,7 +884,7 @@ index 079e4e0..f489880 100644
                     n,
                     (unsigned long long)ps.gmem_emitted,
                     (unsigned long long)ps.sysmem_emitted,
-@@ -6973,7 +6997,8 @@ nmv2_ios_root_unlocked:
+@@ -7137,7 +7161,8 @@ nmv2_ios_root_unlocked:
                     (unsigned long long)boTrimB,
                     (unsigned long long)poolRi,
                     (unsigned long long)poolRiB,

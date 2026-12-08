@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 02:09:23 +0200
-Subject: [PATCH 11/22] M3b ObjC: A840 command path in the front end; host test
+Subject: [PATCH 11/46] M3b ObjC: A840 command path in the front end; host test
  follows the mock chip
 
 - NativeAdrenoMetalV2.mm: nm_v2_host_test_emit_last_batch_pm4 emits with the instance the live
@@ -23,30 +23,40 @@ Not run here: the ObjC++ code compiles only on macOS (CI); the A840 corpus preco
 air-to-nir is in nm0c's STATUS.md.
 sheng: nothing (sheng's NativeMetal is A740 only).
 
-Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp        |  7 ++-
+ .../NativeAdrenoMetalV2.mm                    | 31 ++++++++++---
+ .../tests/nmv2_objc_runtime_test.mm           | 45 ++++++++++++++++---
+ 3 files changed, 70 insertions(+), 13 deletions(-)
 
 diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-index 4a7ba9c..9a2d479 100644
+index 47a8ea5..3cbfef3 100644
 --- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-@@ -221,10 +221,11 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
-     // while keeping all other FD750 ISA/hardware properties intact.
+@@ -244,12 +244,15 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
+     // Compute shaders still upload CS driver params via ST6_CONSTANTS (wgoffsetConstid),
+     // so keep load_shader_consts_via_preamble disabled on the compute ir3 compiler.
      ctx->dev_info.props.load_shader_consts_via_preamble = false;
-     ctx->dev_info.props.has_alias_rt = false;
+-    if (alias_rt_disabled()) {
++    // M3b: the A830 / A840 keep alias.rt off (NativeMetal leaves SP_PS_OUTPUT_CONST_CNTL/MASK at 0 there);
++    // on the A7XX it is upstream's choice (on; off with NM_AIR_DISABLE_ALIAS_RT=1).
++    if (is_a8xx || alias_rt_disabled()) {
+         ctx->dev_info.props.has_alias_rt = false;
+     }
 -    if (chip_id == NM_AIR_CHIP_ADRENO_750) {
 +    if (chip_id == NM_AIR_CHIP_ADRENO_750 || is_a8xx) {
-         // On Adreno 750 (a7xx_gen3), Mesa pairs early_preamble with load_shader_consts_via_preamble
-         // (zero ST6_CONSTANTS). Because NativeMetal uploads immediates/driver-params via ST6_CONSTANTS
-         // and updates SP_GFX_BINDLESS_BASE across draws of the same PSO, use standard wave-0 preambles.
+         // On Adreno 750 (a7xx_gen3), keep standard wave-0 preambles (`has_early_preamble = false`)
+         // because NativeMetal updates SP_GFX_BINDLESS_BASE across draws of the same PSO.
 +        // M3b: A830 / A840 inherit a7xx_gen3 (freedreno_devices.py: [a7xx_base, a7xx_gen3, a8xx_base, ...]).
          ctx->dev_info.props.has_early_preamble = false;
      }
-     struct ir3_compiler_options opts{};
+     ctx->dev_info_gfx = ctx->dev_info;
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index a9089e3..5dc808d 100644
+index 9d968f1..da416f3 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -2505,6 +2505,13 @@ struct NMV2ChipIdentity {
+@@ -2597,6 +2597,13 @@ struct NMV2ChipIdentity {
      NSString *productName;
      NSString *familyName;
  };
@@ -60,7 +70,7 @@ index a9089e3..5dc808d 100644
  static inline NMV2ChipIdentity nm_v2_chip_identity(uint32_t chip_id) {
      if (chip_id == NM_ADRENO840_CHIP_ID) {
          return {@"Qualcomm Adreno 840 (NativeMetal V2)", @"Qualcomm Adreno 840", @"Adreno840"};
-@@ -6674,8 +6681,16 @@ nmv2_ios_root_unlocked:
+@@ -6838,8 +6845,16 @@ nmv2_ios_root_unlocked:
          if (n == 16u || n == 64u || (n & 255u) == 0u) {
              NmPm4PassEmitStats ps{};
              NmPm4FbGuardStats fb{};
@@ -79,7 +89,7 @@ index a9089e3..5dc808d 100644
              const uint64_t poolH = self->_diagOwnedPoolHits.load(std::memory_order_relaxed);
              const uint64_t poolM = self->_diagOwnedPoolMisses.load(std::memory_order_relaxed);
              const uint64_t stageA = self->_diagStagingBoAllocs.load(std::memory_order_relaxed);
-@@ -6706,7 +6721,7 @@ nmv2_ios_root_unlocked:
+@@ -6870,7 +6885,7 @@ nmv2_ios_root_unlocked:
                     (unsigned long long)ps.gmem_emitted,
                     (unsigned long long)ps.sysmem_emitted,
                     (unsigned long long)ps.a740_high_tile_demoted,
@@ -88,25 +98,25 @@ index a9089e3..5dc808d 100644
                     (unsigned long long)fb.gmem_kept,
                     (unsigned long long)fb.sysmem_demoted,
                     (unsigned long long)poolH,
-@@ -25366,7 +25381,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -26392,7 +26407,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
  
      NMV2DeviceState *constDevSt = needCsBindless
          ? (_cmdBuf->_deviceState ? _cmdBuf->_deviceState : nm_v2_state(_cmdBuf->_device)) : nil;
 -    const BOOL isA750 = constDevSt && (constDevSt->_devInfo.chip_id == NM_ADRENO750_CHIP_ID);
 +    const BOOL isA750 = constDevSt && nm_v2_chip_has_a7xx_gen3_consts(constDevSt->_devInfo.chip_id);
-     const BOOL needConstsUpload = pipelineJustChanged || (isA750 && needCsBindless);
+     const BOOL needConstsUpload = nm_v2_disable_bindless_skip() || pipelineJustChanged || (isA750 && needCsBindless);
  
      uint32_t dpWords[16] = {};
-@@ -27301,7 +27316,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -28374,7 +28389,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
  
-     const BOOL emittedBindless = needVsBindless || needFsBindless;
+     const BOOL emittedBindless = needVsBindless || needFsBindless || tier2JustBound;
      NMV2DeviceState *constDevSt = emittedBindless ? nm_v2_state(_cmdBuf->_device) : nil;
 -    const BOOL isA750 = constDevSt && (constDevSt->_devInfo.chip_id == NM_ADRENO750_CHIP_ID);
 +    const BOOL isA750 = constDevSt && nm_v2_chip_has_a7xx_gen3_consts(constDevSt->_devInfo.chip_id);
      if (pipelineJustChanged || (isA750 && emittedBindless)) {
          if (_pipeline->_vsConstsUboIdx >= 0 && _pipeline->_vsConstantDataSize > 0) {
              bnd.flags |= NM_V2_DRAW_BUNDLE_VS_UBO;
-@@ -35006,8 +35021,12 @@ extern "C" BOOL nm_v2_host_test_emit_last_batch_pm4(id<MTLDevice> device,
+@@ -36610,8 +36625,12 @@ extern "C" BOOL nm_v2_host_test_emit_last_batch_pm4(id<MTLDevice> device,
      cfg.max_segments = 128u;
      cfg.chip_id = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_ADRENO740_CHIP_ID;
      cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
@@ -216,3 +226,6 @@ index 514192c..211a467 100644
          assert(![dev supportsFamily:MTLGPUFamilyApple5]);
          assert(![dev supportsFamily:MTLGPUFamilyApple7]);
  
+-- 
+2.43.0
+

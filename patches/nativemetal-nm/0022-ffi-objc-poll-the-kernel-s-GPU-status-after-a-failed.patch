@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 18:26:53 +0200
-Subject: [PATCH 22/22] ffi, objc: poll the kernel's GPU status after a failed
+Subject: [PATCH 21/46] ffi, objc: poll the kernel's GPU status after a failed
  or timed-out wait (iceland NMNEXT 0017)
 
 The backend already notices a GPU restart: XnuAdrenoBackend::poll_status
@@ -38,13 +38,19 @@ completing after a restart). r16 runs last: it moves the generation.
 Not in this change: a kernel return code that tells "withdrawn" from
 "slow", and stopping CPU access to buffers the kernel has taken back.
 
-Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../NativeAdrenoMetalV2.mm                    |  32 ++++
+ objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h   |  18 +++
+ .../tests/nmv2_objc_runtime_test.mm           |  35 +++++
+ rust/native-metal-v2-ffi/src/lib.rs           | 137 ++++++++++++++++++
+ 4 files changed, 222 insertions(+)
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 84f6a1a..ce4452e 100644
+index 996b07e..1524811 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -1084,6 +1084,24 @@ static void nm_v2_oslog_err(const char *fmt, ...) {
+@@ -1174,6 +1174,24 @@ static void nm_v2_oslog_err(const char *fmt, ...) {
      os_log(nm_v2_os_log(), "nmv2-err #%u: %{public}s", seq, msg);
  }
  
@@ -69,7 +75,7 @@ index 84f6a1a..ce4452e 100644
  // Log each distinct (code, message) error once per process, so a refusal is visible even when the
  // client swallows the NSError (RenderBox, IconRendering, WebKit). Remembers up to 256 messages.
  static void nm_v2_note_error_once(const char *domain, NSInteger code, NSString *msg) {
-@@ -19976,6 +19994,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -20803,6 +20821,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
      toQuarantine = nil;
      droppedRetained = nil;
      if (wrc != NM_V2_OK && recycleSt) {
@@ -77,7 +83,7 @@ index 84f6a1a..ce4452e 100644
          const BOOL confirmedDeviceFault = (wrc == NM_V2_ERR_FAULT);
          const BOOL isUnretiredOrFaulted = (confirmedDeviceFault || !fenceRetired);
          // Only purge device-wide pools / shared 1 MiB descriptor arenas on actual GPU/backend/
-@@ -35232,6 +35251,19 @@ extern "C" BOOL nm_v2_host_test_touch_air_compiler(id<MTLDevice> device) {
+@@ -36836,6 +36855,19 @@ extern "C" BOOL nm_v2_host_test_touch_air_compiler(id<MTLDevice> device) {
  #endif
  }
  
@@ -98,11 +104,11 @@ index 84f6a1a..ce4452e 100644
      NMV2DeviceState *st = nm_v2_state(device);
      if (!st) return 0ULL;
 diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
-index 2300fbf..b8b0d92 100644
+index 17d994b..a299124 100644
 --- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
 +++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
-@@ -100,6 +100,24 @@ int32_t nm_v2_device_purge_pools(NmV2Device *dev);
- int32_t nm_v2_device_sweep_idle_pools(NmV2Device *dev, uint64_t max_idle_ms, uint64_t *out_next_retry_ms);
+@@ -101,6 +101,24 @@ int32_t nm_v2_device_sweep_idle_pools(NmV2Device *dev, uint64_t max_idle_ms, uin
+ int32_t nm_v2_device_fence_state(NmV2Device *dev, uint64_t *out_submitted, uint64_t *out_completed);
  int32_t nm_v2_device_trim_on_pressure(NmV2Device *dev, uint32_t *out_under_pressure);
  
 +/* iceland NMNEXT 0017: the kernel's GPU status, asked outside a fence wait. A failed restart is reported once
@@ -187,10 +193,10 @@ index 92faa01..055e434 100644
      printf("ALL NMV2 OBJC++ HOST RUNTIME TESTS PASSED\n");
      return 0;
 diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
-index f73643b..69dcb3c 100644
+index c7a4af7..2981bd7 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
-@@ -1257,6 +1257,84 @@ pub extern "C" fn nm_v2_device_reset_telemetry(dev: *mut NmV2Device) -> i32 {
+@@ -1232,6 +1232,84 @@ pub extern "C" fn nm_v2_device_reset_telemetry(dev: *mut NmV2Device) -> i32 {
      })
  }
  
@@ -275,7 +281,7 @@ index f73643b..69dcb3c 100644
  #[unsafe(no_mangle)]
  pub extern "C" fn nm_v2_device_wait_idle(dev: *mut NmV2Device, timeout_ns: u64) -> i32 {
      guard_ffi(|| {
-@@ -12071,6 +12149,65 @@ mod tests {
+@@ -12254,6 +12332,65 @@ mod tests {
          nm_v2_device_destroy(dev);
      }
  
@@ -341,3 +347,6 @@ index f73643b..69dcb3c 100644
      #[test]
      fn phase5_resource_destroy_ex_tracks_freed_pending_and_retry() {
          let mut dev: *mut NmV2Device = core::ptr::null_mut();
+-- 
+2.43.0
+

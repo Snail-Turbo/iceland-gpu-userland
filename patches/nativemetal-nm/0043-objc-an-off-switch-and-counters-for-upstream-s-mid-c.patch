@@ -1,27 +1,23 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 12:23:10 +0200
-Subject: [PATCH] objc: mid-command-buffer event signals run on the completion
- executor
+Subject: [PATCH 41/46] objc: an off switch and counters for upstream's
+ mid-command-buffer signal FIFO
 
-Lane A740ALIGN (7 Dec): upstream NativeMetal 6a24ac4 (Jelly10086,
-"fix(nmv2): route mid-CB async event signals through
-_dispatchCompletion for FIFO ordering", branch
-pr/sheng-mc120-nmv2-coherent-perf, MIT) taken the way upstream did it.
+Lane A740ALIGN (7 Dec), re-made in lane NMUP7 (8 Dec) on e6fc480.
+Upstream NativeMetal 6a24ac4 (Jelly10086, "fix(nmv2): route mid-CB async
+event signals through _dispatchCompletion for FIFO ordering", PR #70, MIT)
+is now in the base: a split segment's event signals go through
+-_dispatchCompletion:, the executor that also runs the command buffers'
+completion work, handlers and presents (in WindowServer the realtime
+completion executor), so they keep FIFO order. On f884d7e this patch
+carried that change itself; now it adds only:
 
-- Every chip. A command buffer whose -encodeSignalEvent: sits between
-  encoders is split into segments; a segment's signals fire after its
-  GPU fence retires, from an asynchronous block. That block went to the
-  serial _completionQueue (dispatch_async), while the command buffers'
-  completion work, completed handlers and presents go through
-  -_dispatchCompletion:, which in WindowServer (realtime executors on)
-  is the realtime completion executor. Two executors: a mid-CB signal
-  and an earlier command buffer's completion work were not in FIFO
-  order. Now the block goes through -_dispatchCompletion: as upstream.
-- Built in and on. Off for one process: NATIVE_METAL_DISABLE_SIGNAL_FIFO=1;
+- An off switch. Off for one process: NATIVE_METAL_DISABLE_SIGNAL_FIFO=1;
   for every process: the boot word nm-signal-fifo=0 (nm_v2_nmx_switch_on,
-  as 0039's switches): f884d7e's dispatch_async, exactly.
-- Counted per process and logged with the nmv2-pass-emit cadence:
+  as 0039's switches): the block goes to _completionQueue with
+  dispatch_async, as f884d7e did. Built in and on.
+- Per-process counters, logged with the nmv2-pass-emit cadence:
     nmv2-signal-fifo on= routed= direct= rt=
   (routed: through the completion executor; direct: switch off;
   rt=1 once a routed signal went to the realtime executor).
@@ -43,10 +39,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  2 files changed, 98 insertions(+), 2 deletions(-)
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index ed29572..487da07 100644
+index f83d12b..f4f894f 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -2599,6 +2599,25 @@ static bool nm_v2_rb_drain_enabled(void) {
+@@ -2691,6 +2691,25 @@ static bool nm_v2_rb_drain_enabled(void) {
      static const bool enabled = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_RB_DRAIN", "nm-rb-drain=0");
      return enabled;
  }
@@ -72,7 +68,7 @@ index ed29572..487da07 100644
  // nm_v2_batch_barrier's flush_cache for a render-encoder barrier: 2 (framebuffer-fetch only) for a fragment ->
  // fragment render-target barrier unless drained, else 1 (a general barrier: clean, wait, invalidate).
  static inline uint32_t nm_v2_render_barrier_flush_arg(bool fbFetchOnly, bool drain) {
-@@ -7115,6 +7134,12 @@ nmv2_ios_root_unlocked:
+@@ -7279,6 +7298,12 @@ nmv2_ios_root_unlocked:
                     (unsigned long long)(sCommitTimeMaxNs.load(std::memory_order_relaxed) / 1000ULL),
                     (unsigned long long)sCommitTimeOver2.load(std::memory_order_relaxed),
                     (unsigned long long)sCommitTimeOver8.load(std::memory_order_relaxed));
@@ -85,20 +81,20 @@ index ed29572..487da07 100644
          }
      };
      if (!_ioSurfaceRootCond || !_liveIoSurfaceRoots || cpuTagDisabled) {
-@@ -20736,7 +20761,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -21565,7 +21590,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                              NSArray<NMV2PendingEventOp *> *asyncSigs = [seg->_signals copy];
                              const uint64_t waitSegFence = segFence;
                              NMV2BackendBox *sigBox = st->_backendBox;
--                            dispatch_async(st->_completionQueue, ^{
+-                            [st _dispatchCompletion:^{
 +                            dispatch_block_t sigBlock = ^{
                                  NmV2Device *sigDev = sigBox ? sigBox->_dev : nullptr;
                                  if (sigDev && nm_v2_wait_fence(sigDev, waitSegFence, nm_v2_fence_wait_timeout_ns()) == NM_V2_OK) {
                                      for (NMV2PendingEventOp *sig in asyncSigs) {
-@@ -20745,7 +20770,16 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+@@ -21574,7 +21599,16 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                                          }
                                      }
                                  }
--                            });
+-                            }];
 +                            };
 +                            // iceland A740ALIGN (0043, upstream 6a24ac4): FIFO with the command buffers' completions.
 +                            if (nm_v2_signal_fifo_enabled()) {
@@ -112,7 +108,7 @@ index ed29572..487da07 100644
                          } else {
                              for (NMV2PendingEventOp *sig in seg->_signals) {
                                  if (sig->_event) {
-@@ -35862,6 +35896,12 @@ extern "C" void nm_v2_host_test_seal_writes_stats(uint64_t *outSeals, uint64_t *
+@@ -37534,6 +37568,12 @@ extern "C" void nm_v2_host_test_seal_writes_stats(uint64_t *outSeals, uint64_t *
      if (outRsCommit) *outRsCommit = g_nmv2SealRsCommit.load(std::memory_order_relaxed);
      if (outOn) *outOn = nm_v2_seal_writes_enabled() ? YES : NO;
  }

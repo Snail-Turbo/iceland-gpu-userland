@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 09:05:28 +0200
-Subject: [PATCH 19/22] pm4: accept ir3 branchstack 64 and name the refusing
+Subject: [PATCH 18/46] pm4: accept ir3 branchstack 64 and name the refusing
  check (iceland WSNM 0015)
 
 A fragment shader with deep flow control gets BRANCHSTACK = 64 from
@@ -39,7 +39,15 @@ Source: Mesa 85fda3b src/freedreno/ir3/ir3_shader.h
 Licence: MIT (Mesa freedreno/ir3/Turnip); this change MIT
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ cpp/pm4-a740/include/pm4_a740/fail_site.hpp  |  30 ++
+ cpp/pm4-a740/include/pm4_a740/ib_writer.hpp  |   6 +
+ cpp/pm4-a740/src/emitter.cpp                 |  46 ++-
+ cpp/pm4-a740/src/ib_writer.cpp               |   2 +-
+ cpp/pm4-a740/src/sysmem_3d.cpp               |  77 +++-
+ cpp/pm4-a8xx/tests/a8xx_pipe_limits_test.cpp | 403 +++++++++++++++++++
+ 6 files changed, 533 insertions(+), 31 deletions(-)
+ create mode 100644 cpp/pm4-a8xx/tests/a8xx_pipe_limits_test.cpp
 
 diff --git a/cpp/pm4-a740/include/pm4_a740/fail_site.hpp b/cpp/pm4-a740/include/pm4_a740/fail_site.hpp
 index b42ef47..65af200 100644
@@ -90,10 +98,10 @@ index b42ef47..65af200 100644
 +                                     static_cast<uint64_t>(lim)),                              \
 +     (status))
 diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-index 1a97838..b87a004 100644
+index 9892691..e3699b7 100644
 --- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
 +++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-@@ -67,6 +67,12 @@ constexpr uint32_t NM_CS_REFLECT_WI_TILED       = 1u << 6;
+@@ -69,6 +69,12 @@ constexpr uint32_t NM_CS_REFLECT_WI_TILED       = 1u << 6;
  constexpr uint32_t NM_CS_REFLECT_PVT_PER_WAVE   = 1u << 7;
  constexpr uint32_t NM_CS_REFLECT_ROUND_ROBIN    = 1u << 8;
  
@@ -107,10 +115,10 @@ index 1a97838..b87a004 100644
      bool valid = false;
      uint64_t shader_va = 0;
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
-index 51e1ab7..1133942 100644
+index a575b42..91aef20 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
-@@ -950,8 +950,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -1013,8 +1013,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
  
      // Shared render-pass inner command emitter used for both direct Sysmem emission
      // and single-pass GMEM draw-body recording (replayed across tiles without duplication).
@@ -121,7 +129,7 @@ index 51e1ab7..1133942 100644
          const auto &c = commands[idx];
          const auto &c_relocs = relocs_by_cmd[idx];
          const uint32_t n_rel = static_cast<uint32_t>(c_relocs.size());
-@@ -1000,15 +1000,19 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -1063,15 +1063,19 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                  return dst_writer.emit_pkt7(CP_NOP, &nop_word, 1);
              }
              case NM_CMD_BIND_RENDER_PIPELINE: {
@@ -144,7 +152,7 @@ index 51e1ab7..1133942 100644
                  }
                  const uint32_t sds_dwords = static_cast<uint32_t>(sds_dw_raw);
                  const uint8_t *cur_pipe_ptr = batch_bytes + hdr.payload_offset + c.payload_offset;
-@@ -1683,9 +1687,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -1804,9 +1808,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                  return dst_writer.emit_a740_barrier(flush, inv, false);
              }
              default:
@@ -163,7 +171,7 @@ index 51e1ab7..1133942 100644
  
      uint32_t batch_cs_dispatch_idx = 0u;
      static const int32_t env_cs_dispatch_max = []() -> int32_t {
-@@ -4079,9 +4091,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -4443,9 +4455,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                  cs.full_regs = static_cast<uint32_t>(cmd.inline_args[2]);
                  cs.half_regs = static_cast<uint32_t>(cmd.inline_args[3]);
                  cs.branchstack = static_cast<uint32_t>(cmd.inline_args[4]);
@@ -183,7 +191,7 @@ index 51e1ab7..1133942 100644
                  }
                  cs.shader_token = shader_desc.token;
                  // Default instrlen from shader resource backing size (128B = 16-instr blocks).
-@@ -6443,7 +6462,14 @@ int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap, uint32_t *cmd
+@@ -7148,7 +7167,14 @@ int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap, uint32_t *cmd
      const auto &f = nm::pm4::g_emit_fail_site;
      if (f.file == nullptr) return 0;
      if (site_out && site_cap > 0) {
@@ -200,10 +208,10 @@ index 51e1ab7..1133942 100644
      if (cmd_index_out) *cmd_index_out = f.cmd_index;
      if (opcode_out) *opcode_out = f.opcode;
 diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
-index 6b634b5..0b1912e 100644
+index 6bcaefa..40417bc 100644
 --- a/cpp/pm4-a740/src/ib_writer.cpp
 +++ b/cpp/pm4-a740/src/ib_writer.cpp
-@@ -1332,7 +1332,7 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState
+@@ -1652,7 +1652,7 @@ NmEmitStatus IbWriter::emit_compute_pipeline_state(const PersistentComputeState
      // Enforce exact hardware bitfield limits so Mesa pack helpers never overflow/assert (#179.5).
      if (state.shared_size_blocks > 31u || state.ntex > 255u || state.nsamp > 31u ||
          state.nuav > 127u || state.constlen_vec4s > 512u || state.full_regs > 63u ||
@@ -213,10 +221,18 @@ index 6b634b5..0b1912e 100644
      }
      if (state.pvtmem_size_per_item != 0u || state.pvtmem_total_size != 0u || state.pvtmem_va != 0ULL) {
 diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
-index 24f0675..ff9f200 100644
+index dbe2493..59b36c6 100644
 --- a/cpp/pm4-a740/src/sysmem_3d.cpp
 +++ b/cpp/pm4-a740/src/sysmem_3d.cpp
-@@ -1733,27 +1733,58 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+@@ -4,6 +4,7 @@
+ // `sheng-gpu-golden-capture/04_turnip_pm4_ir3/cffdump_decoded/07_api_boundary__pid2909__sub1.txt`.
+ // Uses Mesa 85fda3b36405 generated A7XX/A6XX pack builders exclusively — zero hand-rolled bitfields.
+ 
++#include "pm4_a740/fail_site.hpp"
+ #include "pm4_a740/ib_writer.hpp"
+ #include "pm4_a740/ubwc_a740.h"
+ 
+@@ -1782,27 +1783,58 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
      if (pl.vs_va == 0 || (pl.vs_va & 0x7Fu) != 0 || pl.fs_va == 0 || (pl.fs_va & 0x7Fu) != 0) {
          return NM_EMIT_ERR_INVALID_ALIGNMENT;
      }
@@ -289,7 +305,7 @@ index 24f0675..ff9f200 100644
      }
      auto validate_pvtmem = [](uint64_t va, uint32_t per_item, uint32_t total_sp) -> bool {
          if (va == 0ULL && per_item == 0u && total_sp == 0u) return true;
-@@ -1765,15 +1796,20 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+@@ -1814,15 +1846,20 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
          return true;
      };
      if (ext2) {
@@ -315,7 +331,7 @@ index 24f0675..ff9f200 100644
          }
      }
  
-@@ -1787,7 +1823,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+@@ -1836,7 +1873,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
      }
      if (mrt_ext) {
          if (mrt_ext->mrt_count > 8u) {
@@ -733,3 +749,6 @@ index 0000000..f4c83bb
 +                "66 is refused with the check, value and BIND command named\n");
 +    return 0;
 +}
+-- 
+2.43.0
+

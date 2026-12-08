@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 11:49:26 +0200
-Subject: [PATCH 41/42] pm4-a8xx: on the Adreno 840 every unclipped 1x pass
+Subject: [PATCH 39/46] pm4-a8xx: on the Adreno 840 every unclipped 1x pass
  renders in sysmem
 
 Lane NMPERF (7 Dec): where NativeMetal loses time drawing WindowServer
@@ -60,10 +60,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  4 files changed, 217 insertions(+), 17 deletions(-)
 
 diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
-index e76b61b..6cd9988 100644
+index a8a41bc..adb3d19 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
-@@ -97,6 +97,52 @@ bool a840_sysmem_clear_area_enabled() {
+@@ -107,6 +107,52 @@ bool a840_sysmem_clear_area_enabled() {
      return on;
  }
  
@@ -116,7 +116,7 @@ index e76b61b..6cd9988 100644
  // iceland FBF (0038): Adreno 840 sysmem passes whose draws read the attachments they render to (Metal framebuffer
  // fetch / programmable blending: Core Animation's glass, backdrop and vibrancy, RenderBox's clips, blend modes and
  // shadows). The method is lenzhang/UniXNU-xiaomipad8pro's Turnip patch 0007 (tooling/metal/turnip-a830/mesa/
-@@ -894,6 +940,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -952,6 +998,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
      uint64_t batch_a840_fbd_draws = 0ULL;
      uint64_t batch_a840_fbd_fetch_draws = 0ULL;
      uint64_t batch_a840_fbd_passes = 0ULL;
@@ -125,7 +125,7 @@ index e76b61b..6cd9988 100644
      const uint32_t fbd_mode = a840_fb_fetch_drain_mode();
  #endif
      // iceland FBF (0038): whether a draw of an emitted (not GMEM-recorded) Adreno 840 sysmem pass waits behind the
-@@ -2375,6 +2423,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -2570,6 +2618,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                  } else if (a840_small_pass) {
                                      batch_a840_small_sysmem += 1ULL;
                                      rp.render_mode = NM_RENDER_MODE_SYSMEM;
@@ -142,7 +142,7 @@ index e76b61b..6cd9988 100644
                                  } else
  #endif
                                  if ((is_a750_chip || sPreferSysmem1xA740) &&
-@@ -6211,6 +6269,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+@@ -6933,6 +6991,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
          if (batch_a840_fbd_passes > 0ULL) {
              g_pm4_a840_fbd_passes.fetch_add(batch_a840_fbd_passes, std::memory_order_relaxed);
          }
@@ -155,7 +155,7 @@ index e76b61b..6cd9988 100644
  #endif
      }
      return st;
-@@ -6742,6 +6806,8 @@ void nm_pm4_a740_reset_pass_emit_stats(void) {
+@@ -7458,6 +7522,8 @@ void nm_pm4_a740_reset_pass_emit_stats(void) {
      nm::pm4::g_pm4_a840_fbd_draws.store(0ULL, std::memory_order_relaxed);
      nm::pm4::g_pm4_a840_fbd_fetch_draws.store(0ULL, std::memory_order_relaxed);
      nm::pm4::g_pm4_a840_fbd_passes.store(0ULL, std::memory_order_relaxed);
@@ -164,7 +164,7 @@ index e76b61b..6cd9988 100644
  #endif
  }
  
-@@ -6774,6 +6840,14 @@ void nm_pm4_a8xx_get_a840_fb_fetch_drain(NmPm4A840FbFetchDrainStats *out_stats)
+@@ -7490,6 +7556,14 @@ void nm_pm4_a8xx_get_a840_fb_fetch_drain(NmPm4A840FbFetchDrainStats *out_stats)
      out_stats->fetch_draws = nm::pm4::g_pm4_a840_fbd_fetch_draws.load(std::memory_order_relaxed);
      out_stats->passes = nm::pm4::g_pm4_a840_fbd_passes.load(std::memory_order_relaxed);
  }
@@ -410,10 +410,10 @@ index cc3e25c..0cbd3d5 100644
                                  "too) go to sysmem; scissored passes keep GMEM"
                                : "no pass is taken by an A840 rule",
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index d357239..d607d3a 100644
+index 9fa1b2b..2ea757b 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -7074,6 +7074,17 @@ nmv2_ios_root_unlocked:
+@@ -7238,6 +7238,17 @@ nmv2_ios_root_unlocked:
                     (unsigned long long)poolRiB,
                     (unsigned long long)poolStale,
                     (unsigned long long)a840Fbd.drained_draws);
