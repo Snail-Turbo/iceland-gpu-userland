@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 10:49:09 +0200
-Subject: [PATCH 38/48] objc: GPU buffer writes are sealed before later render
+Subject: [PATCH 38/49] objc: GPU buffer writes are sealed before later render
  passes, residency-set leases applied at commit
 
 With NativeMetal drawing WindowServer on the Adreno 840, closed menus

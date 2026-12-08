@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 09:05:28 +0200
-Subject: [PATCH 18/48] pm4: accept ir3 branchstack 64 and name the refusing
+Subject: [PATCH 18/49] pm4: accept ir3 branchstack 64 and name the refusing
  check (iceland WSNM 0015)
 
 A fragment shader with deep flow control gets BRANCHSTACK = 64 from

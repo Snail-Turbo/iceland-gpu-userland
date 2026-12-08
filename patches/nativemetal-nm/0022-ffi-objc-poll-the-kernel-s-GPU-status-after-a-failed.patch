@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 18:26:53 +0200
-Subject: [PATCH 21/48] ffi, objc: poll the kernel's GPU status after a failed
+Subject: [PATCH 21/49] ffi, objc: poll the kernel's GPU status after a failed
  or timed-out wait (iceland NMNEXT 0017)
 
 The backend already notices a GPU restart: XnuAdrenoBackend::poll_status

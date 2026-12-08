@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 07:07:42 +0200
-Subject: [PATCH 02/48] a840: Adreno 840 (a8xx_gen2) chip profile; accept
+Subject: [PATCH 02/49] a840: Adreno 840 (a8xx_gen2) chip profile; accept
  0x44050a31
 
 chip.rs: ADRENO840_PROFILE with the gen2 values from Mesa 85fda3b

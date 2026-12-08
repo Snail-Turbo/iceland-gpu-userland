@@ -202,10 +202,11 @@ LICENSE-BASIS.md.
     around the emitter's try blocks, which bd92010 dropped. Patch 0050 puts back nine host-test hooks of
     item 1 as f884d7e had them (nm_v2_host_test_set_registry_id and eight more, by huanmeng and Jelly10086;
     objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm, SPDX MIT), which bd92010 dropped while upstream's
-    ObjC++ runtime test still calls them.
+    ObjC++ runtime test still calls them. Patch 0051 (gen8 keeps f884d7e's argument-buffer and barycentric
+    device answers) carries no third-party text.
     Copyright (c) their authors and the NativeMetal contributors. MIT licence (text below).
 
-Changes in patches/nativemetal-nm/0001-0050 (no 0013 and 0023 since 8 Dec 2026) are by the iceland project,
+Changes in patches/nativemetal-nm/0001-0051 (no 0013 and 0023 since 8 Dec 2026) are by the iceland project,
 except patch 0036, which is the commit of item 14 by its own author (patch 0001 imports item 2; patch 0025
 ports item 6; patches 0048-0050 restore item 20's code of item 1), and are offered
 under the same MIT terms.

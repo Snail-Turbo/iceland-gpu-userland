@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 22:44:10 +0200
-Subject: [PATCH 42/48] air-to-nir: Adreno 840 shader immediates stored by the
+Subject: [PATCH 42/49] air-to-nir: Adreno 840 shader immediates stored by the
  preamble
 
 Lane RENDER (7 Dec). On the tablet every NativeMetal build draws the

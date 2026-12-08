@@ -8,7 +8,7 @@ name: NativeMetal A8XX (nm, macOS 27, arm64e)
 # shader-check workflows are not touched and do not run with it. Nothing here runs the bundle on a GPU; no Apple
 # material is fetched or stored. Licence basis of the NativeMetal-derived material: NOTICE and LICENSE-BASIS.md.
 # NMUP7 (8 Dec): NativeMetal f884d7e -> e6fc480 (upstream's merges of its pull requests 69 and 70). Patches 0013
-# and 0023 are upstream now and leave the series; the other numbers are kept, 0047-0050 are new (LICENSE-BASIS.md).
+# and 0023 are upstream now and leave the series; the other numbers are kept, 0047-0051 are new (LICENSE-BASIS.md).
 #
 # NMBF (6 Dec): the bundle's C++ and ObjC++ are compiled the way sheng's and caihong's builds compile them (-O3, no
 # C++ / ObjC exceptions, no RTTI, direct objc_msgSend calls, -dead_strip at the link); the Rust archive, its PAC import
@@ -95,7 +95,7 @@ jobs:
           set -euo pipefail
           git init -q nm && git -C nm fetch -q --depth 1 "$NM_REPO" "$NM_COMMIT" && git -C nm checkout -q FETCH_HEAD
           git -C nm -c user.name=ci -c user.email=ci@invalid am -q "$GITHUB_WORKSPACE"/patches/nativemetal-nm/*.patch
-          git -C nm log --oneline -48
+          git -C nm log --oneline -49
           ux=$(python3 -c "import json;print(json.load(open('pins/inputs.json'))['unixnu']['commit'])")
           git init -q ux && git -C ux fetch -q --depth 1 https://github.com/UniXNU/UniXNU "$ux" \
             && git -C ux checkout -q FETCH_HEAD -- scripts/rust-pac-rewrite.py

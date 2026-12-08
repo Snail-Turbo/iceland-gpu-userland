@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 16:57:47 +0200
-Subject: [PATCH 07/48] plan/ffi/backends: chip-profile routing of A740
+Subject: [PATCH 07/49] plan/ffi/backends: chip-profile routing of A740
  constants; gen8 UBWC off; A840 host mock
 
 - metal-plan: tile alignment per chip (tile_align_for_chip), crate doc lists A740 / A750 / A840;
