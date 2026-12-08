@@ -6,7 +6,7 @@ job of `.github/workflows/nm.yml` may be published here. Attribution and the MIT
 ## Why patch series and not vendored trees
 
 The job fetches UniXNU/NativeMetal at its public commit `e6fc48081f8ccf01c17d11fe4aabb98128549158` and applies
-`patches/nativemetal-nm/0001-0052` (no 0013 and 0023, see below) with `git am`, and it fetches Mesa at the public commit
+`patches/nativemetal-nm/0001-0053` (no 0013 and 0023, see below) with `git am`, and it fetches Mesa at the public commit
 `64d51cb791a6b34f1eea277bf64fda9483cee065` (branch `staging/26.3`) and applies `patches/mesa-iceland-nm/0001-0103`
 with `git am`, as this repository already does for Mesa and AdrenoMetal in its other workflows (fixed public commits
 plus patches). This repository therefore carries only the changes, not the 194 upstream NativeMetal files or the Mesa
@@ -33,6 +33,7 @@ sheng / Jelly10086), all MIT. The series is re-made on it, every patch number ke
 | 0050 | new: puts back nine host-test hooks of f884d7e (huanmeng, Jelly10086) that bd92010 dropped while upstream's ObjC++ runtime test still calls them, and the host-test branch of `NM_V2_HAS_AIR_REFLECTION_TYPES`; `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` (SPDX MIT) |
 | 0051 | new, ours: on gen8 the device keeps f884d7e's value for every device answer bd92010 changed on every chip (argument buffers Tier 2 / 2048 samplers, shader barycentrics, MTLGPUFamilyMetal3, extended XR10 / YUV formats, the >9 GiB working set); the runtime test checks per chip; `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm`, `objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm` (SPDX MIT) |
 | 0052 | new, ours: on gen8 the purge of Volatile / Empty backing (buffers, textures, empty heaps) stays built in as in f884d7e, `NATIVE_METAL_ENABLE_VOLATILE_PURGE=0` turns it off; bd92010 made it opt-in on every chip and other chips keep that; the runtime test checks per configuration; `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm`, `objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm` (SPDX MIT) |
+| 0053 | new, ours: on gen8 `NATIVE_METAL_SINGLE_SAMPLE` stays on by default as in f884d7e (bd92010 made it opt-in on every chip; `=0` gives real 2x/4x MSAA); on gen8 a slab-backed texture (bd92010's small linear textures) is not purged on Empty, as slab buffers are not; runtime test: test_r4 uses a texture above the slab limit, test_r7 checks the default on the A840 mock; `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm`, `objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm` (SPDX MIT) |
 | 0031 (8 Dec fix) | the boot-word reader also serves upstream's new MSL library cache (078fad7), so it is built wherever that cache is (AIR compiler or host test) |
 
 ## The series from 6 to 7 Dec 2026 (rebase onto NativeMetal f884d7e, Mesa pin mesa-iceland-nm)

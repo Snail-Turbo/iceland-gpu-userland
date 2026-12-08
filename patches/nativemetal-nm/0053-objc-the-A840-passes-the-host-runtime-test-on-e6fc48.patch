@@ -1,0 +1,183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 20:45:29 +0200
+Subject: [PATCH 51/51] objc: the A840 passes the host runtime test on e6fc480
+ again (iceland NMUP7)
+
+With f884d7e and this series the A840 host-mock run passed every ObjC runtime test (CI run
+47951210986). On e6fc480 it stopped in test_r4, and after it test_r7 would stop too. Both come
+from upstream bd92010 (breezecz, pull request 69; its message mentions neither):
+
+- NATIVE_METAL_SINGLE_SAMPLE changed its default from on (2x/4x MSAA lowered to 1x) to off, on
+  every chip. The A840 has run with the lowering since f884d7e. On gen8 it stays on when the
+  variable is not set, and NATIVE_METAL_SINGLE_SAMPLE=0 turns it off (real 2x/4x MSAA), as before.
+  Other chips keep upstream's opt-in. The lowering is per device chip now, so
+  nm_v2_effective_sample_count() takes the chip id.
+- Linear textures up to 64 KiB are now views into 256 KiB small slabs. test_r4 section 5 used a
+  64x64 Shared texture, which became such a view; the purge path refuses view tokens, so it was
+  never purged. The test now uses 256x256 (256 KiB), a standalone BO, as section 4 does for its
+  buffer. On gen8, where the purge is built in (0052), Empty also skips a slab texture, as
+  upstream's NMV2Buffer rule skips slab buffers.
+
+test_r7 part A checks the default on the A840 mock and the switch set to 1 on other chips.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../NativeAdrenoMetalV2.mm                    | 39 +++++++++++++------
+ .../tests/nmv2_objc_runtime_test.mm           |  9 ++++-
+ 2 files changed, 34 insertions(+), 14 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index c48dfbf..bc04b4e 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1006,13 +1006,18 @@ static inline BOOL nm_v2_disable_multi_draw(void) {
+ // R7 Fix 1: Opt-in NATIVE_METAL_SINGLE_SAMPLE=1 lowers 2x/4x MSAA backing/PSOs/passes to 1x.
+ // Default NO on OPD2404 / Adreno 750 so native 2x/4x MSAA, heap MSAA layouts, and MSAA texture
+ // copies preserve exact sample counts without single-sample lowering mismatches.
+-static inline BOOL nm_v2_single_sample_enabled(void) {
++// iceland NMUP7 (0053): bd92010 turned this default from on (f884d7e) to off on every chip. The A840 has
++// run with single-sample lowering on since f884d7e, so on gen8 it stays on when the variable is not set;
++// NATIVE_METAL_SINGLE_SAMPLE=0 turns it off there (real 2x/4x MSAA). Other chips keep upstream's opt-in.
++// Read on every call, as upstream does (the runtime test changes it between parts).
++static inline BOOL nm_v2_single_sample_enabled(uint32_t chip_id) {
+     const char *env = getenv("NATIVE_METAL_SINGLE_SAMPLE");
+-    return (env != nullptr && env[0] != '\0' && strcmp(env, "0") != 0) ? YES : NO;
++    if (env == nullptr || env[0] == '\0') return (nm_chip_is_gen8(chip_id) != 0) ? YES : NO;
++    return (strcmp(env, "0") != 0) ? YES : NO;
+ }
+-static inline NSUInteger nm_v2_effective_sample_count(NSUInteger requested) {
++static inline NSUInteger nm_v2_effective_sample_count(NSUInteger requested, uint32_t chip_id) {
+     const NSUInteger s = requested ? requested : 1;
+-    return (nm_v2_single_sample_enabled() && s > 1) ? 1 : s;
++    return (nm_v2_single_sample_enabled(chip_id) && s > 1) ? 1 : s;
+ }
+ 
+ static inline uint32_t nm_v2_map_sampler_addr(MTLSamplerAddressMode m) {
+@@ -8630,6 +8635,12 @@ static inline NMV2DeviceState *nm_v2_state(id device) {
+     return (NMV2DeviceState *)objc_getAssociatedObject(device, &kNMV2DeviceStateKey);
+ }
+ 
++// iceland NMUP7 (0053): the chip of a device (0 = unknown, answers as upstream's default chip).
++static inline uint32_t nm_v2_device_chip_id(id device) {
++    NMV2DeviceState *st = nm_v2_state(device);
++    return st ? st->_devInfo.chip_id : 0u;
++}
++
+ // iceland NMUP7 (0052): the purge switch for a resource, by its device's chip.
+ static inline BOOL nm_v2_volatile_backing_purge_enabled_dev(id device) {
+     const int e = nm_v2_volatile_backing_purge_env();
+@@ -12745,6 +12756,10 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+ }
+ - (BOOL)_isPurgeableEligibleLocked {
+     if (!nm_v2_volatile_backing_purge_enabled_dev(_device)) return NO;
++    // iceland NMUP7 (0053): bd92010 places linear textures up to 64 KiB as views into 256 KiB slabs. A slab slice
++    // gives no memory back and the force path already refuses view tokens; on gen8, where the purge is built in,
++    // Empty skips it too, as upstream's own NMV2Buffer rule skips slab buffers (!_smallSlab).
++    if (_smallSlab && nm_chip_is_gen8(nm_v2_device_chip_id(_device)) != 0) return NO;
+     return (!_heap && !_parentBuffer && !_parentTexture && _childViewPinCount == 0u && !_iosurface &&
+             !_iosurfaceRoot && !_iosurfaceShadowRoot && !_plane1ShadowRoot &&
+             _plane1Res.token_id == 0 && _rootRes.token_id == 0 &&
+@@ -14478,7 +14493,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+     if (!dev || !desc || desc.width == 0 || desc.height == 0 || _res.token_id == 0) return nil;
+     const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
+     if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) return nil;
+-    const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount);
++    const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, nm_v2_device_chip_id(_device));
+     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+     if (fmt == NM_FMT_NONE) return nil;
+     const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
+@@ -16278,7 +16293,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+             req.function_name = bundle.internNS(entrySym);
+         }
+         req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | (extraAirFlags & NM_AIR_FLAG_SAFE_CONSTLEN);
+-        const BOOL singleSampleMode = nm_v2_single_sample_enabled();
++        const BOOL singleSampleMode = nm_v2_single_sample_enabled(st ? st->_devInfo.chip_id : 0u);
+         if (singleSampleMode) {
+             req.flags |= NM_AIR_FLAG_SINGLE_SAMPLE;
+         }
+@@ -31260,7 +31275,7 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
+ - (NSUInteger)requiredLinearTextureBytesPerRowForDescriptor:(MTLTextureDescriptor *)desc {
+     if (!desc) return 256;
+     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+-    const uint32_t samples = (uint32_t)nm_v2_effective_sample_count(desc.sampleCount);
++    const uint32_t samples = (uint32_t)nm_v2_effective_sample_count(desc.sampleCount, nm_v2_device_chip_id(self));
+     return (NSUInteger)nm_v2_required_linear_bytes_per_row_msaa(fmt, (uint32_t)desc.width, samples);
+ }
+ - (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)descriptor
+@@ -31714,7 +31729,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+         nm_v2_log_nil_tex("newTextureWithDescriptor:", "unsupported_sample_count", desc, 0, 0);
+         return nil;
+     }
+-    const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount);
++    const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, nm_v2_device_chip_id(self));
+ 
+     // Phase 3 Layer 3: Automatically enable Adreno 740 UBWC 4.0 lossless bandwidth compression
+     // for owned GPU-only MTLStorageModePrivate single-mip 1x 2D textures (width >= 16).
+@@ -32067,7 +32082,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+     // Phase 3 Layer 5: allow 1x/2x/4x MSAA; Contract 7 rejects unsupported sample counts (e.g. 3/8).
+     const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
+     if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) return nil;
+-    const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount);
++    const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, nm_v2_device_chip_id(self));
+     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+     if (fmt == NM_FMT_NONE || (nm_v2_is_bc_format(fmt) != 0u && sampleCount > 1)) {
+         nm_v2_log_nil_tex("newLinearTextureWithDescriptor:", "unmapped_fmt", desc, fmt, 0);
+@@ -33032,7 +33047,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+     if (reqSampleCount != 1 && reqSampleCount != 2 && reqSampleCount != 4) {
+         return MTLSizeAndAlign{ 0, 4096u };
+     }
+-    const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount);
++    const NSUInteger sampleCount = nm_v2_effective_sample_count(reqSampleCount, nm_v2_device_chip_id(self));
+     const uint16_t fmt = nm_v2_map_mtl_pixel_format((uint64_t)desc.pixelFormat);
+     if (fmt == NM_FMT_NONE) return MTLSizeAndAlign{ 0, 4096u };
+     const NSUInteger mips = desc.mipmapLevelCount ? desc.mipmapLevelCount : 1;
+@@ -35819,7 +35834,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+     uint32_t fsCompileSamples = 1u;
+     if (!synthesizedEmptyDepthFs) {
+         const BOOL fsHasAirSource = fnHasAirSource(fsFn);
+-        const uint32_t pipelineSamples = (uint32_t)nm_v2_effective_sample_count(descriptor.rasterSampleCount);
++        const uint32_t pipelineSamples = (uint32_t)nm_v2_effective_sample_count(descriptor.rasterSampleCount, nm_v2_device_chip_id(self));
+         const BOOL needSampleClone = (pipelineSamples == 2u || pipelineSamples == 4u);
+         if (((fsResolvedLinked.count > 0 && fsMissingLinked == 0) || needSampleClone) && fsHasAirSource) {
+             fsCompileSamples = pipelineSamples;
+@@ -36214,7 +36229,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+         }
+         return nil;
+     }
+-    const uint32_t sampleCount = (uint32_t)nm_v2_effective_sample_count(reqSampleCount);
++    const uint32_t sampleCount = (uint32_t)nm_v2_effective_sample_count(reqSampleCount, nm_v2_device_chip_id(self));
+     BOOL logicOpEnabled = NO;
+     uint32_t logicOpCode = 3u; // Default COPY if logicOperation getter is unavailable
+     {
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index d58ef70..24994c8 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -2486,8 +2486,10 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
+     }
+ 
+     // 5. Real setPurgeableState: on standalone owned Texture + child-view protection.
++    // iceland NMUP7 (0053): 256x256 (256 KiB) so it stays a standalone BO; since bd92010 a linear texture up to
++    // 64 KiB (the 64x64 this used) is a view into a small slab, which is not purged (like slab buffers).
+     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+-                                                                                  width:64 height:64 mipmapped:NO];
++                                                                                  width:256 height:256 mipmapped:NO];
+     td.storageMode = MTLStorageModeShared;
+     td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+     id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+@@ -3005,7 +3007,10 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
+     assert(q != nil);
+ 
+     // --- Part A: NATIVE_METAL_SINGLE_SAMPLE=1 (default) ---
+-    unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
++    // iceland NMUP7 (0053): the default since bd92010 is off; gen8 (the A840 mock) keeps f884d7e's built-in
++    // lowering, so the A840 run checks the default and other chips check the switch set to 1.
++    if (nmv2_mock_is_a840()) unsetenv("NATIVE_METAL_SINGLE_SAMPLE");
++    else setenv("NATIVE_METAL_SINGLE_SAMPLE", "1", 1);
+     assert([dev supportsTextureSampleCount:1]);
+     assert([dev supportsTextureSampleCount:2]);
+     assert([dev supportsTextureSampleCount:4]);
+-- 
+2.43.0
+
