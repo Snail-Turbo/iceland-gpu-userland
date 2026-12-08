@@ -1,0 +1,278 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 20:16:54 +0200
+Subject: [PATCH 50/50] objc: gen8 keeps the built-in purge of Volatile and
+ Empty backing (iceland NMUP7)
+
+Upstream bd92010 (breezecz, pull request 69; its message does not mention it) made the purge of
+Volatile / Empty backing opt-in on every chip: nm_v2_volatile_backing_purge_enabled() reads
+NATIVE_METAL_ENABLE_VOLATILE_PURGE (default off) and gates the five places that purge
+(NMV2Buffer and NMV2Texture _isPurgeableEligibleLocked, the two empty-heap checks in
+NMV2Heap setPurgeableState:, NMV2DeviceState _purgeVolatileResourcesForce:atNs:). With it off,
+setPurgeableState:Empty keeps the backing and a forced or memory-pressure purge does nothing.
+Nothing else in the purge code changed between f884d7e and e6fc480. Upstream's runtime test
+still expects the purge (test_r4 sections 4-6 and 8-10), so it fails at e6fc480.
+
+f884d7e purged without a switch and the A840 runs that way. On gen8 (nm_chip_is_gen8: A830 /
+A840) the purge stays built in and NATIVE_METAL_ENABLE_VOLATILE_PURGE=0 turns it off; other
+chips keep upstream's opt-in (=1 turns it on, as upstream). The switch is read once per
+process; resources look up their device's chip.
+
+test_r4 checks per configuration: where the purge is on (the A840 mock, or the switch =1) it
+expects f884d7e's purge as before; with upstream's default (the A740 mock) it expects the
+backing to stay and the state only to be recorded. No assertion is dropped for the purge case.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../NativeAdrenoMetalV2.mm                    | 36 +++++--
+ .../tests/nmv2_objc_runtime_test.mm           | 97 ++++++++++++++-----
+ 2 files changed, 100 insertions(+), 33 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 78b5963..c48dfbf 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -961,12 +961,22 @@ static inline uint32_t nm_v2_map_tex_type(MTLTextureType tt) {
+     }
+ }
+ 
+-static inline BOOL nm_v2_volatile_backing_purge_enabled(void) {
+-    static const BOOL sEnabled = []() {
++// iceland NMUP7 (0052): upstream bd92010 made the purge of Volatile / Empty backing (buffers, textures, empty
++// heaps) opt-in for every chip with NATIVE_METAL_ENABLE_VOLATILE_PURGE=1. f884d7e purged without a switch and the
++// A840 runs that way, so on gen8 the purge stays built in and NATIVE_METAL_ENABLE_VOLATILE_PURGE=0 turns it off;
++// other chips keep upstream's opt-in. The variable is read once per process; -1 = not set.
++static inline int nm_v2_volatile_backing_purge_env(void) {
++    static const int sEnv = []() {
+         const char *e = getenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE");
+-        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
++        if (!e || e[0] == '\0') return -1;
++        return (e[0] != '0') ? 1 : 0;
+     }();
+-    return sEnabled;
++    return sEnv;
++}
++static inline BOOL nm_v2_volatile_backing_purge_enabled(uint32_t chip_id) {
++    const int e = nm_v2_volatile_backing_purge_env();
++    if (e >= 0) return e ? YES : NO;
++    return (nm_chip_is_gen8(chip_id) != 0) ? YES : NO;
+ }
+ 
+ static inline BOOL nm_v2_desc_page_align_enabled(void) {
+@@ -5373,7 +5383,7 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
+ }
+ 
+ - (uint64_t)_purgeVolatileResourcesForce:(BOOL)force atNs:(uint64_t)nowNs {
+-    if (!nm_v2_volatile_backing_purge_enabled()) return UINT64_MAX;
++    if (!nm_v2_volatile_backing_purge_enabled(_devInfo.chip_id)) return UINT64_MAX;
+     NSArray *snapshot = nil;
+     NMV2_LOCK_RAW(_volatileResourcesLock) {
+         if (_volatileResources.count > 0) {
+@@ -8620,6 +8630,14 @@ static inline NMV2DeviceState *nm_v2_state(id device) {
+     return (NMV2DeviceState *)objc_getAssociatedObject(device, &kNMV2DeviceStateKey);
+ }
+ 
++// iceland NMUP7 (0052): the purge switch for a resource, by its device's chip.
++static inline BOOL nm_v2_volatile_backing_purge_enabled_dev(id device) {
++    const int e = nm_v2_volatile_backing_purge_env();
++    if (e >= 0) return e ? YES : NO;
++    NMV2DeviceState *st = nm_v2_state(device);
++    return nm_v2_volatile_backing_purge_enabled(st ? st->_devInfo.chip_id : 0u);
++}
++
+ static inline NmV2Device *nm_v2_dev_ptr(id device, NMV2BackendBox *box) {
+     if (box && box->_dev) return box->_dev;
+     NMV2DeviceState *st = nm_v2_state(device);
+@@ -11774,7 +11792,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+     return _purgeGen.load(std::memory_order_acquire);
+ }
+ - (BOOL)_isPurgeableEligibleLocked {
+-    if (!nm_v2_volatile_backing_purge_enabled()) return NO;
++    if (!nm_v2_volatile_backing_purge_enabled_dev(_device)) return NO;
+     return (!_heap && !_smallSlab && !_noCopyRoot && !_iosurfaceRoot && !_iosurface &&
+             !_isHostImport && _childViewPinCount == 0u && _length > 0 &&
+             (_res.token_id != 0 || _backingPurged));
+@@ -12726,7 +12744,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+     return _purgeGen.load(std::memory_order_acquire);
+ }
+ - (BOOL)_isPurgeableEligibleLocked {
+-    if (!nm_v2_volatile_backing_purge_enabled()) return NO;
++    if (!nm_v2_volatile_backing_purge_enabled_dev(_device)) return NO;
+     return (!_heap && !_parentBuffer && !_parentTexture && _childViewPinCount == 0u && !_iosurface &&
+             !_iosurfaceRoot && !_iosurfaceShadowRoot && !_plane1ShadowRoot &&
+             _plane1Res.token_id == 0 && _rootRes.token_id == 0 &&
+@@ -14727,7 +14745,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+         uint64_t newGen = 0ULL;
+         NMV2_LOCK(self) {
+             prev = nm_v2_effective_purge_state(_purgeableState, _backingPurged);
+-            const BOOL emptyHeap = nm_v2_volatile_backing_purge_enabled() &&
++            const BOOL emptyHeap = nm_v2_volatile_backing_purge_enabled_dev(_device) &&
+                                    (_usedBytes == 0ULL && _res.token_id != 0 &&
+                                     _freeRanges.size() == 1u &&
+                                     _freeRanges[0].first == 0ULL &&
+@@ -14757,7 +14775,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+         BOOL track = NO;
+         NMV2_LOCK(self) {
+             prev = nm_v2_effective_purge_state(_purgeableState, _backingPurged);
+-            const BOOL emptyHeap = nm_v2_volatile_backing_purge_enabled() &&
++            const BOOL emptyHeap = nm_v2_volatile_backing_purge_enabled_dev(_device) &&
+                                    (_usedBytes == 0ULL && _res.token_id != 0 &&
+                                     _freeRanges.size() == 1u &&
+                                     _freeRanges[0].first == 0ULL &&
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 2f5e9f4..d58ef70 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -54,6 +54,13 @@ static bool nmv2_mock_is_a840(void) {
+     const char *m = getenv("NM_V2_MOCK_DEVICE");
+     return m != nullptr && strcmp(m, "a840") == 0;
+ }
++// iceland NMUP7 (0052): upstream bd92010 made the Volatile / Empty backing purge opt-in
++// (NATIVE_METAL_ENABLE_VOLATILE_PURGE=1); gen8 (the A840 mock) keeps f884d7e's built-in purge, =0 turns it off.
++static bool nmv2_backing_purge_on(void) {
++    const char *e = getenv("NATIVE_METAL_ENABLE_VOLATILE_PURGE");
++    if (e != nullptr && e[0] != '\0') return e[0] != '0';
++    return nmv2_mock_is_a840();
++}
+ static const char *nmv2_expected_product_name(void) {
+     return nmv2_mock_is_a840() ? "Qualcomm Adreno 840" : "Qualcomm Adreno 740";
+ }
+@@ -2446,20 +2453,37 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
+     assert([args31 containsString:@"-std=metal3.1"]);
+ 
+     // 4. Real setPurgeableState: on standalone owned Buffer (> 64 KiB so not slab-allocated).
++    // iceland NMUP7 (0052): sections 4, 5, 6, 8, 9 and 10 expect the purge where it is on (gen8 by default, or
++    // NATIVE_METAL_ENABLE_VOLATILE_PURGE=1); with upstream bd92010's default (off) the backing stays and the
++    // state is only recorded.
++    const bool purgeOn = nmv2_backing_purge_on();
+     id<MTLBuffer> buf = [dev newBufferWithLength:256 * 1024 options:MTLResourceStorageModeShared];
+     assert(buf != nil && buf.gpuAddress != 0ULL);
+     assert([buf setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile);
+-    assert([buf setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
+-    assert(buf.gpuAddress == 0ULL && buf.allocatedSize == 0);
+-    assert([buf setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
+-    assert(buf.gpuAddress != 0ULL && buf.allocatedSize >= 256 * 1024);
+-    // Volatile -> forced memory pressure purge -> NonVolatile returns Empty and recreates BO.
+-    assert([buf setPurgeableState:MTLPurgeableStateVolatile] == MTLPurgeableStateNonVolatile);
+-    nm_v2_host_test_force_purge_volatile(dev);
+-    assert([buf setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+-    assert(buf.gpuAddress == 0ULL);
+-    assert([buf setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
+-    assert(buf.gpuAddress != 0ULL);
++    if (purgeOn) {
++        assert([buf setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
++        assert(buf.gpuAddress == 0ULL && buf.allocatedSize == 0);
++        assert([buf setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
++        assert(buf.gpuAddress != 0ULL && buf.allocatedSize >= 256 * 1024);
++        // Volatile -> forced memory pressure purge -> NonVolatile returns Empty and recreates BO.
++        assert([buf setPurgeableState:MTLPurgeableStateVolatile] == MTLPurgeableStateNonVolatile);
++        nm_v2_host_test_force_purge_volatile(dev);
++        assert([buf setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
++        assert(buf.gpuAddress == 0ULL);
++        assert([buf setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
++        assert(buf.gpuAddress != 0ULL);
++    } else {
++        // Upstream bd92010 default: Empty keeps the backing, a forced purge leaves a Volatile buffer alone.
++        assert([buf setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
++        assert(buf.gpuAddress != 0ULL && buf.allocatedSize >= 256 * 1024);
++        assert([buf setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateNonVolatile);
++        assert([buf setPurgeableState:MTLPurgeableStateVolatile] == MTLPurgeableStateNonVolatile);
++        nm_v2_host_test_force_purge_volatile(dev);
++        assert([buf setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateVolatile);
++        assert(buf.gpuAddress != 0ULL);
++        assert([buf setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateVolatile);
++        assert(buf.gpuAddress != 0ULL && buf.allocatedSize >= 256 * 1024);
++    }
+ 
+     // 5. Real setPurgeableState: on standalone owned Texture + child-view protection.
+     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+@@ -2470,10 +2494,17 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
+     assert(tex != nil && tex.allocatedSize > 0);
+     assert([tex setPurgeableState:MTLPurgeableStateVolatile] == MTLPurgeableStateNonVolatile);
+     nm_v2_host_test_force_purge_volatile(dev);
+-    assert([tex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+-    assert(tex.allocatedSize == 0);
+-    assert([tex setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
+-    assert(tex.allocatedSize > 0);
++    if (purgeOn) {
++        assert([tex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
++        assert(tex.allocatedSize == 0);
++        assert([tex setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
++        assert(tex.allocatedSize > 0);
++    } else {
++        assert([tex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateVolatile);
++        assert(tex.allocatedSize > 0);
++        assert([tex setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateVolatile);
++        assert(tex.allocatedSize > 0);
++    }
+     id<MTLTexture> childView = [tex newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm];
+     assert(childView != nil);
+     assert([tex setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
+@@ -2486,9 +2517,15 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
+     id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+     assert(heap != nil);
+     assert([heap setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
+-    assert([heap setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+-    assert([heap newBufferWithLength:4096 options:MTLResourceStorageModePrivate] == nil); // Empty heap refuses alloc
+-    assert([heap setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
++    if (purgeOn) {
++        assert([heap setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
++        assert([heap newBufferWithLength:4096 options:MTLResourceStorageModePrivate] == nil); // Empty heap refuses alloc
++        assert([heap setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
++    } else {
++        // Upstream bd92010 default: an empty heap keeps its backing on Empty.
++        assert([heap setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile);
++        assert([heap setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateNonVolatile);
++    }
+     id<MTLBuffer> hbuf = [heap newBufferWithLength:4096 options:MTLResourceStorageModePrivate];
+     assert(hbuf != nil);
+     assert([heap setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
+@@ -2591,10 +2628,16 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
+         const uint16_t uLayout = nm_v2_host_test_texture_layout(uTex);
+         assert(uLayout == NM_LAYOUT_UBWC_4);
+         assert([uTex setPurgeableState:MTLPurgeableStateEmpty] == MTLPurgeableStateNonVolatile);
+-        assert([uTex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+         SEL gaSel = sel_registerName("gpuAddress");
+-        assert(uTex.allocatedSize == 0 && ((uint64_t (*)(id, SEL))objc_msgSend)(uTex, gaSel) == 0ULL);
+-        assert([uTex setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
++        if (purgeOn) {
++            assert([uTex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
++            assert(uTex.allocatedSize == 0 && ((uint64_t (*)(id, SEL))objc_msgSend)(uTex, gaSel) == 0ULL);
++            assert([uTex setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty);
++        } else {
++            assert([uTex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile);
++            assert(uTex.allocatedSize > 0 && ((uint64_t (*)(id, SEL))objc_msgSend)(uTex, gaSel) != 0ULL);
++            assert([uTex setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateNonVolatile);
++        }
+         assert([uTex setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateNonVolatile);
+         assert(uTex.allocatedSize > 0 && ((uint64_t (*)(id, SEL))objc_msgSend)(uTex, gaSel) != 0ULL);
+         assert(nm_v2_host_test_texture_layout(uTex) == uLayout);
+@@ -2617,8 +2660,13 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
+         }
+         // After child texture deallocates, Volatile parent buffer re-tracked and is now purgeable.
+         nm_v2_host_test_force_purge_volatile(dev);
+-        assert([pBuf setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
+-        assert(pBuf.allocatedSize == 0 && pBuf.contents == nullptr);
++        if (purgeOn) {
++            assert([pBuf setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
++            assert(pBuf.allocatedSize == 0 && pBuf.contents == nullptr);
++        } else {
++            assert([pBuf setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateVolatile);
++            assert(pBuf.allocatedSize > 0 && pBuf.contents != nullptr);
++        }
+     }
+ 
+     // 10. r4-fix1 SHOULD-FIX: Heap marked Volatile while non-empty re-tracks and purges once last suballoc frees.
+@@ -2637,7 +2685,8 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
+             hb = nil;
+         }
+         nm_v2_host_test_force_purge_volatile(dev);
+-        assert([heap2 setPurgeableState:MTLPurgeableStateKeepCurrent] == MTLPurgeableStateEmpty);
++        assert([heap2 setPurgeableState:MTLPurgeableStateKeepCurrent] ==
++               (purgeOn ? MTLPurgeableStateEmpty : MTLPurgeableStateVolatile));
+     }
+ 
+     // 11. r4-fix1 MUST-FIX #7: FAT32 (0xCAFEBABE) and MTLB stay on metallib_bytes; only LLVM bitcode goes to bitcode_bytes.
+-- 
+2.43.0
+

@@ -8,7 +8,7 @@ name: NativeMetal A8XX (nm, macOS 27, arm64e)
 # shader-check workflows are not touched and do not run with it. Nothing here runs the bundle on a GPU; no Apple
 # material is fetched or stored. Licence basis of the NativeMetal-derived material: NOTICE and LICENSE-BASIS.md.
 # NMUP7 (8 Dec): NativeMetal f884d7e -> e6fc480 (upstream's merges of its pull requests 69 and 70). Patches 0013
-# and 0023 are upstream now and leave the series; the other numbers are kept, 0047-0051 are new (LICENSE-BASIS.md).
+# and 0023 are upstream now and leave the series; the other numbers are kept, 0047-0052 are new (LICENSE-BASIS.md).
 #
 # NMBF (6 Dec): the bundle's C++ and ObjC++ are compiled the way sheng's and caihong's builds compile them (-O3, no
 # C++ / ObjC exceptions, no RTTI, direct objc_msgSend calls, -dead_strip at the link); the Rust archive, its PAC import
@@ -95,7 +95,7 @@ jobs:
           set -euo pipefail
           git init -q nm && git -C nm fetch -q --depth 1 "$NM_REPO" "$NM_COMMIT" && git -C nm checkout -q FETCH_HEAD
           git -C nm -c user.name=ci -c user.email=ci@invalid am -q "$GITHUB_WORKSPACE"/patches/nativemetal-nm/*.patch
-          git -C nm log --oneline -49
+          git -C nm log --oneline -50
           ux=$(python3 -c "import json;print(json.load(open('pins/inputs.json'))['unixnu']['commit'])")
           git init -q ux && git -C ux fetch -q --depth 1 https://github.com/UniXNU/UniXNU "$ux" \
             && git -C ux checkout -q FETCH_HEAD -- scripts/rust-pac-rewrite.py
@@ -489,6 +489,18 @@ jobs:
         env:
           NM_V2_MOCK_DEVICE: a840
         run: bash scripts/nm-objc-tests.sh run a840
+
+      - name: ObjC host runtime tests, the volatile purge switched on (A740)
+        # Patch 0052: upstream bd92010 made the purge of Volatile / Empty backing opt-in; the A840 keeps it built in.
+        # The A740 run above checks upstream's default (backing kept), the A840 run is diagnostic, so this run gates
+        # the purge itself: with NATIVE_METAL_ENABLE_VOLATILE_PURGE=1 test_r4 expects buffers, textures and empty
+        # heaps to give their backing back and get it again. Only that test runs.
+        if: ${{ !cancelled() && steps.objc-build.outcome == 'success' }}
+        timeout-minutes: 5
+        env:
+          NATIVE_METAL_ENABLE_VOLATILE_PURGE: 1
+          NMV2_OBJC_TEST_FILTER: test_r4_purgeable
+        run: bash scripts/nm-objc-tests.sh run purge-on
 
       - name: ObjC host runtime tests, the memory-pressure trim switched off
         # Patch 0029: with NATIVE_METAL_DISABLE_BO_TRIM=1 a memory-pressure event leaves the idle BO pools alone and
