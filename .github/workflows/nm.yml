@@ -95,22 +95,29 @@ jobs:
           set -euo pipefail
           git init -q nm && git -C nm fetch -q --depth 1 "$NM_REPO" "$NM_COMMIT" && git -C nm checkout -q FETCH_HEAD
           git -C nm -c user.name=ci -c user.email=ci@invalid am -q "$GITHUB_WORKSPACE"/patches/nativemetal-nm/*.patch
-          git -C nm log --oneline -54
+          git -C nm log --oneline -62
           ux=$(python3 -c "import json;print(json.load(open('pins/inputs.json'))['unixnu']['commit'])")
           git init -q ux && git -C ux fetch -q --depth 1 https://github.com/UniXNU/UniXNU "$ux" \
             && git -C ux checkout -q FETCH_HEAD -- scripts/rust-pac-rewrite.py
-          # Mesa for NativeMetal (pins/inputs.json mesa_nm): the public base commit of Mesa's staging/26.3 plus
-          # patches/mesa-iceland-nm. The series is checked by its SHA-256 before, and the result by its Git tree after.
+          # Mesa for NativeMetal (pins/inputs.json mesa_nm): since 9 Dec 2026 (patch 0059) Mesa main at the pinned
+          # commit (27.0-devel, contains the merged gen8/ir3 fixes), no mesa-iceland-nm series applied by this job.
+          # The series is checked by its SHA-256 before (when series_patches > 0), and the result by its Git tree after.
           pin() { python3 -c "import json,sys;print(json.load(open('pins/inputs.json'))['mesa_nm'][sys.argv[1]])" "$1"; }
           mesa_url=$(pin mirror); mesa_base=$(pin base); mesa_tree=$(pin tree); mesa_pin=$(pin pin)
           # NativeMetal's compiler revision string names the Mesa its generated registers and Mesa patches are made for.
           grep -q "mesa-$mesa_pin" nm/cpp/compiler-shim/src/compiler_shim.cpp \
             || { echo "::error::Mesa pin $mesa_pin is not NativeMetal's"; exit 1; }
-          got=$(cd patches/mesa-iceland-nm && export LC_ALL=C && cat ./*.patch | shasum -a 256 | cut -d' ' -f1)
-          [ "$got" = "$(pin series_sha256)" ] || { echo "::error::patches/mesa-iceland-nm is $got"; exit 1; }
+          if [ "$(pin series_patches)" != "0" ]; then
+            got=$(cd patches/mesa-iceland-nm && export LC_ALL=C && cat ./*.patch | shasum -a 256 | cut -d' ' -f1)
+            [ "$got" = "$(pin series_sha256)" ] || { echo "::error::patches/mesa-iceland-nm is $got"; exit 1; }
+          else
+            echo "Mesa series: none applied by the nm job (pins/inputs.json mesa_nm series_patches=0)"
+          fi
           git init -q mesa && git -C mesa fetch -q --depth 1 "$mesa_url" "$mesa_base" && git -C mesa checkout -q FETCH_HEAD
           [ "$(git -C mesa rev-parse HEAD)" = "$mesa_base" ]
-          git -C mesa -c user.name=ci -c user.email=ci@invalid am -q "$GITHUB_WORKSPACE"/patches/mesa-iceland-nm/*.patch
+          if [ "$(pin series_patches)" != "0" ]; then
+            git -C mesa -c user.name=ci -c user.email=ci@invalid am -q "$GITHUB_WORKSPACE"/patches/mesa-iceland-nm/*.patch
+          fi
           got=$(git -C mesa rev-parse 'HEAD^{tree}')
           [ "$got" = "$mesa_tree" ] || { echo "::error::Mesa tree is $got, pinned $mesa_tree"; exit 1; }
           echo "Mesa: $mesa_base + $(git -C mesa rev-list --count "$mesa_base"..HEAD) patches = tree $got"

@@ -1,0 +1,1495 @@
+From 12b96e6d81775e8a07f4b9ab061c66bc9b3d316f Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 15:20:39 +0200
+Subject: [PATCH 1/2] mesa: move the pin from 85fda3b36405 to becd7d175819
+ (mesa/mesa main)
+
+staging/26.3 (64d51cb791a6, 26.3.1, 2026-12-04) does not contain !46598, !47203, !47044 or !46978 yet (GitLab compare, 2026-12-09); the newest commit containing all four is main tip becd7d175819317c499b75eaa742529b4fb7a092 (2026-12-09T12:38:24Z, tree 44ddd01ec083). !47215 (A840 wave occupancy) is still open and is not pinned.
+
+Registers: adreno/a6xx.xml, a6xx_enums.xml, adreno_common.xml and adreno_pm4.xml refreshed from the new pin; the 11 generated headers are regenerated bit-exact (tools/verify_mesa_pin.py PASS) and manifests/mesa_pin.json rewritten. freedreno_pm4.h and gen_header.py are unchanged. Upstream renamed a6xx_2d_ifmt -> adreno_2d_ifmt and a6xx_sp_a2d_output_ifmt_type -> adreno_2d_output_ifmt_type (values unchanged); the pm4 callers follow the new names.
+
+Host proof (lane nmup9/mesa): cargo tests with the CI skip list pass, the 103-test host C++ suite passes, and all 17 example streams plus desc.rd are byte-identical to 95a61eb on both chips (the ir3 fixes are in the compiler libraries, not the pm4 pack builders).
+---
+ README.md                                     |  2 +-
+ cpp/pm4-a740/README.md                        |  2 +-
+ .../include/pm4_a740/mesa_a740_regs.hpp       |  2 +-
+ cpp/pm4-a740/src/emitter.cpp                  | 16 ++---
+ cpp/pm4-a740/src/gmem_a740.cpp                |  4 +-
+ cpp/pm4-a740/src/sysmem_3d.cpp                | 16 ++---
+ .../mesa-registers/generated/a6xx-pack.xml.h  | 14 ++--
+ .../mesa-registers/generated/a6xx.xml.h       | 16 ++---
+ .../mesa-registers/generated/a6xx_enums.xml.h | 22 +++----
+ .../generated/adreno-pm4-pack.xml.h           | 39 +++++++++--
+ .../generated/adreno_common.xml.h             | 18 +++++
+ .../mesa-registers/generated/adreno_pm4.xml.h | 42 ++++++++----
+ .../mesa-registers/xml/adreno/a6xx.xml        |  9 +--
+ .../mesa-registers/xml/adreno/a6xx_enums.xml  | 23 +++----
+ .../xml/adreno/adreno_common.xml              | 22 +++++++
+ .../mesa-registers/xml/adreno/adreno_pm4.xml  | 66 ++++++++++++++++---
+ .../include/pm4_a830/mesa_a830_regs.hpp       |  2 +-
+ cpp/pm4-a830/src/pm4_a830.cpp                 | 10 +--
+ .../scripts/run-sheng-full-hw-loop.sh         |  2 +-
+ manifests/mesa_pin.json                       | 64 +++++++++---------
+ manifests/xnu_mesa_audit.json                 |  4 +-
+ rust/metal-plan/src/lib.rs                    |  2 +-
+ rust/native-metal-v2-ffi/src/lib.rs           |  2 +-
+ tools/verify_mesa_pin.py                      |  6 +-
+ 24 files changed, 258 insertions(+), 147 deletions(-)
+
+diff --git a/README.md b/README.md
+index 6875922..d823bd8 100644
+--- a/README.md
++++ b/README.md
+@@ -34,7 +34,7 @@ rust/metal-plan/                 Platform-agnostic render-pass / GMEM / UBWC4 /
+ - `rust/backend-linux-msm/`: Linux `drm/msm` ioctl backend plus `devfreq`/OPP/thermal/performance-counter readers for direct silicon verification.
+ - `rust/runner-tablet/`: Static `musl` BusyBox executor (`pm4-runner`) for live Adreno 740 hardware tests.
+ - `rust/harness-host/`: Host-side hardware regression and microbenchmark harness (`smoke-3d`, `smoke-frame2`, GMEM/FP16 probes).
+-- `cpp/pm4-a740/`: Adreno 740 PM4 emitter (Sysmem, GMEM, UBWC4, MSAA 4×, multi-MRT, indirect draws, primitive restart, per-tile state management) using pinned upstream Mesa headers (`85fda3b36405`).
++- `cpp/pm4-a740/`: Adreno 740 PM4 emitter (Sysmem, GMEM, UBWC4, MSAA 4×, multi-MRT, indirect draws, primitive restart, per-tile state management) using pinned upstream Mesa headers (`becd7d175819`).
+ - `cpp/air-to-nir/`: Direct Apple AIR bitcode → Mesa NIR → Adreno 740 IR3 compiler (`air-to-nir-v9`), stitching graph lowering, and atomic POSIX disk cache.
+ - `cpp/compiler-shim/`: Thin C ABI shader compilation shim.
+ - `objc/NativeAdrenoMetalV2/`: macOS `arm64e` Metal bundle (`MTLDevice`, queues, command buffers, render/compute/blit encoders, `IOSurface` import + 32B-pitch GPU shadow backing, `RustPacBoundary.c`).
+diff --git a/cpp/pm4-a740/README.md b/cpp/pm4-a740/README.md
+index 6a7845d..11c83bd 100644
+--- a/cpp/pm4-a740/README.md
++++ b/cpp/pm4-a740/README.md
+@@ -1,6 +1,6 @@
+ # `cpp/pm4-a740` — Adreno 740 PM4 Emitter
+ 
+-Directly `#include`s pinned upstream Mesa generated headers (`85fda3b36405bcaea8bffc64aa4f2651dc90770d`) stored in `third_party/mesa-registers/` (verified bit-exact by `tools/verify_mesa_pin.py`).
++Directly `#include`s pinned upstream Mesa generated headers (`becd7d175819317c499b75eaa742529b4fb7a092`) stored in `third_party/mesa-registers/` (verified bit-exact by `tools/verify_mesa_pin.py`).
+ 
+ Enforces Contract 2 & Contract 3:
+ - Read-only consumption of immutable `NmCommandBatch` blobs (zero raw pointers, zero resource ownership).
+diff --git a/cpp/pm4-a740/include/pm4_a740/mesa_a740_regs.hpp b/cpp/pm4-a740/include/pm4_a740/mesa_a740_regs.hpp
+index a645f04..f9eb7f9 100644
+--- a/cpp/pm4-a740/include/pm4_a740/mesa_a740_regs.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/mesa_a740_regs.hpp
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Direct inclusion of upstream pinned Mesa generated A740 register/PM4 headers
+-// (commit 85fda3b36405bcaea8bffc64aa4f2651dc90770d, verified by tools/verify_mesa_pin.py).
++// (commit becd7d175819317c499b75eaa742529b4fb7a092, verified by tools/verify_mesa_pin.py).
+ #pragma once
+ 
+ #include <bit>
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 3aa6db8..9f12db7 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -381,7 +381,7 @@ bool pack_fb_fetch_descriptors(const NmRenderPassBeginPayload &rp,
+ }
+ 
+ enum a6xx_format map_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
+-                                  enum a6xx_2d_ifmt &ifmt_out, bool &srgb_out) {
++                                  enum adreno_2d_ifmt &ifmt_out, bool &srgb_out) {
+     swap_out = WZYX;
+     ifmt_out = R2D_UNORM8;
+     srgb_out = false;
+@@ -645,7 +645,7 @@ uint16_t block_raw_copy_alias_format(uint16_t fmt, uint32_t &bw_out, uint32_t &b
+ // and are always linear, like Turnip's 4:2:2 images (tu_image.cc tiling_possible), so their 2 bytes per pixel are
+ // copied as R8G8; every other format copies with its own format.
+ enum a6xx_format map_copy_pixel_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
+-                                       enum a6xx_2d_ifmt &ifmt_out, bool &srgb_out) {
++                                       enum adreno_2d_ifmt &ifmt_out, bool &srgb_out) {
+     if (fmt == NM_FMT_GBGR422 || fmt == NM_FMT_BGRG422) {
+         swap_out = WZYX;
+         ifmt_out = R2D_UNORM8;
+@@ -719,7 +719,7 @@ uint32_t pixel_format_bpp(uint16_t fmt) {
+     }
+ }
+ 
+-enum a6xx_sp_a2d_output_ifmt_type map_a2d_output_ifmt_type(uint16_t fmt) {
++enum adreno_2d_output_ifmt_type map_a2d_output_ifmt_type(uint16_t fmt) {
+     switch (fmt) {
+         case NM_FMT_R8_UINT:
+         case NM_FMT_STENCIL8:
+@@ -5945,7 +5945,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     return NM_EMIT_ERR_INVALID_ALIGNMENT;
+                 }
+                 enum a3xx_color_swap swap{};
+-                enum a6xx_2d_ifmt ifmt{};
++                enum adreno_2d_ifmt ifmt{};
+                 bool srgb = false;
+                 const enum a6xx_format hw_fmt = map_pixel_format(fmt, swap, ifmt, srgb);
+                 if (hw_fmt == FMT6_NONE) {
+@@ -6134,7 +6134,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     cp.copy_height = (cp.copy_height + blk_h - 1u) / blk_h;
+                 }
+                 enum a3xx_color_swap fmt_swap{};
+-                enum a6xx_2d_ifmt fmt_ifmt{};
++                enum adreno_2d_ifmt fmt_ifmt{};
+                 bool fmt_srgb = false;
+                 const enum a6xx_format hw_fmt = map_copy_pixel_format(cp.pixel_format, fmt_swap, fmt_ifmt, fmt_srgb);
+                 const uint32_t bpp = pixel_format_bpp(cp.pixel_format);
+@@ -6357,7 +6357,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 }
+                 const uint64_t tex_pixel_va = tex_ubwc ? (cp.tex_va + tex_ubwc_layout.pixel_offset) : cp.tex_va;
+                 // Bit-preserving raw transfer: never apply sRGB EOTF/OETF or SNORM 0x80->0x81 clamping (#240.4)!
+-                const enum a6xx_2d_ifmt raw_ifmt = (fmt_ifmt == R2D_UNORM8_SRGB) ? R2D_UNORM8 : fmt_ifmt;
++                const enum adreno_2d_ifmt raw_ifmt = (fmt_ifmt == R2D_UNORM8_SRGB) ? R2D_UNORM8 : fmt_ifmt;
+                 const enum a6xx_format copy_hw_fmt = map_a2d_raw_copy_fmt(hw_fmt);
+                 const enum a3xx_color_swap tex_eff_swap = (tex_tile != TILE6_LINEAR) ? WZYX : fmt_swap;
+ 
+@@ -6527,7 +6527,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     return NM_EMIT_ERR_INVALID_ALIGNMENT;
+                 }
+                 enum a3xx_color_swap src_swap{}, dst_swap{};
+-                enum a6xx_2d_ifmt src_ifmt{}, dst_ifmt{};
++                enum adreno_2d_ifmt src_ifmt{}, dst_ifmt{};
+                 bool src_srgb = false, dst_srgb = false;
+                 const auto raw_src_fmt = map_copy_pixel_format(src_fmt, src_swap, src_ifmt, src_srgb);
+                 const auto raw_dst_fmt = map_copy_pixel_format(dst_fmt, dst_swap, dst_ifmt, dst_srgb);
+@@ -6745,7 +6745,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     return NM_EMIT_ERR_INVALID_ALIGNMENT;
+                 }
+                 enum a3xx_color_swap sw{};
+-                enum a6xx_2d_ifmt ifmt{};
++                enum adreno_2d_ifmt ifmt{};
+                 bool srgb = false;
+                 const enum a6xx_format hw_dst_fmt = map_pixel_format(mp.pixel_format, sw, ifmt, srgb);
+                 if (hw_dst_fmt == FMT6_NONE) {
+diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
+index 004c282..b9870a0 100644
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -1066,7 +1066,7 @@ NmEmitStatus emit_resolve_mem_blit(nm::pm4::IbWriter &writer,
+     return emit_event_write7(writer, CCU_RESOLVE);
+ }
+ 
+-enum a6xx_2d_ifmt map_gmem_a2d_ifmt(uint16_t fmt, bool srgb) {
++enum adreno_2d_ifmt map_gmem_a2d_ifmt(uint16_t fmt, bool srgb) {
+     if (srgb) return R2D_UNORM8_SRGB;
+     switch (fmt) {
+         case NM_FMT_R8_SNORM:
+@@ -1114,7 +1114,7 @@ enum a6xx_2d_ifmt map_gmem_a2d_ifmt(uint16_t fmt, bool srgb) {
+     }
+ }
+ 
+-enum a6xx_sp_a2d_output_ifmt_type map_gmem_a2d_output_ifmt_type(uint16_t fmt) {
++enum adreno_2d_output_ifmt_type map_gmem_a2d_output_ifmt_type(uint16_t fmt) {
+     switch (fmt) {
+         case NM_FMT_R8_UINT:
+         case NM_FMT_R16_UINT:
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index e7596ab..120b431 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -158,7 +158,7 @@ bool is_pure_int_format(uint16_t fmt) {
+     return is_pure_uint_format(fmt) || is_pure_sint_format(fmt);
+ }
+ 
+-enum a6xx_sp_a2d_output_ifmt_type a2d_output_ifmt_type(uint16_t fmt) {
++enum adreno_2d_output_ifmt_type a2d_output_ifmt_type(uint16_t fmt) {
+     if (is_pure_uint_format(fmt)) return OUTPUT_IFMT_2D_UINT;
+     if (is_pure_sint_format(fmt)) return OUTPUT_IFMT_2D_SINT;
+     return OUTPUT_IFMT_2D_FLOAT;
+@@ -181,7 +181,7 @@ enum a6xx_format a2d_sp_fmt(enum a6xx_format hw_fmt) {
+ 
+ // Pack canonical IEEE-754 f32 bit patterns (or raw u32/i32 lanes for pure integer formats)
+ // into A740 RB_A2D_CLEAR_COLOR_DW0..3 matching Mesa 85fda3b36405 tu_clear_blit.cc:421-445.
+-void pack_a2d_clear_color(uint16_t fmt, const uint32_t clear_bits[4], enum a6xx_2d_ifmt clear_ifmt,
++void pack_a2d_clear_color(uint16_t fmt, const uint32_t clear_bits[4], enum adreno_2d_ifmt clear_ifmt,
+                           bool is_srgb, uint32_t out_dw[4]) {
+     if (fmt == NM_FMT_A8_UNORM) {
+         // Mesa tu_clear_blit.cc:415-430: PIPE_FORMAT_A8_UNORM swizzle is {0, 0, 0, X},
+@@ -228,7 +228,7 @@ void pack_a2d_clear_color(uint16_t fmt, const uint32_t clear_bits[4], enum a6xx_
+ }
+ 
+ enum a6xx_format map_color_format(uint16_t fmt, enum a3xx_color_swap &swap_out,
+-                                  enum a6xx_2d_ifmt &ifmt_out, bool &srgb_out) {
++                                  enum adreno_2d_ifmt &ifmt_out, bool &srgb_out) {
+     swap_out = WZYX;
+     ifmt_out = R2D_UNORM8;
+     srgb_out = false;
+@@ -762,7 +762,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+         }
+         enum a3xx_color_swap sw{};
+-        enum a6xx_2d_ifmt ifmt{};
++        enum adreno_2d_ifmt ifmt{};
+         bool srgb = false;
+         if (map_color_format(att.pixel_format, sw, ifmt, srgb) == FMT6_NONE) {
+             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+@@ -1007,7 +1007,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         }
+         emitted_clear = true;
+         enum a3xx_color_swap sw{};
+-        enum a6xx_2d_ifmt ifmt{};
++        enum adreno_2d_ifmt ifmt{};
+         bool srgb = false;
+         const auto hw_fmt = map_color_format(att.pixel_format, sw, ifmt, srgb);
+         const bool rgb9e5_as_u32 = (att.pixel_format == NM_FMT_RGB9E5_FLOAT);
+@@ -1592,7 +1592,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         if (active) {
+             const auto &att = pl.colors[i];
+             enum a3xx_color_swap sw{};
+-            enum a6xx_2d_ifmt ifmt{};
++            enum adreno_2d_ifmt ifmt{};
+             bool srgb = false;
+             const auto hw_fmt = map_color_format(att.pixel_format, sw, ifmt, srgb);
+             if (i == 0) mrt0_hw_fmt = hw_fmt;
+@@ -1694,7 +1694,7 @@ NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
+     }
+ 
+     enum a3xx_color_swap sw{};
+-    enum a6xx_2d_ifmt ifmt{};
++    enum adreno_2d_ifmt ifmt{};
+     bool srgb = false;
+     const auto hw_fmt = map_color_format(src_msaa.pixel_format, sw, ifmt, srgb);
+     if (hw_fmt == FMT6_NONE) {
+@@ -2070,7 +2070,7 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+         mrt_hw_fmt[i] = FMT6_NONE;
+         if (i < eff_mrt_count && mrts[i].pixel_format != NM_FMT_NONE) {
+             enum a3xx_color_swap sw{};
+-            enum a6xx_2d_ifmt ifmt{};
++            enum adreno_2d_ifmt ifmt{};
+             bool srgb = false;
+             const auto fmt = map_color_format(mrts[i].pixel_format, sw, ifmt, srgb);
+             if (fmt == FMT6_NONE) {
+diff --git a/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx-pack.xml.h b/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx-pack.xml.h
+index bdd00a6..c378f04 100644
+--- a/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx-pack.xml.h
++++ b/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx-pack.xml.h
+@@ -10131,7 +10131,7 @@ struct A6XX_GRAS_A2D_BLT_CNTL {
+     uint32_t							unk17;
+     bool							is_src_yuv;
+     uint32_t							mask;
+-    enum a6xx_2d_ifmt						ifmt;
++    enum adreno_2d_ifmt						ifmt;
+     bool							full_range_yuv;
+     bool							linear_yuv;
+     enum a6xx_raster_mode					raster_mode;
+@@ -10241,7 +10241,7 @@ struct A8XX_GRAS_A2D_BLT_CNTL {
+     uint32_t							unk17;
+     bool							is_src_yuv;
+     uint32_t							mask;
+-    enum a6xx_2d_ifmt						ifmt;
++    enum adreno_2d_ifmt						ifmt;
+     bool							full_range_yuv;
+     bool							linear_yuv;
+     enum a6xx_raster_mode					raster_mode;
+@@ -13061,7 +13061,7 @@ struct A6XX_RB_A2D_BLT_CNTL {
+     uint32_t							unk17;
+     bool							is_src_yuv;
+     uint32_t							mask;
+-    enum a6xx_2d_ifmt						ifmt;
++    enum adreno_2d_ifmt						ifmt;
+     bool							full_range_yuv;
+     bool							linear_yuv;
+     enum a6xx_raster_mode					raster_mode;
+@@ -20033,7 +20033,7 @@ struct A8XX_SP_UNKNOWN_AB23 {
+ 
+ struct A6XX_SP_A2D_OUTPUT_INFO {
+     bool							half_precision;
+-    enum a6xx_sp_a2d_output_ifmt_type				ifmt_type;
++    enum adreno_2d_output_ifmt_type				ifmt_type;
+     enum a6xx_format						color_format;
+     bool							srgb;
+     uint32_t							mask;
+@@ -20045,7 +20045,7 @@ struct A6XX_SP_A2D_OUTPUT_INFO {
+ 
+ struct A7XX_SP_A2D_OUTPUT_INFO {
+     bool							half_precision;
+-    enum a6xx_sp_a2d_output_ifmt_type				ifmt_type;
++    enum adreno_2d_output_ifmt_type				ifmt_type;
+     enum a6xx_format						color_format;
+     bool							srgb;
+     uint32_t							mask;
+@@ -46877,7 +46877,7 @@ struct __GRAS_A2D_BLT_CNTL {
+     uint32_t							unk17;
+     bool							is_src_yuv;
+     uint32_t							mask;
+-    enum a6xx_2d_ifmt						ifmt;
++    enum adreno_2d_ifmt						ifmt;
+     bool							full_range_yuv;
+     bool							linear_yuv;
+     enum a6xx_raster_mode					raster_mode;
+@@ -55895,7 +55895,7 @@ __SP_UNKNOWN_AB23(struct __SP_UNKNOWN_AB23 fields) {
+ struct __SP_A2D_OUTPUT_INFO {
+     /* A6XX fields: */
+     bool							half_precision;
+-    enum a6xx_sp_a2d_output_ifmt_type				ifmt_type;
++    enum adreno_2d_output_ifmt_type				ifmt_type;
+     enum a6xx_format						color_format;
+     bool							srgb;
+     uint32_t							mask;
+diff --git a/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx.xml.h b/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx.xml.h
+index 7d08bc6..a654453 100644
+--- a/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx.xml.h
++++ b/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx.xml.h
+@@ -190,12 +190,6 @@ enum a6xx_isam_mode {
+ 	ISAMMODE_GL = 2,
+ };
+ 
+-enum a6xx_sp_a2d_output_ifmt_type {
+-	OUTPUT_IFMT_2D_FLOAT = 0,
+-	OUTPUT_IFMT_2D_SINT = 1,
+-	OUTPUT_IFMT_2D_UINT = 2,
+-};
+-
+ enum a6xx_coord_round {
+ 	COORD_TRUNCATE = 0,
+ 	COORD_ROUND_NEAREST_EVEN = 1,
+@@ -6898,7 +6892,7 @@ static CONSTEXPR inline uint32_t A6XX_GRAS_A2D_BLT_CNTL_MASK(uint32_t val)
+ }
+ #define A6XX_GRAS_A2D_BLT_CNTL_IFMT__MASK			0x07000000
+ #define A6XX_GRAS_A2D_BLT_CNTL_IFMT__SHIFT			24
+-static CONSTEXPR inline uint32_t A6XX_GRAS_A2D_BLT_CNTL_IFMT(enum a6xx_2d_ifmt val)
++static CONSTEXPR inline uint32_t A6XX_GRAS_A2D_BLT_CNTL_IFMT(enum adreno_2d_ifmt val)
+ {
+ 	return ((val) << A6XX_GRAS_A2D_BLT_CNTL_IFMT__SHIFT) & A6XX_GRAS_A2D_BLT_CNTL_IFMT__MASK;
+ }
+@@ -7055,7 +7049,7 @@ static CONSTEXPR inline uint32_t A8XX_GRAS_A2D_BLT_CNTL_MASK(uint32_t val)
+ }
+ #define A8XX_GRAS_A2D_BLT_CNTL_IFMT__MASK			0x07000000
+ #define A8XX_GRAS_A2D_BLT_CNTL_IFMT__SHIFT			24
+-static CONSTEXPR inline uint32_t A8XX_GRAS_A2D_BLT_CNTL_IFMT(enum a6xx_2d_ifmt val)
++static CONSTEXPR inline uint32_t A8XX_GRAS_A2D_BLT_CNTL_IFMT(enum adreno_2d_ifmt val)
+ {
+ 	return ((val) << A8XX_GRAS_A2D_BLT_CNTL_IFMT__SHIFT) & A8XX_GRAS_A2D_BLT_CNTL_IFMT__MASK;
+ }
+@@ -8910,7 +8904,7 @@ static CONSTEXPR inline uint32_t A6XX_RB_A2D_BLT_CNTL_MASK(uint32_t val)
+ }
+ #define A6XX_RB_A2D_BLT_CNTL_IFMT__MASK				0x07000000
+ #define A6XX_RB_A2D_BLT_CNTL_IFMT__SHIFT			24
+-static CONSTEXPR inline uint32_t A6XX_RB_A2D_BLT_CNTL_IFMT(enum a6xx_2d_ifmt val)
++static CONSTEXPR inline uint32_t A6XX_RB_A2D_BLT_CNTL_IFMT(enum adreno_2d_ifmt val)
+ {
+ 	return ((val) << A6XX_RB_A2D_BLT_CNTL_IFMT__SHIFT) & A6XX_RB_A2D_BLT_CNTL_IFMT__MASK;
+ }
+@@ -13381,7 +13375,7 @@ static CONSTEXPR inline uint32_t A6XX_SP_GFX_UAV_BASE_HI(uint32_t val)
+ #define A6XX_SP_A2D_OUTPUT_INFO_HALF_PRECISION			0x00000001
+ #define A6XX_SP_A2D_OUTPUT_INFO_IFMT_TYPE__MASK			0x00000006
+ #define A6XX_SP_A2D_OUTPUT_INFO_IFMT_TYPE__SHIFT		1
+-static CONSTEXPR inline uint32_t A6XX_SP_A2D_OUTPUT_INFO_IFMT_TYPE(enum a6xx_sp_a2d_output_ifmt_type val)
++static CONSTEXPR inline uint32_t A6XX_SP_A2D_OUTPUT_INFO_IFMT_TYPE(enum adreno_2d_output_ifmt_type val)
+ {
+ 	return ((val) << A6XX_SP_A2D_OUTPUT_INFO_IFMT_TYPE__SHIFT) & A6XX_SP_A2D_OUTPUT_INFO_IFMT_TYPE__MASK;
+ }
+@@ -13404,7 +13398,7 @@ static CONSTEXPR inline uint32_t A6XX_SP_A2D_OUTPUT_INFO_MASK(uint32_t val)
+ #define A7XX_SP_A2D_OUTPUT_INFO_HALF_PRECISION			0x00000001
+ #define A7XX_SP_A2D_OUTPUT_INFO_IFMT_TYPE__MASK			0x00000006
+ #define A7XX_SP_A2D_OUTPUT_INFO_IFMT_TYPE__SHIFT		1
+-static CONSTEXPR inline uint32_t A7XX_SP_A2D_OUTPUT_INFO_IFMT_TYPE(enum a6xx_sp_a2d_output_ifmt_type val)
++static CONSTEXPR inline uint32_t A7XX_SP_A2D_OUTPUT_INFO_IFMT_TYPE(enum adreno_2d_output_ifmt_type val)
+ {
+ 	return ((val) << A7XX_SP_A2D_OUTPUT_INFO_IFMT_TYPE__SHIFT) & A7XX_SP_A2D_OUTPUT_INFO_IFMT_TYPE__MASK;
+ }
+diff --git a/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx_enums.xml.h b/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx_enums.xml.h
+index 602dad7..99b8bce 100644
+--- a/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx_enums.xml.h
++++ b/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx_enums.xml.h
+@@ -177,6 +177,16 @@ enum a6xx_depth_format {
+ 	DEPTH6_32 = 4,
+ };
+ 
++enum a6xx_cluster {
++	CLUSTER_NONE = 0,
++	CLUSTER_FE = 1,
++	CLUSTER_SP_VS = 2,
++	CLUSTER_PC_VS = 3,
++	CLUSTER_GRAS = 4,
++	CLUSTER_SP_PS = 5,
++	CLUSTER_PS = 6,
++};
++
+ enum a6xx_shader_id {
+ 	A6XX_TP0_TMO_DATA = 9,
+ 	A6XX_TP0_SMO_DATA = 10,
+@@ -285,18 +295,6 @@ enum a6xx_debugbus_id {
+ 	A6XX_DBGBUS_SPTP_5 = 93,
+ };
+ 
+-enum a6xx_2d_ifmt {
+-	R2D_INT32 = 7,
+-	R2D_INT16 = 6,
+-	R2D_INT8 = 5,
+-	R2D_FLOAT32 = 4,
+-	R2D_FLOAT16 = 3,
+-	R2D_SNORM8 = 2,
+-	R2D_UNORM8_SRGB = 1,
+-	R2D_UNORM8 = 0,
+-	R2D_NONE = 255,
+-};
+-
+ enum a6xx_tex_type {
+ 	A6XX_TEX_1D = 0,
+ 	A6XX_TEX_2D = 1,
+diff --git a/cpp/pm4-a740/third_party/mesa-registers/generated/adreno-pm4-pack.xml.h b/cpp/pm4-a740/third_party/mesa-registers/generated/adreno-pm4-pack.xml.h
+index 9d73c34..2030d6a 100644
+--- a/cpp/pm4-a740/third_party/mesa-registers/generated/adreno-pm4-pack.xml.h
++++ b/cpp/pm4-a740/third_party/mesa-registers/generated/adreno-pm4-pack.xml.h
+@@ -1967,15 +1967,15 @@ pack_CP_DRAW_PRED_ENABLE_LOCAL_0(struct CP_DRAW_PRED_ENABLE_LOCAL_0 fields)
+ 
+ #define CP_DRAW_PRED_ENABLE_LOCAL_0(...) pack_CP_DRAW_PRED_ENABLE_LOCAL_0(__struct_cast(CP_DRAW_PRED_ENABLE_LOCAL_0) { __VA_ARGS__ })
+ 
+-struct CP_DRAW_PRED_SET_0 {
+-    enum cp_draw_pred_src					src;
++struct CP_SET_DRAW_PREDICATE_0 {
++    enum cp_set_draw_predicate_src				src;
+     enum cp_draw_pred_test					test;
+     uint32_t							dword;
+     uint32_t							unknown;
+ };
+ 
+ static CONSTEXPR inline struct fd_reg_pair
+-pack_CP_DRAW_PRED_SET_0(struct CP_DRAW_PRED_SET_0 fields)
++pack_CP_SET_DRAW_PREDICATE_0(struct CP_SET_DRAW_PREDICATE_0 fields)
+ {
+ #ifndef NDEBUG
+     assert((fields.src                               & 0xfffffff0) == 0);
+@@ -1993,9 +1993,9 @@ pack_CP_DRAW_PRED_SET_0(struct CP_DRAW_PRED_SET_0 fields)
+ 
+ }
+ 
+-#define CP_DRAW_PRED_SET_0(...) pack_CP_DRAW_PRED_SET_0(__struct_cast(CP_DRAW_PRED_SET_0) { __VA_ARGS__ })
++#define CP_SET_DRAW_PREDICATE_0(...) pack_CP_SET_DRAW_PREDICATE_0(__struct_cast(CP_SET_DRAW_PREDICATE_0) { __VA_ARGS__ })
+ 
+-struct CP_DRAW_PRED_SET_MEM_ADDR {
++struct CP_SET_DRAW_PREDICATE_MEM_ADDR {
+ #ifndef TU_CS_H
+     __bo_type							bo;
+     uint32_t							bo_offset;
+@@ -2006,7 +2006,7 @@ struct CP_DRAW_PRED_SET_MEM_ADDR {
+ };
+ 
+ static CONSTEXPR inline struct fd_reg_pair
+-pack_CP_DRAW_PRED_SET_MEM_ADDR(struct CP_DRAW_PRED_SET_MEM_ADDR fields)
++pack_CP_SET_DRAW_PREDICATE_MEM_ADDR(struct CP_SET_DRAW_PREDICATE_MEM_ADDR fields)
+ {
+ #ifndef NDEBUG
+     assert((fields.unknown                           & 0xffffffffffffffff) == 0);
+@@ -2029,7 +2029,7 @@ pack_CP_DRAW_PRED_SET_MEM_ADDR(struct CP_DRAW_PRED_SET_MEM_ADDR fields)
+ 
+ }
+ 
+-#define CP_DRAW_PRED_SET_MEM_ADDR(...) pack_CP_DRAW_PRED_SET_MEM_ADDR(__struct_cast(CP_DRAW_PRED_SET_MEM_ADDR) { __VA_ARGS__ }), { .reg = 0 }
++#define CP_SET_DRAW_PREDICATE_MEM_ADDR(...) pack_CP_SET_DRAW_PREDICATE_MEM_ADDR(__struct_cast(CP_SET_DRAW_PREDICATE_MEM_ADDR) { __VA_ARGS__ }), { .reg = 0 }
+ 
+ struct CP_SET_DRAW_STATE__0 {
+     uint32_t							count;
+@@ -2159,6 +2159,31 @@ pack_CP_SET_DRAW_STATE__2(uint32_t __i, struct CP_SET_DRAW_STATE__2 fields)
+ 
+ #define CP_SET_DRAW_STATE__2(__i, ...) pack_CP_SET_DRAW_STATE__2(__i, __struct_cast(CP_SET_DRAW_STATE__2) { __VA_ARGS__ })
+ 
++struct CP_SET_DRAW_STATE_ENABLE_MASK_0 {
++    uint32_t							mask;
++    uint32_t							dword;
++    uint32_t							unknown;
++};
++
++static CONSTEXPR inline struct fd_reg_pair
++pack_CP_SET_DRAW_STATE_ENABLE_MASK_0(struct CP_SET_DRAW_STATE_ENABLE_MASK_0 fields)
++{
++#ifndef NDEBUG
++    assert((fields.mask                              & 0x00000000) == 0);
++    assert((fields.unknown                           & 0xffffffff) == 0);
++#endif
++
++    return (struct fd_reg_pair) {
++        .reg = (uint32_t)0x00000000,
++        .value =
++            (fields.mask                              <<  0) |
++            fields.unknown | fields.dword,
++    };
++
++}
++
++#define CP_SET_DRAW_STATE_ENABLE_MASK_0(...) pack_CP_SET_DRAW_STATE_ENABLE_MASK_0(__struct_cast(CP_SET_DRAW_STATE_ENABLE_MASK_0) { __VA_ARGS__ })
++
+ struct CP_SET_BIN_0 {
+     uint32_t							dword;
+     uint32_t							unknown;
+diff --git a/cpp/pm4-a740/third_party/mesa-registers/generated/adreno_common.xml.h b/cpp/pm4-a740/third_party/mesa-registers/generated/adreno_common.xml.h
+index 76b5d55..39b5eba 100644
+--- a/cpp/pm4-a740/third_party/mesa-registers/generated/adreno_common.xml.h
++++ b/cpp/pm4-a740/third_party/mesa-registers/generated/adreno_common.xml.h
+@@ -222,6 +222,24 @@ enum adreno_pipe {
+ 	PIPE_DDE_BV = 7,
+ };
+ 
++enum adreno_2d_ifmt {
++	R2D_INT32 = 7,
++	R2D_INT16 = 6,
++	R2D_INT8 = 5,
++	R2D_FLOAT32 = 4,
++	R2D_FLOAT16 = 3,
++	R2D_SNORM8 = 2,
++	R2D_UNORM8_SRGB = 1,
++	R2D_UNORM8 = 0,
++	R2D_NONE = 255,
++};
++
++enum adreno_2d_output_ifmt_type {
++	OUTPUT_IFMT_2D_FLOAT = 0,
++	OUTPUT_IFMT_2D_SINT = 1,
++	OUTPUT_IFMT_2D_UINT = 2,
++};
++
+ #define REG_AXXX_CP_RB_BASE					0x000001c0
+ 
+ 
+diff --git a/cpp/pm4-a740/third_party/mesa-registers/generated/adreno_pm4.xml.h b/cpp/pm4-a740/third_party/mesa-registers/generated/adreno_pm4.xml.h
+index a8f2ad5..99970df 100644
+--- a/cpp/pm4-a740/third_party/mesa-registers/generated/adreno_pm4.xml.h
++++ b/cpp/pm4-a740/third_party/mesa-registers/generated/adreno_pm4.xml.h
+@@ -245,6 +245,7 @@ enum adreno_pm4_type3_packets {
+ 	CP_SET_SECURE_MODE = 102,
+ 	CP_WAIT_FOR_ME = 19,
+ 	CP_SET_DRAW_STATE = 67,
++	CP_SET_DRAW_STATE_ENABLE_MASK = 24,
+ 	CP_DRAW_INDX_OFFSET = 56,
+ 	CP_DRAW_INDIRECT = 40,
+ 	CP_DRAW_INDX_INDIRECT = 41,
+@@ -252,7 +253,7 @@ enum adreno_pm4_type3_packets {
+ 	CP_DRAW_AUTO = 36,
+ 	CP_DRAW_PRED_ENABLE_GLOBAL = 25,
+ 	CP_DRAW_PRED_ENABLE_LOCAL = 26,
+-	CP_DRAW_PRED_SET = 78,
++	CP_SET_DRAW_PREDICATE = 78,
+ 	CP_WIDE_REG_WRITE = 116,
+ 	CP_SCRATCH_TO_REG = 77,
+ 	CP_REG_TO_SCRATCH = 74,
+@@ -360,6 +361,8 @@ enum a4xx_state_block {
+ 	SB4_GS_TEX = 3,
+ 	SB4_FS_TEX = 4,
+ 	SB4_CS_TEX = 5,
++	SB4_UBO = 6,
++	SB4_CS_UBO = 7,
+ 	SB4_VS_SHADER = 8,
+ 	SB4_HS_SHADER = 9,
+ 	SB4_DS_SHADER = 10,
+@@ -431,7 +434,9 @@ enum a6xx_draw_indirect_opcode {
+ 	INDIRECT_OP_INDIRECT_COUNT_INDEXED = 7,
+ };
+ 
+-enum cp_draw_pred_src {
++enum cp_set_draw_predicate_src {
++	PRED_SRC_QUERY_WAIT = 1,
++	PRED_SRC_QUERY_NOWAIT = 2,
+ 	PRED_SRC_MEM = 5,
+ };
+ 
+@@ -1441,27 +1446,27 @@ static CONSTEXPR inline uint32_t CP_DRAW_AUTO_5_STRIDE(uint32_t val)
+ #define CP_DRAW_PRED_ENABLE_LOCAL_0_ENABLE			0x00000001
+ 
+ 
+-#define REG_CP_DRAW_PRED_SET_0					0x00000000
+-#define CP_DRAW_PRED_SET_0_SRC__MASK				0x000000f0
+-#define CP_DRAW_PRED_SET_0_SRC__SHIFT				4
+-static CONSTEXPR inline uint32_t CP_DRAW_PRED_SET_0_SRC(enum cp_draw_pred_src val)
++#define REG_CP_SET_DRAW_PREDICATE_0				0x00000000
++#define CP_SET_DRAW_PREDICATE_0_SRC__MASK			0x000000f0
++#define CP_SET_DRAW_PREDICATE_0_SRC__SHIFT			4
++static CONSTEXPR inline uint32_t CP_SET_DRAW_PREDICATE_0_SRC(enum cp_set_draw_predicate_src val)
+ {
+-	return ((val) << CP_DRAW_PRED_SET_0_SRC__SHIFT) & CP_DRAW_PRED_SET_0_SRC__MASK;
++	return ((val) << CP_SET_DRAW_PREDICATE_0_SRC__SHIFT) & CP_SET_DRAW_PREDICATE_0_SRC__MASK;
+ }
+-#define CP_DRAW_PRED_SET_0_TEST__MASK				0x00000100
+-#define CP_DRAW_PRED_SET_0_TEST__SHIFT				8
+-static CONSTEXPR inline uint32_t CP_DRAW_PRED_SET_0_TEST(enum cp_draw_pred_test val)
++#define CP_SET_DRAW_PREDICATE_0_TEST__MASK			0x00000100
++#define CP_SET_DRAW_PREDICATE_0_TEST__SHIFT			8
++static CONSTEXPR inline uint32_t CP_SET_DRAW_PREDICATE_0_TEST(enum cp_draw_pred_test val)
+ {
+-	return ((val) << CP_DRAW_PRED_SET_0_TEST__SHIFT) & CP_DRAW_PRED_SET_0_TEST__MASK;
++	return ((val) << CP_SET_DRAW_PREDICATE_0_TEST__SHIFT) & CP_SET_DRAW_PREDICATE_0_TEST__MASK;
+ }
+ 
+ 
+-#define REG_CP_DRAW_PRED_SET_MEM_ADDR				0x00000001
+-static CONSTEXPR inline uint32_t CP_DRAW_PRED_SET_MEM_ADDR_LO(uint32_t val)
++#define REG_CP_SET_DRAW_PREDICATE_MEM_ADDR			0x00000001
++static CONSTEXPR inline uint32_t CP_SET_DRAW_PREDICATE_MEM_ADDR_LO(uint32_t val)
+ {
+ 	return val;
+ }
+-static CONSTEXPR inline uint32_t CP_DRAW_PRED_SET_MEM_ADDR_HI(uint32_t val)
++static CONSTEXPR inline uint32_t CP_SET_DRAW_PREDICATE_MEM_ADDR_HI(uint32_t val)
+ {
+ 	return val;
+ }
+@@ -1520,6 +1525,15 @@ static CONSTEXPR inline uint32_t CP_SET_DRAW_STATE__2_ADDR_HI(uint32_t val)
+ }
+ 
+ 
++#define REG_CP_SET_DRAW_STATE_ENABLE_MASK_0			0x00000000
++#define CP_SET_DRAW_STATE_ENABLE_MASK_0_MASK__MASK		0xffffffff
++#define CP_SET_DRAW_STATE_ENABLE_MASK_0_MASK__SHIFT		0
++static CONSTEXPR inline uint32_t CP_SET_DRAW_STATE_ENABLE_MASK_0_MASK(uint32_t val)
++{
++	return ((val) << CP_SET_DRAW_STATE_ENABLE_MASK_0_MASK__SHIFT) & CP_SET_DRAW_STATE_ENABLE_MASK_0_MASK__MASK;
++}
++
++
+ #define REG_CP_SET_BIN_0					0x00000000
+ 
+ 
+diff --git a/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a6xx.xml b/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a6xx.xml
+index 6af88f6..f5079fc 100644
+--- a/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a6xx.xml
++++ b/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a6xx.xml
+@@ -2188,7 +2188,7 @@ by a particular renderpass/blit.
+ 		<bitfield name="IS_SRC_YUV" pos="19" type="boolean"/>
+ 		<!-- some sort of channel mask, disabled channels are set to zero ? -->
+ 		<bitfield name="MASK" low="20" high="23"/>
+-		<bitfield name="IFMT" low="24" high="26" type="a6xx_2d_ifmt"/>
++		<bitfield name="IFMT" low="24" high="26" type="adreno_2d_ifmt"/>
+ 		<bitfield name="FULL_RANGE_YUV" pos="27" type="boolean"/>
+ 		<bitfield name="LINEAR_YUV" pos="28" type="boolean"/>
+ 		<bitfield name="RASTER_MODE" pos="29" type="a6xx_raster_mode"/>
+@@ -4352,15 +4352,10 @@ by a particular renderpass/blit.
+ 
+ 	<reg32 offset="0xab23" name="SP_UNKNOWN_AB23" variants="A8XX-"/>
+ 
+-	<enum name="a6xx_sp_a2d_output_ifmt_type">
+-		<value name="OUTPUT_IFMT_2D_FLOAT" value="0"/>
+-		<value name="OUTPUT_IFMT_2D_SINT" value="1"/>
+-		<value name="OUTPUT_IFMT_2D_UINT" value="2"/>
+-	</enum>
+ 
+ 	<bitset name="a6xx_sp_a2d_output_info" inline="yes">
+ 		<bitfield name="HALF_PRECISION" pos="0" type="boolean"/>
+-		<bitfield name="IFMT_TYPE" low="1" high="2" type="a6xx_sp_a2d_output_ifmt_type"/>
++		<bitfield name="IFMT_TYPE" low="1" high="2" type="adreno_2d_output_ifmt_type"/>
+ 		<!-- looks like HW only cares about the base type of this format,
+ 		     which matches the ifmt? -->
+ 		<bitfield name="COLOR_FORMAT" low="3" high="10" type="a6xx_format"/>
+diff --git a/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a6xx_enums.xml b/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a6xx_enums.xml
+index b44946f..13f04ed 100644
+--- a/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a6xx_enums.xml
++++ b/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a6xx_enums.xml
+@@ -194,6 +194,16 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
+ 	<bitfield name="READ" pos="31" type="boolean"/>
+ </bitset>
+ 
++<enum name="a6xx_cluster">
++	<value value="0" name="CLUSTER_NONE"/>
++	<value value="1" name="CLUSTER_FE"/>
++	<value value="2" name="CLUSTER_SP_VS"/>
++	<value value="3" name="CLUSTER_PC_VS"/>
++	<value value="4" name="CLUSTER_GRAS"/>
++	<value value="5" name="CLUSTER_SP_PS"/>
++	<value value="6" name="CLUSTER_PS"/>
++</enum>
++
+ <enum name="a6xx_shader_id">
+ 	<value value="0x9" name="A6XX_TP0_TMO_DATA"/>
+ 	<value value="0xa" name="A6XX_TP0_SMO_DATA"/>
+@@ -319,19 +329,6 @@ to upconvert to 32b float internally?
+ 32b float:   4
+ 16b float:   3
+  -->
+-<enum name="a6xx_2d_ifmt">
+-	<value value="0x7"  name="R2D_INT32"/>
+-	<value value="0x6"  name="R2D_INT16"/>
+-	<value value="0x5"  name="R2D_INT8"/>
+-	<value value="0x4"  name="R2D_FLOAT32"/>
+-	<value value="0x3"  name="R2D_FLOAT16"/>
+-	<value value="0x2"  name="R2D_SNORM8"/>
+-	<value value="0x1"  name="R2D_UNORM8_SRGB"/>
+-	<value value="0x0"  name="R2D_UNORM8"/>
+-
+-	<!-- Not a hw enum, used internally in driver -->
+-	<value value="0xff" name="R2D_NONE"/>
+-</enum>
+ 
+ <enum name="a6xx_tex_type">
+ 	<value name="A6XX_TEX_1D" value="0"/>
+diff --git a/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/adreno_common.xml b/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/adreno_common.xml
+index 195cee0..2ff2251 100644
+--- a/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/adreno_common.xml
++++ b/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/adreno_common.xml
+@@ -451,4 +451,26 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
+ 	 -->
+ </domain>
+ 
++<!-- The 2D blit core converts through an intermediate format.
++     Shared by a5xx ({RB,GRAS}_2D_BLIT_CNTL) and a6xx (A2D_BLT_CNTL). -->
++<enum name="adreno_2d_ifmt">
++	<value value="0x7"  name="R2D_INT32"/>
++	<value value="0x6"  name="R2D_INT16"/>
++	<value value="0x5"  name="R2D_INT8"/>
++	<value value="0x4"  name="R2D_FLOAT32"/>
++	<value value="0x3"  name="R2D_FLOAT16"/>
++	<value value="0x2"  name="R2D_SNORM8"/>
++	<value value="0x1"  name="R2D_UNORM8_SRGB"/>
++	<value value="0x0"  name="R2D_UNORM8"/>
++
++	<!-- Not a hw enum, used internally in driver -->
++	<value value="0xff" name="R2D_NONE"/>
++</enum>
++
++<enum name="adreno_2d_output_ifmt_type">
++	<value name="OUTPUT_IFMT_2D_FLOAT" value="0"/>
++	<value name="OUTPUT_IFMT_2D_SINT" value="1"/>
++	<value name="OUTPUT_IFMT_2D_UINT" value="2"/>
++</enum>
++
+ </database>
+diff --git a/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/adreno_pm4.xml b/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/adreno_pm4.xml
+index 98174d8..7b76f11 100644
+--- a/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/adreno_pm4.xml
++++ b/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/adreno_pm4.xml
+@@ -21,9 +21,9 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
+ 	<value name="HLSQ_FLUSH" value="0x07" variants="A3XX-A4XX"/>
+ 	<value name="VIZQUERY_END" value="0x08" variants="A2XX"/>
+ 	<value name="SC_WAIT_WC" value="0x09" variants="A2XX"/>
+-	<value name="WRITE_PRIMITIVE_COUNTS" value="0x09" variants="A6XX-"/>
+-	<value name="START_PRIMITIVE_CTRS" value="0x0b" variants="A6XX-"/>
+-	<value name="STOP_PRIMITIVE_CTRS" value="0x0c" variants="A6XX-"/>
++	<value name="WRITE_PRIMITIVE_COUNTS" value="0x09" variants="A5XX-"/>
++	<value name="START_PRIMITIVE_CTRS" value="0x0b" variants="A5XX-"/>
++	<value name="STOP_PRIMITIVE_CTRS" value="0x0c" variants="A5XX-"/>
+ 	<!-- Not sure that these 4 events don't have the same meaning as on A5XX+ -->
+ 	<value name="RST_PIX_CNT" value="0x0d" variants="A2XX-A4XX"/>
+ 	<value name="RST_VTX_CNT" value="0x0e" variants="A2XX-A4XX"/>
+@@ -417,6 +417,14 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
+ 		(A4x) save PM4 stream pointers to execute upon a visible draw
+ 	</doc>
+ 	<value name="CP_SET_DRAW_STATE" value="0x43" variants="A4XX-"/>
++	<doc>
++		Set the mask of CP_SET_DRAW_STATE groups that run: it's ANDed
++		with the pending groups at each draw.  If any enabled group is
++		pending, those run and all pending groups are cleared, the
++		masked-out ones included.  Otherwise the masked-out ones stay
++		pending.  It's 0xffffffff after CP_ME_INIT.
++	</doc>
++	<value name="CP_SET_DRAW_STATE_ENABLE_MASK" value="0x18" variants="A5XX"/>
+ 	<value name="CP_DRAW_INDX_OFFSET" value="0x38"/>
+ 	<value name="CP_DRAW_INDIRECT" value="0x28" variants="A4XX-"/>
+ 	<value name="CP_DRAW_INDX_INDIRECT" value="0x29" variants="A4XX-"/>
+@@ -446,7 +454,7 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
+ 	<doc>
+ 		Latch a draw predicate into the internal register.
+ 	</doc>
+-	<value name="CP_DRAW_PRED_SET" value="0x4e"/>
++	<value name="CP_SET_DRAW_PREDICATE" value="0x4e"/>
+ 
+ 	<doc>
+ 		for A4xx
+@@ -718,8 +726,6 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
+ 	<doc>Load state, a4xx+</doc>
+ 	<enum name="a4xx_state_block">
+ 		<!--
+-		unknown: 0x7 and 0xf <- seen in compute shader
+-
+ 		STATE_BLOCK = 0x6, STATE_TYPE = 0x2 possibly used for preemption?
+ 		Seen in some GL shaders.  Payload is NUM_UNIT dwords, and it contains
+ 		the gpuaddr of the following shader constants block.  DST_OFF seems
+@@ -757,6 +763,23 @@ opcode: CP_LOAD_STATE4 (30) (4 dwords)
+ 		<value name="SB4_GS_TEX"    value="0x3"/>
+ 		<value name="SB4_FS_TEX"    value="0x4"/>
+ 		<value name="SB4_CS_TEX"    value="0x5"/>
++		<!--
++		UBO state for ldc, like the SSBO blocks below.  ST4_CONSTANTS is
++		the sizes, 16 bits per UBO (four per unit), and the graphics
++		stages share SB4_UBO, with the blobs putting the VS sizes at
++		DST_OFF 0 and the FS sizes at DST_OFF 16.  The a4xx and a5xx
++		blobs both write sizes in bytes, but on a5xx they actually count
++		vec4s, and ldc loads at or past the size return 0 (a4xx's units
++		and bounds checking are unverified).
++
++		On a5xx, ST4_UBO is a 64-bit base address per UBO (one per
++		unit), with the blob putting the FS addresses at DST_OFF 80.
++		The a4xx blob doesn't load ST4_UBO: a4xx's ldc takes the UBO
++		address in a register, which the blob loads from UBO pointers in
++		the const file.
++		 -->
++		<value name="SB4_UBO"       value="0x6"/>
++		<value name="SB4_CS_UBO"    value="0x7"/>
+ 		<value name="SB4_VS_SHADER" value="0x8"/>
+ 		<value name="SB4_HS_SHADER" value="0x9"/>
+ 		<value name="SB4_DS_SHADER" value="0xa"/>
+@@ -1070,14 +1093,32 @@ opcode: CP_LOAD_STATE4 (30) (4 dwords)
+ 	</reg32>
+ </domain>
+ 
+-<domain name="CP_DRAW_PRED_SET" width="32" varset="chip">
+-	<enum name="cp_draw_pred_src">
++<domain name="CP_SET_DRAW_PREDICATE" width="32" varset="chip">
++	<enum name="cp_set_draw_predicate_src">
+ 		<!--
+ 			Sources 1-4 seem to be about combining reading
+ 			SO/primitive queries and setting the predicate, which is
+ 			a DX11-specific optimization (since in DX11 you can only
+ 			predicate on the result of queries).
+ 		-->
++		<value name="PRED_SRC_QUERY_WAIT" value="1">
++			<doc>
++				Read a query record of a 64-bit begin count, a
++				32-bit "nonzero" flag at +8, and a 64-bit end
++				count at +16.  The result is nonzero if the flag
++				is set or end != begin, in which case the CP
++				also writes 1 to the flag.  Waits while the end
++				count is ~0 (unavailable).  Unlike PRED_SRC_MEM,
++				TEST=1 passes when the result is nonzero, and
++				TEST=0 when it is zero.
++			</doc>
++		</value>
++		<value name="PRED_SRC_QUERY_NOWAIT" value="2">
++			<doc>
++				PRED_SRC_QUERY_WAIT, but passing instead of
++				waiting while the end count is ~0.
++			</doc>
++		</value>
+ 		<value name="PRED_SRC_MEM" value="5">
+ 			<doc>
+ 				Read a 64-bit value at the given address and
+@@ -1090,7 +1131,7 @@ opcode: CP_LOAD_STATE4 (30) (4 dwords)
+ 		<value name="EQ_0_PASS" value="1"/>
+ 	</enum>
+ 	<reg32 offset="0" name="0">
+-		<bitfield name="SRC" low="4" high="7" type="cp_draw_pred_src"/>
++		<bitfield name="SRC" low="4" high="7" type="cp_set_draw_predicate_src"/>
+ 		<bitfield name="TEST" pos="8" type="cp_draw_pred_test"/>
+ 	</reg32>
+ 	<reg64 offset="1" name="MEM_ADDR" type="address"/>
+@@ -1120,6 +1161,13 @@ opcode: CP_LOAD_STATE4 (30) (4 dwords)
+ 	</array>
+ </domain>
+ 
++<domain name="CP_SET_DRAW_STATE_ENABLE_MASK" width="32" varset="chip" variants="A5XX">
++	<reg32 offset="0" name="0">
++		<doc>Bit n enables group ID n.</doc>
++		<bitfield name="MASK" low="0" high="31" type="hex"/>
++	</reg32>
++</domain>
++
+ <domain name="CP_SET_BIN" width="32">
+ 	<doc>value at offset 0 always seems to be 0x00000000..</doc>
+ 	<reg32 offset="0" name="0"/>
+diff --git a/cpp/pm4-a830/include/pm4_a830/mesa_a830_regs.hpp b/cpp/pm4-a830/include/pm4_a830/mesa_a830_regs.hpp
+index 1aa13e7..1455ae7 100644
+--- a/cpp/pm4-a830/include/pm4_a830/mesa_a830_regs.hpp
++++ b/cpp/pm4-a830/include/pm4_a830/mesa_a830_regs.hpp
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Direct inclusion of upstream pinned Mesa generated A830 / Gen8 register & PM4 headers
+-// (commit 85fda3b36405bcaea8bffc64aa4f2651dc90770d, verified by tools/verify_mesa_pin.py).
++// (commit becd7d175819317c499b75eaa742529b4fb7a092, verified by tools/verify_mesa_pin.py).
+ #pragma once
+ 
+ #include <bit>
+diff --git a/cpp/pm4-a830/src/pm4_a830.cpp b/cpp/pm4-a830/src/pm4_a830.cpp
+index 770259e..73568c2 100644
+--- a/cpp/pm4-a830/src/pm4_a830.cpp
++++ b/cpp/pm4-a830/src/pm4_a830.cpp
+@@ -17,7 +17,7 @@ uint32_t align_up_u32(uint32_t v, uint32_t a) {
+ }
+ 
+ enum a6xx_format map_color_fmt(uint16_t fmt, enum a3xx_color_swap &swap_out,
+-                               enum a6xx_2d_ifmt &ifmt_out, bool &srgb_out) {
++                               enum adreno_2d_ifmt &ifmt_out, bool &srgb_out) {
+     swap_out = WZYX;
+     ifmt_out = R2D_UNORM8;
+     srgb_out = false;
+@@ -551,7 +551,7 @@ NmEmitStatus A830IbBuilder::emit_a2d_clear(const A830A2dSurfaceDesc &dst, const
+         return NM_EMIT_ERR_INVALID_ALIGNMENT;
+     }
+     enum a3xx_color_swap swap = WZYX;
+-    enum a6xx_2d_ifmt ifmt = R2D_UNORM8;
++    enum adreno_2d_ifmt ifmt = R2D_UNORM8;
+     bool srgb = false;
+     const enum a6xx_format hw_fmt = map_color_fmt(dst.pixel_format, swap, ifmt, srgb);
+     if (hw_fmt == FMT6_NONE) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+@@ -609,7 +609,7 @@ NmEmitStatus A830IbBuilder::emit_a2d_copy(const A830A2dSurfaceDesc &src, const A
+     }
+ 
+     enum a3xx_color_swap s_swap = WZYX, d_swap = WZYX;
+-    enum a6xx_2d_ifmt s_ifmt = R2D_UNORM8, d_ifmt = R2D_UNORM8;
++    enum adreno_2d_ifmt s_ifmt = R2D_UNORM8, d_ifmt = R2D_UNORM8;
+     bool s_srgb = false, d_srgb = false;
+     const enum a6xx_format s_fmt = map_color_fmt(src.pixel_format, s_swap, s_ifmt, s_srgb);
+     const enum a6xx_format d_fmt = map_color_fmt(dst.pixel_format, d_swap, d_ifmt, d_srgb);
+@@ -790,7 +790,7 @@ NmEmitStatus A830IbBuilder::emit_sysmem_pass_begin(uint32_t width, uint32_t heig
+     uint32_t srgb_mask = 0u;
+     for (uint32_t i = 0u; i < rt_count; ++i) {
+         enum a3xx_color_swap swap = WZYX;
+-        enum a6xx_2d_ifmt ifmt = R2D_UNORM8;
++        enum adreno_2d_ifmt ifmt = R2D_UNORM8;
+         bool srgb = false;
+         const enum a6xx_format hw_fmt = map_color_fmt(rts[i].pixel_format, swap, ifmt, srgb);
+         if (hw_fmt == FMT6_NONE) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+@@ -832,7 +832,7 @@ NmEmitStatus A830IbBuilder::emit_gmem_tile_pass(uint32_t width, uint32_t height,
+         return NM_EMIT_ERR_INVALID_ALIGNMENT;
+     }
+     enum a3xx_color_swap swap = WZYX;
+-    enum a6xx_2d_ifmt ifmt = R2D_UNORM8;
++    enum adreno_2d_ifmt ifmt = R2D_UNORM8;
+     bool srgb = false;
+     const enum a6xx_format hw_fmt = map_color_fmt(rt0.pixel_format, swap, ifmt, srgb);
+     if (hw_fmt == FMT6_NONE) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+diff --git a/linux-busybox/scripts/run-sheng-full-hw-loop.sh b/linux-busybox/scripts/run-sheng-full-hw-loop.sh
+index 70bfe1d..fcaa223 100755
+--- a/linux-busybox/scripts/run-sheng-full-hw-loop.sh
++++ b/linux-busybox/scripts/run-sheng-full-hw-loop.sh
+@@ -503,7 +503,7 @@ FLAG_IS_RESPONSE = 1 << 0
+ FLAG_IS_ERROR = 1 << 1
+ EXPECTED_CHIP_ID = 0x43050A01
+ 
+-# Pinned Mesa 85fda3b36405 Adreno 740 PM4 Type-7 constants (freedreno_pm4.h / adreno_pm4.xml.h / a6xx.xml.h)
++# Pinned Mesa becd7d175819 Adreno 740 PM4 Type-7 constants (freedreno_pm4.h / adreno_pm4.xml.h / a6xx.xml.h)
+ CP_TYPE7_PKT = 0x70000000
+ CP_NOP = 16
+ CP_WAIT_MEM_WRITES = 18
+diff --git a/manifests/mesa_pin.json b/manifests/mesa_pin.json
+index 594b2dd..75f9c4f 100644
+--- a/manifests/mesa_pin.json
++++ b/manifests/mesa_pin.json
+@@ -1,23 +1,23 @@
+ {
+   "schema": "nativemetal-mesa-pin/v1",
+   "mesa_repository": "https://gitlab.freedesktop.org/mesa/mesa",
+-  "mesa_commit": "85fda3b36405bcaea8bffc64aa4f2651dc90770d",
+-  "mesa_tree": "b72ff1eb2138026ed6aba524770899faabf7d7c8",
+-  "provenance": "Clean upstream src/freedreno/registers + src/freedreno/common/freedreno_pm4.h from UniXNU adreno-compiler-inputs.json pin",
++  "mesa_commit": "becd7d175819317c499b75eaa742529b4fb7a092",
++  "mesa_tree": "44ddd01ec0834991954d955b24e98d0b15fa23eb",
++  "provenance": "Clean upstream src/freedreno/registers + src/freedreno/common/freedreno_pm4.h from mesa/mesa main becd7d175819317c499b75eaa742529b4fb7a092",
+   "all_headers_bit_exact_reproduced": true,
+   "generated_headers": {
+     "a6xx.xml.h": {
+       "xml_source": "adreno/a6xx.xml",
+       "mode": "c-defines",
+-      "bytes": 623896,
+-      "sha256": "f04be8cde06631c9d5e2fba1d9ef3ba720df0a7cef47cb41019452d2ff931785",
++      "bytes": 627929,
++      "sha256": "e461e7b6704843a2afc673b48b029549a37114061a376f216c657b170149513c",
+       "reproduced_bit_exact": true
+     },
+     "a6xx-pack.xml.h": {
+       "xml_source": "adreno/a6xx.xml",
+       "mode": "c-pack-structs",
+-      "bytes": 1867570,
+-      "sha256": "557dfdd19f7f93a45befda9cabcbe1e2bd175814f7e4eee84e00e315b1b0f2a7",
++      "bytes": 1877174,
++      "sha256": "ade7ac80859690ed6fe09c7949ef288ebc75659b34b4abf43e14050a752e2647",
+       "reproduced_bit_exact": true
+     },
+     "a6xx_descriptors.xml.h": {
+@@ -30,8 +30,8 @@
+     "a6xx_enums.xml.h": {
+       "xml_source": "adreno/a6xx_enums.xml",
+       "mode": "c-defines",
+-      "bytes": 8411,
+-      "sha256": "a2195a443d392c2f1967cfce5c5b9c3b57dc644b2855e8476a4f3c1c9fa0619c",
++      "bytes": 8387,
++      "sha256": "480573aae33d04d00d43fbc9fdd4d1c10974ab582c22e29a6046eda59431b4da",
+       "reproduced_bit_exact": true
+     },
+     "a7xx_enums.xml.h": {
+@@ -51,15 +51,15 @@
+     "adreno_common.xml.h": {
+       "xml_source": "adreno/adreno_common.xml",
+       "mode": "c-defines",
+-      "bytes": 17759,
+-      "sha256": "d141cd0b689a86ba266ee3801d37f224e6b742964864ac7782d9730c3e05db01",
++      "bytes": 18058,
++      "sha256": "e0ab8e0134d12e62a8780dca14a955872be3fdaed1c7890981581228db681830",
+       "reproduced_bit_exact": true
+     },
+     "adreno_control_regs.xml.h": {
+       "xml_source": "adreno/adreno_control_regs.xml",
+       "mode": "c-defines",
+-      "bytes": 37478,
+-      "sha256": "d6b7ecbd309cabfa8e5b7b9e12b70ffcb4ecbb4597140768ff5a4d1e673ed106",
++      "bytes": 38160,
++      "sha256": "77b3848721905b4a1279817a22e6280e66bbffcb19cf6ae984fa0ba90bc0ec65",
+       "reproduced_bit_exact": true
+     },
+     "adreno_pipe_regs.xml.h": {
+@@ -72,34 +72,34 @@
+     "adreno_pm4.xml.h": {
+       "xml_source": "adreno/adreno_pm4.xml",
+       "mode": "c-defines",
+-      "bytes": 113241,
+-      "sha256": "8253409f517a2eb03edd5c889b9a654705e69c1d4b17b74d9b0b4edce5804e85",
++      "bytes": 113755,
++      "sha256": "0853b170e9fd14d9c3163714d32487044aadc43c945c4fd04c6a86159d94cbbd",
+       "reproduced_bit_exact": true
+     },
+     "adreno-pm4-pack.xml.h": {
+       "xml_source": "adreno/adreno_pm4.xml",
+       "mode": "c-pack-structs",
+-      "bytes": 212604,
+-      "sha256": "208791a63788a1466e4065af9c72f0ef36cb8ea7f96addf13935c7e633fd608c",
++      "bytes": 213441,
++      "sha256": "3a031a608073123d064d3a6c17ea3deaf9976da07e8822efc4e42f73f0552c00",
+       "reproduced_bit_exact": true
+     }
+   },
+   "source_files": {
+     "xml/adreno/a6xx.xml": {
+-      "bytes": 281090,
+-      "sha256": "142f225bc4ae56a910c910f1d233cc7890587c74fbdec8c390466ffbdf5e0faa"
++      "bytes": 282511,
++      "sha256": "b24f28a603466b57fbfa9d1fbd93120489831f36be132016c73be7a66f997f4c"
+     },
+     "xml/adreno/a6xx_descriptors.xml": {
+       "bytes": 8874,
+       "sha256": "6eb6ecd53653a3beb1d09c5855e5550bedc318b410eac870b5a99d8a3c61ce7d"
+     },
+     "xml/adreno/a6xx_enums.xml": {
+-      "bytes": 17237,
+-      "sha256": "08d56c3ee45ebaa151a8adc7adf7c372ecf89ca72fabc09da1d64645c31f06d4"
++      "bytes": 17095,
++      "sha256": "a74d05a36e508263a3195aaca1c96ed6dd4e779472812ed2709026ecf39202cd"
+     },
+     "xml/adreno/a6xx_gmu.xml": {
+-      "bytes": 14766,
+-      "sha256": "9c97dfd68dcc47d8bc959baff0d4ae313ba2802ad2a37a9d4d54fc910dd5cf6a"
++      "bytes": 14906,
++      "sha256": "f13f07aa3c975c1d671c1a7f5ba62ddaaf525aedb7a0e481186cbfffe461f88b"
+     },
+     "xml/adreno/a6xx_perfcntrs.xml": {
+       "bytes": 31055,
+@@ -126,20 +126,20 @@
+       "sha256": "a0e5e561185977d8d0ce95309a5a836345cdbf003e9a31400212d2bb192e04f0"
+     },
+     "xml/adreno/adreno_common.xml": {
+-      "bytes": 17188,
+-      "sha256": "f898e4eee3de5f92d25597f003e5550a24fe50552d25555d6916dcd1b922d6f6"
++      "bytes": 17977,
++      "sha256": "90441aae6cfeb4a904cb3ceadad04b5b75bb5b1f84bb6de36896d60142a4df6d"
+     },
+     "xml/adreno/adreno_control_regs.xml": {
+-      "bytes": 21969,
+-      "sha256": "0b1d0257e81e66c4f1aa7569d2c392289afafd405387104d688aac5b15ec6744"
++      "bytes": 22364,
++      "sha256": "3a823344c642464525d01e37afaa7b1ccd405b20365a59bb012724a562ef62e9"
+     },
+     "xml/adreno/adreno_pipe_regs.xml": {
+       "bytes": 5490,
+       "sha256": "fe117be7f9751eb45accea14753c4340a12d0ba1b122f1c46585a04d997e6628"
+     },
+     "xml/adreno/adreno_pm4.xml": {
+-      "bytes": 94755,
+-      "sha256": "f8137e5d31a3cfce27cba0a8bc269e460067dca9ccb95e620404b7fc752913fb"
++      "bytes": 97246,
++      "sha256": "2a071d5bc2f50b5ef6dff023c100f48787b9dbcf7f7c8873b22b541d0d3b7d9d"
+     },
+     "xml/adreno/ocmem.xml": {
+       "bytes": 1783,
+@@ -154,8 +154,8 @@
+       "sha256": "16e6fda4963d01a6d2fa6c938a26082d6f0afd0988db7f953c9e4dea38739f2f"
+     },
+     "xml/gen_header.py": {
+-      "bytes": 42047,
+-      "sha256": "81763fc03ea0ebf254ab7427af2113dc0c7c0d80dceab61232b6e371463d1f90"
++      "bytes": 42055,
++      "sha256": "c408fefdac46af2cef0e8e7ac4900338b950eef4100527dec4321de7f26955ed"
+     },
+     "xml/rules-fd.xsd": {
+       "bytes": 12463,
+@@ -163,7 +163,7 @@
+     },
+     "generated/freedreno_pm4.h": {
+       "bytes": 3739,
+-      "sha256": "70b5e5f6f1ee45c3bed27d08ad1a798cb2f8662a76b32e47c0907e08aea26258"
++      "sha256": "ac682801b7309f9ef0c7ab8a1a52719f236e171a5a85716c2f4552a326148779"
+     }
+   }
+ }
+diff --git a/manifests/xnu_mesa_audit.json b/manifests/xnu_mesa_audit.json
+index 920a2c6..a2aa38c 100644
+--- a/manifests/xnu_mesa_audit.json
++++ b/manifests/xnu_mesa_audit.json
+@@ -108,8 +108,8 @@
+   "mesa_pin": {
+     "source_pin_file": "scripts/data/adreno-compiler-inputs.json",
+     "repository": "https://gitlab.freedesktop.org/mesa/mesa",
+-    "commit": "85fda3b36405bcaea8bffc64aa4f2651dc90770d",
+-    "tree": "b72ff1eb2138026ed6aba524770899faabf7d7c8",
++    "commit": "becd7d175819317c499b75eaa742529b4fb7a092",
++    "tree": "44ddd01ec0834991954d955b24e98d0b15fa23eb",
+     "vm_source_dirs": [
+       "~/Developer/UniXNU-build/src/UniXNU/.cache/mesa-work",
+       "~/Developer/UniXNU-build/experiments/gpu-golden-capture/work/mesa-work"
+diff --git a/rust/metal-plan/src/lib.rs b/rust/metal-plan/src/lib.rs
+index ecfec31..f8fa369 100644
+--- a/rust/metal-plan/src/lib.rs
++++ b/rust/metal-plan/src/lib.rs
+@@ -456,7 +456,7 @@ mod tests {
+         // PipelineCacheKey rejects missing linked functions (Contract 7)
+         let mut key = PipelineCacheKeyInput {
+             chip_id: ADRENO740_CHIP_ID,
+-            compiler_rev: "mesa-85fda3b36405".into(),
++            compiler_rev: "mesa-becd7d175819".into(),
+             shader_abi: 1,
+             shader_content_hash: [1u8; 32],
+             function_constants_hash: [2u8; 32],
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 12886db..6ce1614 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -10232,7 +10232,7 @@ mod tests {
+         assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+ 
+         // 10-dimension PipelineCacheKey FFI + Contract 7 missing linked function rejection
+-        let rev = b"air-to-nir-mesa-85fda3b3\0";
++        let rev = b"air-to-nir-mesa-becd7d17\0";
+         let sh = [0x11u8; 32];
+         let fc = [0x22u8; 32];
+         let rl = [0x33u8; 32];
+diff --git a/tools/verify_mesa_pin.py b/tools/verify_mesa_pin.py
+index 1ef1faf..6cedec4 100755
+--- a/tools/verify_mesa_pin.py
++++ b/tools/verify_mesa_pin.py
+@@ -10,8 +10,8 @@ import sys
+ from pathlib import Path
+ 
+ MESA_REPO = "https://gitlab.freedesktop.org/mesa/mesa"
+-MESA_COMMIT = "85fda3b36405bcaea8bffc64aa4f2651dc90770d"
+-MESA_TREE = "b72ff1eb2138026ed6aba524770899faabf7d7c8"
++MESA_COMMIT = "becd7d175819317c499b75eaa742529b4fb7a092"
++MESA_TREE = "44ddd01ec0834991954d955b24e98d0b15fa23eb"
+ 
+ GEN_SPECS = [
+     ("adreno/a6xx.xml", "c-defines", "a6xx.xml.h"),
+@@ -96,7 +96,7 @@ def main() -> int:
+         "mesa_repository": MESA_REPO,
+         "mesa_commit": MESA_COMMIT,
+         "mesa_tree": MESA_TREE,
+-        "provenance": "Clean upstream src/freedreno/registers + src/freedreno/common/freedreno_pm4.h from UniXNU adreno-compiler-inputs.json pin",
++        "provenance": "Clean upstream src/freedreno/registers + src/freedreno/common/freedreno_pm4.h from mesa/mesa main becd7d175819317c499b75eaa742529b4fb7a092",
+         "all_headers_bit_exact_reproduced": len(mismatches) == 0,
+         "generated_headers": repro_results,
+         "source_files": extra_files,
+-- 
+2.43.0
+
+
+From 81a4922601005413bb77252861cf86ddfbce99c8 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 15:20:39 +0200
+Subject: [PATCH 2/2] air-to-nir: follow the becd7d17 pin (refreshed Mesa
+ patches, revision strings)
+
+patches/0003 and 0005 apply cleanly to becd7d175819. patches/0004 is refreshed for the new pin: the Mach-O LC_UUID disk-cache hunk is dropped (upstream now identifies the cache by blake3 via disk_cache_get_function_identifier), the open_memstream roundtrip hunk moves to the u_memstream call sites in ir3_shader.c, and the meson with_gfx_compute and CTR_EL0 hunks are kept. All three patches forward-apply cleanly on the pristine pin tree.
+
+nir_split_var_copies was removed upstream; nir_lower_var_copies now splits and lowers var copies, so the frontend call is dropped. Compiler revision strings move from mesa-8f28923772f1 to mesa-becd7d175819 (cache invalidation) in the air cabi, the compiler shim and their tests, and the host tools' default Mesa paths follow.
+
+Host proof: patched Mesa static libs rebuilt from becd7d175819; the 7 air-to-nir sources plus compiler-shim compile 8/8 at -O2/-O3 -Wall -Wextra -Werror against them.
+---
+ cpp/air-to-nir/README.md                      |  8 +--
+ .../include/air_to_nir/compiler_revision.h    |  2 +-
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp        |  6 +--
+ cpp/air-to-nir/src/ir3_pipeline.cpp           |  6 +--
+ cpp/air-to-nir/tests/test_air_v6_unit.cpp     |  4 +-
+ cpp/air-to-nir/tools/check_arm64e_vm.py       |  2 +-
+ cpp/air-to-nir/tools/precompile_corpus.py     |  2 +-
+ cpp/air-to-nir/tools/run_air_tests.py         |  4 +-
+ cpp/compiler-shim/src/compiler_shim.cpp       |  2 +-
+ .../tests/compiler_shim_test.cpp              |  2 +-
+ ...nir-opt-preamble-promote-load-global.patch |  2 +-
+ ...04-darwin-host-freedreno-tools-build.patch | 49 +++++++------------
+ ...diates-stored-by-the-preamble-option.patch |  2 +-
+ 13 files changed, 39 insertions(+), 52 deletions(-)
+
+diff --git a/cpp/air-to-nir/README.md b/cpp/air-to-nir/README.md
+index c80d1b7..0bd1322 100644
+--- a/cpp/air-to-nir/README.md
++++ b/cpp/air-to-nir/README.md
+@@ -4,7 +4,7 @@ Self-contained C++20 compiler frontend and Adreno 740 (`chip_id=0x43050a01`) IR3
+ 
+ ## Hard Architectural Guarantees
+ 
+-- **Zero `metal2vulkan` / `m2v` / Turnip / Vulkan runtime dependency** — links only against Mesa's pinned compiler static archives (`85fda3b36405bcaea8bffc64aa4f2651dc90770d`: `libnir.a`, `libfreedreno_ir3.a`, `libir3encode.a`, `libir3decode.a`, `libisaspec.a`, `libcompiler.a`, `libfreedreno_common.a`, `libmesa_util*.a`, `libblake3.a`) and system `libz`/`libc++`/`libSystem`.
++- **Zero `metal2vulkan` / `m2v` / Turnip / Vulkan runtime dependency** — links only against Mesa's pinned compiler static archives (`becd7d175819317c499b75eaa742529b4fb7a092`: `libnir.a`, `libfreedreno_ir3.a`, `libir3encode.a`, `libir3decode.a`, `libisaspec.a`, `libcompiler.a`, `libfreedreno_common.a`, `libmesa_util*.a`, `libblake3.a`) and system `libz`/`libc++`/`libSystem`.
+ - **Zero `libLLVM` dependency** — macOS VM ships only `x86_64` `libLLVM` (no `arm64e` slice). `bitcode_reader.cpp` implements a self-contained C++20 LLVM Bitstream/Bitcode reader tailored to Apple AIR 2.4–2.9 (`MODULE_CODE_VERSION=2`, `STRTAB_BLOCK=23`, 100% typed pointers `TYPE_CODE_POINTER=8`, FP16 `half`, full metadata graphs).
+ - **Native FP16 Preservation (Milestone 0B)** — preserves IEEE FP16 (`half` → 16-bit NIR SSA, `air.fma.*f16`/`llvm.fmuladd.*f16` → 16-bit `nir_fmad`) so Mesa's A740 `ir3` backend emits hardware `mad.f16` on merged `hr*` half registers with zero FP32 promotion (`mad.f16=16, mad.f32=0` verified via `ir3-disasm -c 43050a01`).
+ - **Contract 7 Honesty** — never silently drops unsupported `air.*` intrinsics, unsupported stages/arguments (e.g. Apple TBDR imageblocks `arg 0 (block)`), missing required function constants, or unresolved external/visible linked functions. Every failure returns a structured `NmAirStatus` code plus explicit `error_detail_utf8`.
+@@ -73,15 +73,15 @@ MTLB / FAT32 (.metallib)
+ 
+ ## Critical Mesa ABI Note (`HAVE_FUNC_ATTRIBUTE_PACKED`)
+ 
+-Mesa `85fda3b36405` release builds of `libnir.a` compile with `-DHAVE_FUNC_ATTRIBUTE_PACKED -DNDEBUG`. Any C/C++ translation unit including `compiler/nir/nir.h` **must** define `HAVE_FUNC_ATTRIBUTE_PACKED=1` before including Mesa headers (enforced in `src/air_to_nir_internal.hpp` via `static_assert(sizeof(nir_instr_type) == 1)`), otherwise `ENUM_PACKED` expands empty and `sizeof(nir_instr_type)` silently mismatches (`4` vs `1`), corrupting NIR structs at runtime.
++Mesa `becd7d175819` release builds of `libnir.a` compile with `-DHAVE_FUNC_ATTRIBUTE_PACKED -DNDEBUG`. Any C/C++ translation unit including `compiler/nir/nir.h` **must** define `HAVE_FUNC_ATTRIBUTE_PACKED=1` before including Mesa headers (enforced in `src/air_to_nir_internal.hpp` via `static_assert(sizeof(nir_instr_type) == 1)`), otherwise `ENUM_PACKED` expands empty and `sizeof(nir_instr_type)` silently mismatches (`4` vs `1`), corrupting NIR structs at runtime.
+ 
+ ## Build & Verification
+ 
+ ### 1. Linux Host (ASan/UBSan + Live `ir3-disasm -c 43050a01` + Atomic Cache Tests)
+ ```bash
+ python3 cpp/air-to-nir/tools/run_air_tests.py \
+-  --mesa-src /tmp/mesa-host-85fda3b36405/src \
+-  --mesa-build /tmp/mesa-host-85fda3b36405/build \
++  --mesa-src /tmp/mesa-host-becd7d175819/src \
++  --mesa-build /tmp/mesa-host-becd7d175819/build \
+   --boundary-metallib <path/to/boundary.metallib> \
+   --suite-metallib <path/to/tier1_suite.metallib> \
+   --stage2-metallib <path/to/stage2_probe.metallib> \
+diff --git a/cpp/air-to-nir/include/air_to_nir/compiler_revision.h b/cpp/air-to-nir/include/air_to_nir/compiler_revision.h
+index dc17e9f..25d5b3c 100644
+--- a/cpp/air-to-nir/include/air_to_nir/compiler_revision.h
++++ b/cpp/air-to-nir/include/air_to_nir/compiler_revision.h
+@@ -17,7 +17,7 @@
+ // NM_AIR_DISABLE_PREAMBLE_CONSTS; each ends with the suffix below. NM_AIR_COMPILER_REVISION is the default one (both
+ // switches unset).
+ #define NM_AIR_ICELAND_REVISION_SUFFIX "+iceland-" NM_ICELAND_BUILD_TAG
+-#define NM_AIR_COMPILER_REVISION_BASE "air-to-nir-v33-a750r3-up66-aliasrt-preimm+mesa-8f28923772f1f1909f2c84eb42feb0889d95392d"
++#define NM_AIR_COMPILER_REVISION_BASE "air-to-nir-v33-a750r3-up66-aliasrt-preimm+mesa-becd7d175819317c499b75eaa742529b4fb7a092"
+ #define NM_AIR_COMPILER_REVISION NM_AIR_COMPILER_REVISION_BASE NM_AIR_ICELAND_REVISION_SUFFIX
+ 
+ #ifdef __cplusplus
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 9d149ce..0e3056c 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -42,11 +42,11 @@ bool preamble_consts_disabled() {
+ // iceland CACHEKEY (patch 0032): each revision ends "+iceland-<build tag>", see air_to_nir/compiler_revision.h
+ constexpr const char *kRevisionAliasRtPre = NM_AIR_COMPILER_REVISION;
+ constexpr const char *kRevisionNoAliasRtPre =
+-    "air-to-nir-v33-a750r3-up66-noaliasrt-preimm+mesa-8f28923772f1f1909f2c84eb42feb0889d95392d" NM_AIR_ICELAND_REVISION_SUFFIX;
++    "air-to-nir-v33-a750r3-up66-noaliasrt-preimm+mesa-becd7d175819317c499b75eaa742529b4fb7a092" NM_AIR_ICELAND_REVISION_SUFFIX;
+ constexpr const char *kRevisionAliasRtNoPre =
+-    "air-to-nir-v33-a750r3-up66-aliasrt-nopreimm+mesa-8f28923772f1f1909f2c84eb42feb0889d95392d" NM_AIR_ICELAND_REVISION_SUFFIX;
++    "air-to-nir-v33-a750r3-up66-aliasrt-nopreimm+mesa-becd7d175819317c499b75eaa742529b4fb7a092" NM_AIR_ICELAND_REVISION_SUFFIX;
+ constexpr const char *kRevisionNoAliasRtNoPre =
+-    "air-to-nir-v33-a750r3-up66-noaliasrt-nopreimm+mesa-8f28923772f1f1909f2c84eb42feb0889d95392d" NM_AIR_ICELAND_REVISION_SUFFIX;
++    "air-to-nir-v33-a750r3-up66-noaliasrt-nopreimm+mesa-becd7d175819317c499b75eaa742529b4fb7a092" NM_AIR_ICELAND_REVISION_SUFFIX;
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index 9e862a5..23d9f95 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -312,7 +312,7 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
+     nir_opt_find_array_copies(nir);
+     nir_opt_copy_prop_vars(nir);
+     nir_opt_dead_write_vars(nir);
+-    nir_split_var_copies(nir);
++    // nir_split_var_copies was removed upstream (mesa/mesa main): nir_lower_var_copies now splits and lowers var copies.
+     nir_lower_var_copies(nir);
+     nir_opt_copy_prop_vars(nir);
+     nir_opt_combine_stores(nir, nir_var_all);
+@@ -370,7 +370,7 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
+             nir_opt_deref(nir);
+             nir_opt_copy_prop_vars(nir);
+             nir_opt_dead_write_vars(nir);
+-            nir_split_var_copies(nir);
++            // nir_split_var_copies was removed upstream (mesa/mesa main): nir_lower_var_copies now splits and lowers var copies.
+             nir_lower_var_copies(nir);
+             nir_opt_combine_stores(nir, nir_var_function_temp);
+             nir_lower_vars_to_ssa(nir);
+@@ -393,7 +393,7 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
+             nir_opt_deref(nir);
+             nir_opt_copy_prop_vars(nir);
+             nir_opt_dead_write_vars(nir);
+-            nir_split_var_copies(nir);
++            // nir_split_var_copies was removed upstream (mesa/mesa main): nir_lower_var_copies now splits and lowers var copies.
+             nir_lower_var_copies(nir);
+             nir_opt_combine_stores(nir, nir_var_function_temp);
+             nir_lower_vars_to_ssa(nir);
+diff --git a/cpp/air-to-nir/tests/test_air_v6_unit.cpp b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+index 3774760..ec62c1a 100644
+--- a/cpp/air-to-nir/tests/test_air_v6_unit.cpp
++++ b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+@@ -1641,8 +1641,8 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
+ 
+     // iceland CACHEKEY: the revision now ends "+iceland-<build tag>" (air_to_nir/compiler_revision.h)
+     if (std::strcmp(nm_air_compiler_revision(), NM_AIR_COMPILER_REVISION) != 0 ||
+-        std::strncmp(nm_air_compiler_revision(), "air-to-nir-v33-a750r3-up66-aliasrt-preimm+mesa-8f28923772f1f1909f2c84eb42feb0889d95392d+iceland-",
+-                     sizeof("air-to-nir-v33-a750r3-up66-aliasrt-preimm+mesa-8f28923772f1f1909f2c84eb42feb0889d95392d+iceland-") - 1) != 0) {
++        std::strncmp(nm_air_compiler_revision(), "air-to-nir-v33-a750r3-up66-aliasrt-preimm+mesa-becd7d175819317c499b75eaa742529b4fb7a092+iceland-",
++                     sizeof("air-to-nir-v33-a750r3-up66-aliasrt-preimm+mesa-becd7d175819317c499b75eaa742529b4fb7a092+iceland-") - 1) != 0) {
+         std::fprintf(stderr, "[FAIL] v10 const-buf expected v33-a750r3-up66 compiler revision for cache invalidation, got '%s'\n",
+                      nm_air_compiler_revision());
+         return false;
+diff --git a/cpp/air-to-nir/tools/check_arm64e_vm.py b/cpp/air-to-nir/tools/check_arm64e_vm.py
+index 55c81bd..9b88c04 100644
+--- a/cpp/air-to-nir/tools/check_arm64e_vm.py
++++ b/cpp/air-to-nir/tools/check_arm64e_vm.py
+@@ -1,7 +1,7 @@
+ #!/usr/bin/env python3
+ # SPDX-License-Identifier: MIT
+ """Cross-compile & archive NativeMetal/cpp/air-to-nir for arm64e-apple-macos27.0 on the macOS VM
+-against Mesa 85fda3b36405 static compiler headers & verify zero m2v/Vulkan/LLVM linkage."""
++against Mesa becd7d175819 static compiler headers & verify zero m2v/Vulkan/LLVM linkage."""
+ import os
+ import subprocess
+ import sys
+diff --git a/cpp/air-to-nir/tools/precompile_corpus.py b/cpp/air-to-nir/tools/precompile_corpus.py
+index 079534b..cb6b7b3 100644
+--- a/cpp/air-to-nir/tools/precompile_corpus.py
++++ b/cpp/air-to-nir/tools/precompile_corpus.py
+@@ -27,7 +27,7 @@ def find_mesa_host(mesa_src, mesa_build):
+     cands = [
+         (os.path.abspath(os.path.join(REPO_ROOT, "..", "UniXNU", ".cache", "mesa-work")),
+          os.path.abspath(os.path.join(REPO_ROOT, "..", "UniXNU", "build", "mesa-tu"))),
+-        ("/tmp/mesa-host-8f28923772f1/src", "/tmp/mesa-host-8f28923772f1/build"),
++        ("/tmp/mesa-host-becd7d175819/src", "/tmp/mesa-host-becd7d175819/build"),
+     ]
+     for cand_src, cand_bld in cands:
+         if os.path.isfile(os.path.join(cand_bld, "src/compiler/nir/libnir.a")):
+diff --git a/cpp/air-to-nir/tools/run_air_tests.py b/cpp/air-to-nir/tools/run_air_tests.py
+index 0546d1b..d2efb6d 100644
+--- a/cpp/air-to-nir/tools/run_air_tests.py
++++ b/cpp/air-to-nir/tools/run_air_tests.py
+@@ -17,8 +17,8 @@ IR3_DISASM = os.path.join(GOLDEN_DIR, "tools", "ir3-disasm")
+ def find_mesa_host(mesa_src, mesa_build):
+     if mesa_src and mesa_build and os.path.isfile(os.path.join(mesa_build, "src/compiler/nir/libnir.a")):
+         return mesa_src, mesa_build
+-    cand_src = "/tmp/mesa-host-8f28923772f1/src"
+-    cand_bld = "/tmp/mesa-host-8f28923772f1/build"
++    cand_src = "/tmp/mesa-host-becd7d175819/src"
++    cand_bld = "/tmp/mesa-host-becd7d175819/build"
+     if os.path.isfile(os.path.join(cand_bld, "src/compiler/nir/libnir.a")):
+         return cand_src, cand_bld
+     return None, None
+diff --git a/cpp/compiler-shim/src/compiler_shim.cpp b/cpp/compiler-shim/src/compiler_shim.cpp
+index 3ac0971..4594e71 100644
+--- a/cpp/compiler-shim/src/compiler_shim.cpp
++++ b/cpp/compiler-shim/src/compiler_shim.cpp
+@@ -70,7 +70,7 @@ static_assert(sizeof(nir_instr_type) == 1,
+ 
+ namespace {
+ 
+-constexpr const char *kCompilerRev = "mesa-8f28923772f1f1909f2c84eb42feb0889d95392d";
++constexpr const char *kCompilerRev = "mesa-becd7d175819317c499b75eaa742529b4fb7a092";
+ 
+ // Self-contained FIPS 180-4 SHA-256 (zero external dependencies).
+ void sha256_compute(const uint8_t *data, size_t len, uint8_t out[32]) {
+diff --git a/cpp/compiler-shim/tests/compiler_shim_test.cpp b/cpp/compiler-shim/tests/compiler_shim_test.cpp
+index 2fee4b0..511d187 100644
+--- a/cpp/compiler-shim/tests/compiler_shim_test.cpp
++++ b/cpp/compiler-shim/tests/compiler_shim_test.cpp
+@@ -31,7 +31,7 @@ void test_context_and_negative_gates() {
+ 
+     assert(nm_compiler_create(NM_ADRENO740_CHIP_ID, &ctx) == NM_COMPILER_OK);
+     assert(ctx != nullptr);
+-    assert(std::strstr(nm_compiler_revision(), "8f28923772f1") != nullptr);
++    assert(std::strstr(nm_compiler_revision(), "becd7d175819") != nullptr);
+ 
+     // 1. Contract 7: Missing linked function MUST error explicitly (never stubbed!)
+     const uint32_t valid_spirv_hdr[5] = {NM_SPIRV_MAGIC, 0x00010500u, 0, 1, 0};
+diff --git a/patches/0003-ir3-nir-opt-preamble-promote-load-global.patch b/patches/0003-ir3-nir-opt-preamble-promote-load-global.patch
+index 0e69076..963b0c1 100644
+--- a/patches/0003-ir3-nir-opt-preamble-promote-load-global.patch
++++ b/patches/0003-ir3-nir-opt-preamble-promote-load-global.patch
+@@ -9,7 +9,7 @@ Refreshed for the mesa-iceland-nm pin: nir_intrinsic_load_global_ir3 no longer e
+ Refreshed for the mesa-iceland-nm pin: nir_intrinsic_load_global_ir3 no longer exists.
+ 
+ Reference: Elden Turnip r32k (turnip-r32k-a830-ir3-and-fp16.patch)
+-Pinned Mesa commit: 8f28923772f1f1909f2c84eb42feb0889d95392d (mesa-iceland-nm)
++Pinned Mesa commit: becd7d175819317c499b75eaa742529b4fb7a092 (mesa/mesa main)
+ ---
+ 
+ diff --git a/src/freedreno/ir3/ir3_nir_opt_preamble.c b/src/freedreno/ir3/ir3_nir_opt_preamble.c
+diff --git a/patches/0004-darwin-host-freedreno-tools-build.patch b/patches/0004-darwin-host-freedreno-tools-build.patch
+index 4d7049b..d40d4e1 100644
+--- a/patches/0004-darwin-host-freedreno-tools-build.patch
++++ b/patches/0004-darwin-host-freedreno-tools-build.patch
+@@ -1,24 +1,24 @@
+ From: Elden NativeMetal Port <elden@local>
+-Subject: [PATCH 4/4] darwin: enable standalone freedreno compiler & decode tools host build
++Subject: [PATCH 4/5] darwin: enable standalone freedreno compiler & decode tools host build
+ 
+ Allows building libfreedreno_ir3.a, libnir.a, ir3-disasm, and cffdump on
+ macOS/Darwin with -Dgallium-drivers= -Dvulkan-drivers= -Dtools=freedreno
+ (zero Vulkan/OpenGL/Turnip runtime built) and fixes Darwin-specific
+-Mach-O LC_UUID, CTR_EL0, and open_memstream roundtrip portability.
++CTR_EL0 and open_memstream roundtrip portability.
+ 
+-Refreshed for the mesa-iceland-nm pin (ir3_disk_cache.c is now ir3_disk_cache.cpp);
+-the refreshed Darwin hunks are not compiled on Linux hosts.
++Refreshed for the mesa/mesa main pin becd7d175819317c499b75eaa742529b4fb7a092: upstream now identifies the
++disk cache by blake3 (disk_cache_get_function_identifier), so the old
++Mach-O LC_UUID build-id assert hunk is dropped as obsolete; the
++open_memstream roundtrip hunk is refreshed to the u_memstream call sites.
++The refreshed Darwin hunks are not compiled on Linux hosts.
+ 
+-Refreshed for the mesa-iceland-nm pin (ir3_disk_cache.c is now ir3_disk_cache.cpp);
+-the refreshed Darwin hunks are not compiled on Linux hosts.
+-
+-Pinned Mesa commit: 8f28923772f1f1909f2c84eb42feb0889d95392d (mesa-iceland-nm)
++Pinned Mesa commit: becd7d175819317c499b75eaa742529b4fb7a092 (mesa/mesa main)
+ ---
+ 
+ diff --git a/meson.build b/meson.build
+ --- a/meson.build
+ +++ b/meson.build
+-@@ -1060,6 +1060,7 @@ if with_gallium_rusticl or with_microsof
++@@ -1085,6 +1085,7 @@
+  endif
+  
+  with_gfx_compute = [
+@@ -26,34 +26,20 @@ diff --git a/meson.build b/meson.build
+    with_any_opengl,
+    with_any_vk,
+    with_clc,
+-diff --git a/src/freedreno/ir3/ir3_disk_cache.cpp b/src/freedreno/ir3/ir3_disk_cache.cpp
+---- a/src/freedreno/ir3/ir3_disk_cache.cpp
+-+++ b/src/freedreno/ir3/ir3_disk_cache.cpp
+-@@ -38,7 +38,8 @@ ir3_disk_cache_init(struct ir3_compiler
+-    const struct build_id_note *note =
+-       build_id_find_nhdr_for_addr((const void *)ir3_disk_cache_init);
+-    unsigned build_id_len = build_id_length(note);
+--   assert(note && build_id_len == BUILD_ID_EXPECTED_HASH_LENGTH); /* sha1 */
+-+   /* Mach-O identifies a build with its 16-byte LC_UUID; ELF uses SHA-1. */
+-+   assert(note && build_id_len == (DETECT_OS_APPLE ? 16 : BUILD_ID_EXPECTED_HASH_LENGTH));
+- 
+-    const uint8_t *id_sha1 = build_id_data(note);
+-    assert(id_sha1);
+ diff --git a/src/freedreno/ir3/ir3_shader.c b/src/freedreno/ir3/ir3_shader.c
+ --- a/src/freedreno/ir3/ir3_shader.c
+ +++ b/src/freedreno/ir3/ir3_shader.c
+-@@ -414,17 +414,27 @@ create_roundtrip_variant(struct ir3_shad
+-    char *disasm_data = NULL;
+-    size_t disasm_size = 0;
+-    FILE *disasm_stream = open_memstream(&disasm_data, &disasm_size);
+-+   if (!disasm_stream)
+-+      goto fail;
++@@ -422,16 +422,26 @@
++       goto fail;
++    FILE *disasm_stream = u_memstream_get(&mem);
+     ir3_shader_disasm(v, v->bin, disasm_stream);
+ -   fflush(disasm_stream);
+-+   if (fclose(disasm_stream)) {
+++   if (fflush(disasm_stream)) {
+++      u_memstream_close(&mem);
+ +      free(disasm_data);
+ +      goto fail;
+ +   }
+++   u_memstream_close(&mem);
+  
+     struct ir3_kernel_info info;
+     memset(&info, 0, sizeof(info));
+@@ -61,6 +47,8 @@ diff --git a/src/freedreno/ir3/ir3_shader.c b/src/freedreno/ir3/ir3_shader.c
+  
+ -   fseek(disasm_stream, 0, SEEK_SET);
+ -   rt_v->ir = ir3_parse(rt_v, &info, disasm_stream);
++-
++-   u_memstream_close(&mem);
+ +   /* open_memstream is a write stream; read the completed bytes separately. */
+ +   FILE *input = fmemopen(disasm_data, disasm_size, "r");
+ +   if (!input) {
+@@ -68,8 +56,7 @@ diff --git a/src/freedreno/ir3/ir3_shader.c b/src/freedreno/ir3/ir3_shader.c
+ +      goto fail;
+ +   }
+ +   rt_v->ir = ir3_parse(rt_v, &info, input);
+- 
+--   fclose(disasm_stream);
+++
+ +   fclose(input);
+     free(disasm_data);
+  
+diff --git a/patches/0005-ir3-immediates-stored-by-the-preamble-option.patch b/patches/0005-ir3-immediates-stored-by-the-preamble-option.patch
+index 694509f..4f42dd9 100644
+--- a/patches/0005-ir3-immediates-stored-by-the-preamble-option.patch
++++ b/patches/0005-ir3-immediates-stored-by-the-preamble-option.patch
+@@ -12,7 +12,7 @@ Same direction as filipnavara/UniXNU asteroids-resync 4b41aac01a (gen >= 8
+ runs ir3_imm_const_to_preamble; Mesa ir3_preamble.c, MIT), written here as an
+ opt-in compiler option so other drivers and chips are unchanged.
+ 
+-Pinned Mesa commit: 8f28923772f1f1909f2c84eb42feb0889d95392d (mesa-iceland-nm)
++Pinned Mesa commit: becd7d175819317c499b75eaa742529b4fb7a092 (mesa/mesa main)
+ ---
+ 
+ diff --git a/src/freedreno/ir3/ir3_compiler.h b/src/freedreno/ir3/ir3_compiler.h
+-- 
+2.43.0
+

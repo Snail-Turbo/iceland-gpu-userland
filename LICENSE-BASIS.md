@@ -6,9 +6,9 @@ job of `.github/workflows/nm.yml` may be published here. Attribution and the MIT
 ## Why patch series and not vendored trees
 
 The job fetches UniXNU/NativeMetal at its public commit `e6fc48081f8ccf01c17d11fe4aabb98128549158` and applies
-`patches/nativemetal-nm/0001-0056` (no 0013 and 0023, see below) with `git am`, and it fetches Mesa at the public commit
-`64d51cb791a6b34f1eea277bf64fda9483cee065` (branch `staging/26.3`) and applies `patches/mesa-iceland-nm/0001-0103`
-with `git am`, as this repository already does for Mesa and AdrenoMetal in its other workflows (fixed public commits
+`patches/nativemetal-nm/0001-0059` (no 0013 and 0023, see below) with `git am`, and it fetches Mesa at the public commit
+`becd7d175819317c499b75eaa742529b4fb7a092` (branch `main`, since patch 0059; before, `staging/26.3` plus
+`patches/mesa-iceland-nm/0001-0103` with `git am`), as this repository already does for Mesa and AdrenoMetal in its other workflows (fixed public commits
 plus patches). This repository therefore carries only the changes, not the 194 upstream NativeMetal files or the Mesa
 tree, and none of the upstream NativeMetal files that have no licence marking, with the one class of exception named
 under "Mesa register files" below.
@@ -37,6 +37,9 @@ sheng / Jelly10086), all MIT. The series is re-made on it, every patch number ke
 | 0054 | new, ours: gen8 turns on six of the A840's own features, each a switch read once (on by default on gen8, `=0` off; A7XX unchanged): NM_A840_D24S8, NM_A840_ASTC, NM_A840_ETC2, NM_A840_XR10 (BGR10_XR only), NM_A840_A2D_COPY, NM_A840_UBWC_DEPTH / NM_A840_UBWC_TEX; methods from Mesa Turnip (MIT) in the pinned mesa-iceland-nm tree (fd6_format_table.c, tu_image.cc, tu_clear_blit.cc, tu_cmd_buffer.cc); schema, Rust, C++ pm4 and `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` (SPDX MIT) |
 | 0055 | new, ours: gen8 offers 8x MSAA behind NM_A840_MSAA8 (on by default on gen8, `=0` off; A7XX unchanged): sample-count answer, creation gates for <=64 bpp, UBWC / TILED_6_3 layouts, MSAA_EIGHT, sysmem resolve, GMEM planner; methods from Mesa Turnip (MIT) in the pinned mesa-iceland-nm tree (tu_formats.cc, fd6_layout.c); C++ pm4, Rust metal-plan and `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` (SPDX MIT) |
 | 0056 | new, ours: gen8 answers YUV behind NM_A840_YUV (the live IOSurface biplanar 420F/420V/P010 path; extended answer follows that mapped set), the raised working set behind NM_A840_WORKINGSET (phys/2 capped at the kernel's 4 GiB per-connection VA window) and custom border colours behind NM_A840_BORDER (TPL1 table slots, BCOLOR packer, entry packer and BASE register emission; methods from Mesa Turnip (MIT) in the pinned mesa-iceland-nm tree: tu_sampler.cc, tu_util.h, tu_cmd_buffer.cc), plus the deferred encoder's LOD clamps routed through the sampler LOD helper; clamp-to-half-border stays NO (no such tex-clamp value); C++ pm4, Rust FFI, `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` and its runtime test (SPDX MIT) |
+| 0057 | new, ours: scheduled present defaults on for single-ring chips (A840 and A750) behind `NATIVE_METAL_SCHEDULED_PRESENT` (unset = chip default, `=0` off, `=1` on; the CPU_SYNC / POST_COMPLETE force-offs still win), adapted from the scheduled-present hunk of upstream PR #71 (MIT, open at the time); `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm`, `cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h` and its runtime test (SPDX MIT) |
+| 0058 | new, ours: gen8 hardware VSC binning behind `NM_A840_VSC` (`=0` restores the pre-0058 stream exactly): binning-pass begin/end templated on chip with the A8XX register values from Mesa Turnip in the pinned tree at the time (MIT; `tu6_emit_bin_size` / `update_vsc_pipe`), the OQ-VSC method adapted from upstream PR #71 (MIT, gen8-only: visibility-result skip in the binning IB, OQ gate dropped on gen8), `USE_VISIBILITY` on gen8 draws behind the same override shape A7XX uses; `cpp/pm4-a740/src/emitter.cpp`, `gmem_a740.cpp`, `sysmem_3d.cpp` and `cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp` (SPDX MIT) |
+| 0059 | new, ours: the Mesa pin moves from the mesa-iceland-nm tree to Mesa `main` at `becd7d175819` (27.0-devel), which contains the merged gen8/ir3 fixes the series carried (!46598, !47203, !47044, !46978; !47215 open at pin time, not included); vendored register files regenerated, NativeMetal's Mesa patches 0003-0005 refreshed for the new base, compiler revision strings updated; Mesa code MIT (see "Mesa" below) |
 | 0031 (8 Dec fix) | the boot-word reader also serves upstream's new MSL library cache (078fad7), so it is built wherever that cache is (AIR compiler or host test) |
 
 ## The series from 6 to 7 Dec 2026 (rebase onto NativeMetal f884d7e, Mesa pin mesa-iceland-nm)
@@ -149,7 +152,15 @@ executors. That patch was withdrawn the same day (see ChangeWord below).
 
 ## Mesa
 
-- Base: Mesa `staging/26.3` at `64d51cb791a6` (26.3.1), fetched from the mirror `pins/inputs.json` names
+- Since 9 Dec 2026 (patch 0059): base is Mesa `main` at `becd7d175819317c499b75eaa742529b4fb7a092`
+  (27.0-devel), tree `44ddd01ec0834991954d955b24e98d0b15fa23eb`, fetched from the mirror `pins/inputs.json`
+  names (`mesa_nm`, `series_patches: 0`). This base contains the merged gen8/ir3 fixes (!46598, !47203,
+  !47044, !46978; !47215 was still open at pin time and is not included), so the `nm` job applies **no**
+  `patches/mesa-iceland-nm` series (the 103‑patch series below is retained in this repository, unapplied by
+  this job) and then applies NativeMetal's own Mesa patches (`patches/0003-0005` in the NativeMetal tree,
+  refreshed for this base in 0059; patch 0014's `safe_constlen` trim is complementary to !47044, unchanged).
+  The rest of this section describes the retained pre‑0059 series and its credits.
+- Before 0059: base was Mesa `staging/26.3` at `64d51cb791a6` (26.3.1), fetched from the mirror `pins/inputs.json` names
   (`mesa_nm`). Mesa's freedreno, ir3, NIR and Turnip code is MIT.
 - `patches/mesa-iceland-nm/0001-0103`: 100 changes taken from Mesa's main branch and merge requests (the gen8 series
   the same hardware's Linux Mesa build carries, and newer gen8 / ir3 / Turnip fixes); each patch message names its

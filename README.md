@@ -122,8 +122,8 @@ one macOS minute; a changed pin or patch rebuilds Mesa and the translator on Lin
 
 One macOS job, `nm`, separate from the workflows above: UniXNU/NativeMetal at a fixed public commit (`e6fc480`) plus
 `patches/nativemetal-nm` (Elden's MIT A830 gen8 delta and our A840 work), Mesa's compiler libraries from Mesa's
-`staging/26.3` at a fixed public commit plus `patches/mesa-iceland-nm` (`pins/inputs.json` `mesa_nm`; the series is
-checked by SHA-256 and the patched tree by its Git tree id; cached by tree, patches, options and Xcode; the other
+`main` at a fixed public commit (`becd7d17`, 27.0-devel, since patch 0059; no series applied, the patched tree is
+checked by its Git tree id; cached by tree, patches, options and Xcode; the other
 workflows keep their own Mesa pin), and the arm64e `NMAdrenoMetal.bundle` for
 macOS 27.0. Patch 0056 adds the gen8 YUV answers, the raised working-set cap and custom border colours, each behind
 its own `NM_A840_*` switch (on by default on gen8, `=0` off; A7XX unchanged). Checks: UniXNU's PAC rewrite leaves 0 x30, the image has no Vulkan / Turnip / LLVM library or symbol,
