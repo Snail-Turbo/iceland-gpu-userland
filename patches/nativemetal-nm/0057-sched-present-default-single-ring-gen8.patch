@@ -1,0 +1,243 @@
+From bb94ccf48b9d72865b6c66acb478ff3753b44940 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 15:03:07 +0200
+Subject: [PATCH] objc/pm4: single-ring chips present at schedule time by
+ default (iceland SCHED)
+
+Scheduled-time CAMetalDrawable presentation (the v79 path in
+_executeCommitOnSubmitQueue) was opt-in on every chip
+(NATIVE_METAL_SCHEDULED_PRESENT=1). Adapted from upstream NativeMetal
+PR #71 (MIT, still open 9 Dec 2026 on base e6fc480, commit 3298298),
+which turns it on by default for single-ring A750 only: ours extends
+that chip default to the A840, whose iceland kernel likewise runs one
+FIFO CP ring (AGXAccelerator.cpp), so WindowServer's composite is
+enqueued strictly after the client job on the same ring. The A740
+keeps the post-completion default: its 2-ring preemption can let
+WindowServer sample an uncompleted client drawable (the obs5 DUPs
+the R5 comment cites). A830 is deliberately not listed (no evidence
+its kernel is single-ring); it keeps post-completion unless forced.
+
+Env override, read once per process in the NM_A840_* pattern and
+keeping PR #71's precedence: NATIVE_METAL_SCHEDULED_PRESENT=1 forces
+scheduled present on any chip, =0 forces post-completion on any chip,
+and NATIVE_METAL_PRESENT_CPU_SYNC=1 or
+NATIVE_METAL_POST_COMPLETE_PRESENT=1 force post-completion and beat
+=1. With no forcing variable the chip default decides
+(nm_chip_defaults_to_scheduled_present in descriptors_a8xx.h, next to
+nm_chip_is_gen8); unknown chip 0 stays post-completion. The
+dispatch_once at the commit site is replaced by the shared helper;
+the shadowed/needSyncRetire exclusion and the present-mode
+(present / atTime / afterMinimumDuration) handling are unchanged.
+
+Host tests (Linux): pm4-a8xx hosttests 103 PASS on base 95a61eb and
+on this tree (the new chip-default CHECK runs inside desc-route
+section 1); all 18 example streams byte-identical on both chips
+(desc.rd + 8 A740 + 9 A840 routes). Syntax-only -fno-exceptions
+-Werror clean on the touched C++ TUs; guardscan bundle/host 0
+suspicious, host externs 41/41 (new
+nm_v2_host_test_scheduled_present_enabled). The ObjC runtime test
+gains test_sched_scheduled_present_defaults: mock-chip expectation
+(A840 mock on, A740 mock off, env forcing either way) plus the full
+chip table through the accessor, A750 included by chip id (the mock
+transport has no A750 device). The .mm itself is not compiled on
+Linux; PR #71's logic was re-checked against the extracted helper
+text on the host (env matrix: unset 0/1/1/0/0 per chip below).
+---
+ .../include/pm4_a8xx/descriptors_a8xx.h       | 11 ++++
+ cpp/pm4-a8xx/tests/a8xx_desc_route_test.cpp   |  6 +++
+ .../NativeAdrenoMetalV2.mm                    | 53 ++++++++++++++-----
+ .../tests/nmv2_objc_runtime_test.mm           | 40 ++++++++++++++
+ 4 files changed, 97 insertions(+), 13 deletions(-)
+
+diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h b/cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h
+index 1827145..1214462 100644
+--- a/cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h
++++ b/cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h
+@@ -31,6 +31,17 @@ static inline int nm_chip_is_gen8(uint32_t chip_id) {
+            chip_id == NM_ADRENO840_CHIP_ID;
+ }
+ 
++/* Chips whose kernel runs a single FIFO CP ring and therefore default to scheduled-time
++ * CAMetalDrawable presentation (the front end combines this with the NATIVE_METAL_SCHEDULED_PRESENT
++ * env override; see NativeAdrenoMetalV2.mm): A750 (upstream NativeMetal PR #71, MIT, open; its
++ * sheng kernel is single-ring) and A840 (our iceland kernel: one ring, AGXAccelerator.cpp).
++ * A740 keeps the post-completion default (its 2-ring preemption can let WindowServer sample an
++ * uncompleted client drawable). A830 is deliberately NOT listed: no evidence here that its kernel
++ * is single-ring, so it stays post-completion unless the env forces scheduled present on. */
++static inline int nm_chip_defaults_to_scheduled_present(uint32_t chip_id) {
++    return chip_id == NM_ADRENO750_CHIP_ID || chip_id == NM_ADRENO840_CHIP_ID;
++}
++
+ /* Re-encode a 64-byte A6XX/A7XX texture descriptor (as packed by nm_a740_pack_texture_descriptor*) in the
+  * A8XX layout. `buffer_va` is the exact element VA of an A6XX_TEX_BUFFER descriptor (A8XX addresses it
+  * directly instead of a 64-byte base + STARTOFFSETTEXELS); ignored for other types. */
+diff --git a/cpp/pm4-a8xx/tests/a8xx_desc_route_test.cpp b/cpp/pm4-a8xx/tests/a8xx_desc_route_test.cpp
+index f6fb9f3..f5f8ea1 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_desc_route_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_desc_route_test.cpp
+@@ -148,6 +148,12 @@ int main(int argc, char **argv) {
+         CHECK(nm_chip_is_gen8(NM_ADRENO840_CHIP_ID) && nm_chip_is_gen8(NM_ADRENO830_CHIP_ID) &&
+               nm_chip_is_gen8(NM_ADRENO830_CHIP_ID_KGSL) && !nm_chip_is_gen8(0x44050a21u) &&
+               !nm_chip_is_gen8(0x44050a01u), "gen8 id set");
++        // iceland SCHED (0057, from upstream PR #71, MIT): single-ring defaults only.
++        CHECK(nm_chip_defaults_to_scheduled_present(NM_ADRENO750_CHIP_ID) &&
++              nm_chip_defaults_to_scheduled_present(NM_ADRENO840_CHIP_ID) &&
++              !nm_chip_defaults_to_scheduled_present(NM_ADRENO740_CHIP_ID) &&
++              !nm_chip_defaults_to_scheduled_present(NM_ADRENO830_CHIP_ID) &&
++              !nm_chip_defaults_to_scheduled_present(0u), "scheduled-present chip defaults");
+     }
+ 
+     // ---- 2. A8XX textures: translated A740 descriptor vs the pm4-a830 packer ----
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index cc27834..d480282 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -980,6 +980,36 @@ static inline BOOL nm_v2_volatile_backing_purge_enabled(uint32_t chip_id) {
+     return (nm_chip_is_gen8(chip_id) != 0) ? YES : NO;
+ }
+ 
++// iceland SCHED (0057): scheduled-time CAMetalDrawable presentation, adapted from upstream
++// NativeMetal PR #71 (MIT, open 9 Dec 2026 on base e6fc480, commit 3298298: "scheduled present
++// default ON for single-ring A750 only"). Ours extends PR #71's chip default from A750 to the
++// other single-ring chip here, the A840 (our iceland kernel runs one FIFO ring, like PR #71's
++// A750 kernel; the A740's 2-ring preemption is why it keeps the post-completion default).
++// The env side keeps PR #71's logic and the read-once pattern of the NM_A840_* switches above
++// (one cached value per process, -1 = unset): NATIVE_METAL_SCHEDULED_PRESENT=1 forces scheduled
++// present on any chip and =0 forces post-completion on any chip; NATIVE_METAL_PRESENT_CPU_SYNC=1
++// or NATIVE_METAL_POST_COMPLETE_PRESENT=1 force post-completion and beat =1, exactly as PR #71.
++// With no forcing variable the chip default decides (nm_chip_defaults_to_scheduled_present).
++static inline int nm_v2_scheduled_present_override_env(void) {
++    static const int sEnv = []() {
++        const char *optIn = getenv("NATIVE_METAL_SCHEDULED_PRESENT");
++        const char *forceSync = getenv("NATIVE_METAL_PRESENT_CPU_SYNC");
++        const char *forcePost = getenv("NATIVE_METAL_POST_COMPLETE_PRESENT");
++        if ((forceSync && forceSync[0] == '1') || (forcePost && forcePost[0] == '1') ||
++            (optIn && optIn[0] == '0')) {
++            return 0;
++        }
++        if (optIn && optIn[0] == '1') return 1;
++        return -1;
++    }();
++    return sEnv;
++}
++static inline BOOL nm_v2_scheduled_present_enabled(uint32_t chip_id) {
++    const int e = nm_v2_scheduled_present_override_env();
++    if (e >= 0) return e ? YES : NO;
++    return (nm_chip_defaults_to_scheduled_present(chip_id) != 0) ? YES : NO;
++}
++
+ // iceland A840 feature switches (Batch 1): each feature is ON by default only on gen8
+ // (A830/A840, nm_chip_is_gen8) and =0 turns it off; on A7XX every feature stays off exactly
+ // as before, whatever the variable says. Each variable is read once per process (-1 = unset),
+@@ -22232,19 +22262,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     // waits on native_adreno_fences before latching.
+     // R5: Default to post-GPU-completion presentation (matching m2v) so high-priority 2-ring
+     // preemption never lets WindowServer sample an uncompleted client drawable (eliminates
+-    // obs5_blur_chain_3k_bordered 42.6% DUPs). Opt-in via NATIVE_METAL_SCHEDULED_PRESENT=1.
+-    static BOOL sScheduledPresentEnabled = NO;
+-    static dispatch_once_t sSchedPresentOnce;
+-    dispatch_once(&sSchedPresentOnce, ^{
+-        const char *optIn = getenv("NATIVE_METAL_SCHEDULED_PRESENT");
+-        const char *forceSync = getenv("NATIVE_METAL_PRESENT_CPU_SYNC");
+-        const char *forcePost = getenv("NATIVE_METAL_POST_COMPLETE_PRESENT");
+-        if (optIn && optIn[0] == '1' &&
+-            !(forceSync && forceSync[0] == '1') &&
+-            !(forcePost && forcePost[0] == '1')) {
+-            sScheduledPresentEnabled = YES;
+-        }
+-    });
++    // obs5_blur_chain_3k_bordered 42.6% DUPs). iceland SCHED (0057, from upstream PR #71, MIT):
++    // single-ring chips (A750, A840) default to scheduled-time presentation instead; the env
++    // override above (NATIVE_METAL_SCHEDULED_PRESENT=0|1, plus the two force-post-completion
++    // variables) still wins on every chip. Read once per process (nm_v2_scheduled_present_enabled).
++    const BOOL sScheduledPresentEnabled =
++        nm_v2_scheduled_present_enabled(st ? st->_devInfo.chip_id : 0u);
+     if (tailCommitOk && !needSyncRetire && hasAnyPresent && sScheduledPresentEnabled &&
+         st && st->_presentQueue &&
+         st->_pendingDeferredPresents.load(std::memory_order_acquire) == 0u) {
+@@ -38255,6 +38278,10 @@ extern "C" void nm_v2_host_test_signal_fifo_stats(uint64_t *outRouted, uint64_t
+     if (outDirect) *outDirect = g_nmv2SignalFifoDirect.load(std::memory_order_relaxed);
+     if (outOn) *outOn = nm_v2_signal_fifo_enabled() ? YES : NO;
+ }
++// iceland SCHED (0057): scheduled-present decision for a chip id, env override included.
++extern "C" BOOL nm_v2_host_test_scheduled_present_enabled(uint32_t chip_id) {
++    return nm_v2_scheduled_present_enabled(chip_id);
++}
+ #endif
+ 
+ #pragma clang diagnostic pop
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 3f67e80..b5e3333 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -92,6 +92,25 @@ static bool nmv2_workingset_raised(void) {
+     if (e != nullptr && e[0] == '0') return false;
+     return nmv2_mock_is_a840();
+ }
++// iceland SCHED (0057, from upstream PR #71, MIT): scheduled-present default. Env first
++// (NATIVE_METAL_PRESENT_CPU_SYNC=1 / NATIVE_METAL_POST_COMPLETE_PRESENT=1 /
++// NATIVE_METAL_SCHEDULED_PRESENT=0 force off; =1 forces on, on every chip); with no forcing
++// variable the single-ring chips default on: A750 (0x43051401, PR #71) and A840 (0x44050a31,
++// the A840 mock); A740 (0x43050a01, 2-ring) and everything else keep post-completion.
++static bool nmv2_sched_present_expected_for(uint32_t chip_id) {
++    const char *o = getenv("NATIVE_METAL_SCHEDULED_PRESENT");
++    const char *fs = getenv("NATIVE_METAL_PRESENT_CPU_SYNC");
++    const char *fp = getenv("NATIVE_METAL_POST_COMPLETE_PRESENT");
++    if ((fs != nullptr && fs[0] == '1') || (fp != nullptr && fp[0] == '1') ||
++        (o != nullptr && o[0] == '0')) {
++        return false;
++    }
++    if (o != nullptr && o[0] == '1') return true;
++    return chip_id == 0x43051401u || chip_id == 0x44050a31u;
++}
++static bool nmv2_sched_present_expected(void) {
++    return nmv2_sched_present_expected_for(nmv2_mock_is_a840() ? 0x44050a31u : 0x43050a01u);
++}
+ static const char *nmv2_expected_product_name(void) {
+     return nmv2_mock_is_a840() ? "Qualcomm Adreno 840" : "Qualcomm Adreno 740";
+ }
+@@ -141,6 +160,7 @@ extern "C" void nm_v2_host_test_rb_drain_stats(uint64_t *outBarriers, uint64_t *
+ extern "C" void nm_v2_host_test_seal_writes_stats(uint64_t *outSeals, uint64_t *outUboWaits, uint64_t *outRsCommit,
+                                                   BOOL *outOn);
+ extern "C" void nm_v2_host_test_signal_fifo_stats(uint64_t *outRouted, uint64_t *outDirect, BOOL *outOn);
++extern "C" BOOL nm_v2_host_test_scheduled_present_enabled(uint32_t chip_id);
+ extern "C" NSArray<NSString *> *nm_v2_host_test_collect_linked_function_names(MTLLinkedFunctions *lf,
+                                                                              uint32_t *outMissing,
+                                                                              uint64_t *outHashXor);
+@@ -3675,6 +3695,25 @@ static void test_a7w_mid_cb_signal_fifo(id<MTLDevice>) {
+            __atomic_load_n(&handlerSawSignal, __ATOMIC_RELAXED));
+ }
+ 
++// iceland SCHED (0057, from upstream PR #71, MIT): the scheduled-present decision. The host
++// mock is an A840 (NM_V2_MOCK_DEVICE=a840) or the upstream A740, so the mock chip follows
++// nmv2_sched_present_expected(); the A750 row is checked through the same accessor with its
++// chip id (the mock transport has no A750 device). A740 expectations are the pre-0057 ones:
++// off unless the env forces on.
++static void test_sched_scheduled_present_defaults(id<MTLDevice>) {
++    const uint32_t chips[] = {0x43050a01u, 0x43051401u, 0x44050a31u, 0x44050000u, 0u};
++    for (size_t i = 0; i < sizeof(chips) / sizeof(chips[0]); ++i) {
++        const BOOL got = nm_v2_host_test_scheduled_present_enabled(chips[i]);
++        assert((got == YES) == nmv2_sched_present_expected_for(chips[i]));
++    }
++    const uint32_t mockChip = nmv2_mock_is_a840() ? 0x44050a31u : 0x43050a01u;
++    assert((nm_v2_host_test_scheduled_present_enabled(mockChip) == YES) == nmv2_sched_present_expected());
++    printf("PASS: test_sched_scheduled_present_defaults (%s mock: A740 %d A750 %d A840 %d A830 %d unknown %d)\n",
++           nmv2_mock_is_a840() ? "A840" : "A740", nmv2_sched_present_expected_for(chips[0]) ? 1 : 0,
++           nmv2_sched_present_expected_for(chips[1]) ? 1 : 0, nmv2_sched_present_expected_for(chips[2]) ? 1 : 0,
++           nmv2_sched_present_expected_for(chips[3]) ? 1 : 0, nmv2_sched_present_expected_for(chips[4]) ? 1 : 0);
++}
++
+ #if !defined(NM_V2_NO_AIR_COMPILER)
+ static void test_r9_air_compiler_idle_teardown(void) {
+     const char *origEnv = getenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS");
+@@ -5145,6 +5184,7 @@ int main() {
+         NMV2_RUN_TEST(test_nmx_rb_drain_counts_render_barriers, dev);
+         NMV2_RUN_TEST(test_nmx_seal_writes_before_render_pass, dev);
+         NMV2_RUN_TEST(test_a7w_mid_cb_signal_fifo, dev);
++        NMV2_RUN_TEST(test_sched_scheduled_present_defaults, dev);
+ #if !defined(NM_V2_NO_AIR_COMPILER)
+         NMV2_RUN_TEST(test_r9_air_compiler_idle_teardown);
+ #endif
+-- 
+2.43.0
+
