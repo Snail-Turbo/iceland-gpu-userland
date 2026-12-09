@@ -1,0 +1,455 @@
+From 26097376568b1fd78cdb0b7d6cf37a65937e2bfd Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 15:11:23 +0200
+Subject: [PATCH] pm4: HW VSC binning on the A840, behind NM_A840_VSC (iceland
+ NM-UP9)
+
+Gen8 only; A7XX behaves as before. NM_A840_VSC is read once, on by default on gen8, =0 off (the 95a61eb gen8 stream exactly):
+- Templated binning begin/end on NM_PM4_CHIP (Mesa Turnip tu6_emit_bin_size/update_vsc_pipe/tu_emit_vsc shapes in the pin): GRAS_SC_BIN_CNTL (A8XX 0x8231), RB_CNTL, RB_RESOLVE_CNTL_3, GRAS_SC/GRAS_A2D window scissors, VPC_SO_OVERRIDE (A8XX 0x9305), VSC_BIN_SIZE (A8XX binh encoding), plus emit_a8xx_bin_size (gen8 CRB13, no-op on A7XX) in the binning begin. Chip-invariant packets (pseudo-reg bases, marker, pipe table/strides, VSC_UNKNOWN_0D08 zero) unchanged.
+- Tile begin takes the 5-dword CP_SET_BIN_DATA5_OFFSET ABS_MASK form on gen8 via is_a7xx_gen3_or_gen8 (A840 inherits a7xx_gen3 has_abs_bin_mask); A740 stays 4-dword, A750 unchanged.
+- Gen8 draws take USE_VISIBILITY (A7XX form; culling stays gated by CP_SET_VISIBILITY_OVERRIDE, cleared only by a VSC tile begin). The existing 8 MiB VSC BO (Rust, chip-independent) is now wired on gen8 through vsc_bo_ready.
+- PR #71 OQ-VSC method, gen8 only: skip NM_CMD_SET_VISIBILITY_RESULT in the binning IB and let OQ passes bin (A7XX keeps its HEAD gate). PR #71's LRZ-in-binning part is not taken (not required for VSC correctness; binning keeps LRZ_FEEDBACK_NONE). Sysmem-first (0041/0045) and concurrent binning are untouched.
+
+Host proof: 103/103 host tests both trees; all 8 A7XX example streams byte-identical to 95a61eb, all 9 gen8 streams byte-identical with NM_A840_VSC=0; new vsc-on/vsc-off perf cases pass (A840 3392x2400: one binning pass, 3 tiles, USE_VISIBILITY draws; off: none). cffdump decodes the A8XX binning registers by name. protect-check against the i78 kernel table: 0 protected writes/reads on the gen8 VSC stream (its walker leaves CP_SET_BIN_DATA5_OFFSET unclassified). Cargo: plan 45, ffi 37 with the known upstream skips.
+---
+ cpp/pm4-a740/src/emitter.cpp                |  26 +++-
+ cpp/pm4-a740/src/gmem_a740.cpp              |  42 ++++--
+ cpp/pm4-a740/src/sysmem_3d.cpp              |  23 ++-
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp | 154 +++++++++++++++++++-
+ 4 files changed, 220 insertions(+), 25 deletions(-)
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 3aa6db8..9ad0fab 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -230,6 +230,17 @@ bool hw_vsc_disabled() {
+     return disabled;
+ }
+ 
++// NM_A840_VSC (read once): gen8 HW VSC binning is on by default; =0 restores the 95a61eb gen8
++// behaviour exactly (no vsc_bo_ready, draws IGNORE_VISIBILITY). A7XX never reads it (the A7XX
++// conditions below keep their HEAD form). Same parse as NM_A840_A2D_COPY.
++bool a840_vsc_enabled() {
++    static const bool enabled = []() {
++        const char *env = std::getenv("NM_A840_VSC");
++        return !(env && env[0] == '0');
++    }();
++    return enabled;
++}
++
+ bool vsc_gmem_tiled_1x_enabled() {
+     static const bool enabled = []() {
+         const char *env = std::getenv("NATIVE_METAL_VSC_GMEM_TILED_1X");
+@@ -1652,6 +1663,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             }
+             case NM_CMD_SET_VISIBILITY_RESULT: {
+                 if (!dst_writer.in_pass()) return NM_EMIT_ERR_INVALID_ARGUMENT;
++                // iceland NM-UP9 (gen8 only): PR #71's OQ-compatible VSC — never run ZPASS_DONE
++                // inside the binning IB; the tile replay re-emits it. A7XX keeps HEAD (its
++                // run_hw_vsc stays gated on !gmem_has_oq, so this branch is unreachable there).
++                if (pstate.binning_only && nm::kPm4Gen8) return NM_EMIT_OK;
+                 const uint32_t new_mode = static_cast<uint32_t>(c.inline_args[0] & 0xFFFFFFFFu);
+                 const uint64_t new_offset = c.inline_args[1];
+                 if (new_mode > NM_VISIBILITY_RESULT_COUNTING) {
+@@ -3838,8 +3853,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         NmA740VscPlan vsc_plan{};
+                         // iceland NMUP7 (0047): upstream's HW VSC binning (bd92010) is A7XX code; the A830 /
+                         // A840 keep the pre-VSC GMEM path they had on f884d7e.
++                        // iceland NM-UP9: gen8 joins it behind NM_A840_VSC (default on; =0 is exactly
++                        // the 0047 gate). The binning begin/end packets are chip-templated in
++                        // gmem_a740.cpp (Turnip tu_emit_vsc<A8XX> / update_vsc_pipe<A8XX> shapes);
++                        // the A7XX arm is byte-identical to 95a61eb.
+                         const bool vsc_bo_ready =
+-                            !nm::kPm4Gen8 &&
++                            (!nm::kPm4Gen8 || a840_vsc_enabled()) &&
+                             !hw_vsc_disabled() &&
+                             limits.vsc_bo_va != 0ULL &&
+                             limits.vsc_bo_bytes >= NM_A740_VSC_MIN_BO_BYTES;
+@@ -4241,7 +4260,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             // Hardware VSC Binning Pass: run VS-only binning IB2 (zero CP_LOAD_STATE6_FRAG)
+                             // once in BINNING_PASS mode to populate per-tile visibility streams in vsc_bo!
+                             // Skip HW-VSC when occlusion queries are active so ZPASS_DONE never runs in BINNING_PASS.
+-                            const bool run_hw_vsc = use_hw_vsc && !gmem_has_oq && !split_body_for_fb_load &&
++                            // iceland NM-UP9 (gen8 only, PR #71's OQ-VSC method): the binning IB skips
++                            // NM_CMD_SET_VISIBILITY_RESULT (above), so an OQ pass may bin on gen8; A7XX
++                            // keeps the HEAD gate and stream.
++                            const bool run_hw_vsc = use_hw_vsc && (!gmem_has_oq || nm::kPm4Gen8) && !split_body_for_fb_load &&
+                                                     gmem_budget.use_ib2 && body_word_count > 0u &&
+                                                     !binning_body_batch.words.empty();
+                             if (run_hw_vsc) {
+diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
+index 004c282..5291939 100644
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -2222,7 +2222,8 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
+     const uint64_t draw_base = vsc_bo_va + NM_A740_VSC_DRAW_OFFSET;
+     const uint64_t size_base = vsc_bo_va + NM_A740_VSC_SIZE_OFFSET;
+ 
+-    // 1. Program A7XX VSC pseudo-registers (Mesa tu_cmd_buffer.cc:295-303).
++    // 1. Program the VSC pseudo-registers (Mesa tu_emit_vsc<CHIP>: the CP_SET_PSEUDO_REG form is
++    //    shared by every CHIP >= A7XX, A8XX included; iceland NM-UP9 templates the rest below).
+     const uint32_t pseudo_pkt[9] = {
+         A6XX_CP_SET_PSEUDO_REG__0_PSEUDO_REG(VSC_PIPE_DATA_DRAW_BASE),
+         static_cast<uint32_t>(draw_base & 0xFFFFFFFFu),
+@@ -2237,12 +2238,15 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
+     NmEmitStatus st = writer.emit_pkt7(CP_SET_PSEUDO_REG, pseudo_pkt, 9);
+     if (st != NM_EMIT_OK) return st;
+ 
+-    // 2. Configure BINNING_PASS bin size & full-framebuffer scissor (Mesa fd6_gmem.cc:1013-1035,1254-1261).
+-    st = writer.emit_reg32(VPC_SO_OVERRIDE(A7XX, .disable = false));
++    // 2. Configure BINNING_PASS bin size & full-framebuffer scissor (Mesa fd6_gmem.cc:1013-1035,1254-1261;
++    //    tu6_emit_bin_size<CHIP> in the Mesa pin). iceland NM-UP9: every builder below is templated on
++    //    NM_PM4_CHIP (A8XX regs differ: GRAS_SC_BIN_CNTL 0x8231, RB_CNTL, VPC_SO_OVERRIDE 0x9305); on
++    //    A7XX NM_PM4_CHIP == A7XX, so the packs — and the stream — are the HEAD ones.
++    st = writer.emit_reg32(VPC_SO_OVERRIDE(NM_PM4_CHIP, .disable = false));
+     if (st != NM_EMIT_OK) return st;
+ 
+     const auto gras_bin = GRAS_SC_BIN_CNTL(
+-        A7XX,
++        NM_PM4_CHIP,
+         .binw = plan.bin_w,
+         .binh = plan.bin_h,
+         .render_mode = BINNING_PASS,
+@@ -2250,27 +2254,30 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
+         .lrz_feedback_zmode_mask = LRZ_FEEDBACK_NONE,
+     );
+     const auto rb_cntl = RB_CNTL(
+-        A7XX,
++        NM_PM4_CHIP,
+         .binw = plan.bin_w,
+         .binh = plan.bin_h,
+         .render_mode = BINNING_PASS,
+         .buffers_location = BUFFERS_IN_GMEM,
+         .lrz_feedback_zmode_mask = LRZ_FEEDBACK_NONE,
+     );
+-    const auto res_cntl3 = RB_RESOLVE_CNTL_3(A7XX, .binw = plan.bin_w, .binh = plan.bin_h);
++    const auto res_cntl3 = RB_RESOLVE_CNTL_3(NM_PM4_CHIP, .binw = plan.bin_w, .binh = plan.bin_h);
+     st = writer.emit_reg32(gras_bin);
+     if (st != NM_EMIT_OK) return st;
+     st = writer.emit_reg32(rb_cntl);
+     if (st != NM_EMIT_OK) return st;
+     st = writer.emit_reg32(res_cntl3);
+     if (st != NM_EMIT_OK) return st;
++    // CHIP >= A8XX half of tu6_emit_bin_size (TPL1/SP bin sizes + GMEM dimensions); no-op on A7XX.
++    st = writer.emit_a8xx_bin_size(plan.bin_w, plan.bin_h);
++    if (st != NM_EMIT_OK) return st;
+ 
+     const uint32_t wx2 = std::min<uint32_t>(rp.render_width, 16384u) - 1u;
+     const uint32_t wy2 = std::min<uint32_t>(rp.render_height, 16384u) - 1u;
+-    const auto win_tl = GRAS_SC_WINDOW_SCISSOR_TL(A7XX, .x = 0, .y = 0);
+-    const auto win_br = GRAS_SC_WINDOW_SCISSOR_BR(A7XX, .x = wx2, .y = wy2);
+-    const auto a2d_tl = GRAS_A2D_SCISSOR_TL(A7XX, .x = 0, .y = 0);
+-    const auto a2d_br = GRAS_A2D_SCISSOR_BR(A7XX, .x = wx2, .y = wy2);
++    const auto win_tl = GRAS_SC_WINDOW_SCISSOR_TL(NM_PM4_CHIP, .x = 0, .y = 0);
++    const auto win_br = GRAS_SC_WINDOW_SCISSOR_BR(NM_PM4_CHIP, .x = wx2, .y = wy2);
++    const auto a2d_tl = GRAS_A2D_SCISSOR_TL(NM_PM4_CHIP, .x = 0, .y = 0);
++    const auto a2d_br = GRAS_A2D_SCISSOR_BR(NM_PM4_CHIP, .x = wx2, .y = wy2);
+     const uint32_t win_sc[2] = {static_cast<uint32_t>(win_tl.value), static_cast<uint32_t>(win_br.value)};
+     const uint32_t a2d_sc[2] = {static_cast<uint32_t>(a2d_tl.value), static_cast<uint32_t>(a2d_br.value)};
+     st = writer.emit_pkt4(win_tl.reg, win_sc, 2);
+@@ -2293,8 +2300,9 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
+     st = writer.emit_reg32(A6XX_VFD_RENDER_MODE(.render_mode = BINNING_PASS));
+     if (st != NM_EMIT_OK) return st;
+ 
+-    // 3. Emit VSC pipe table & stream strides/lengths (Mesa tu_cmd_buffer.cc:2621-2642).
+-    st = writer.emit_reg32(VSC_BIN_SIZE(A7XX, .binw = plan.bin_w, .binh = plan.bin_h));
++    // 3. Emit VSC pipe table & stream strides/lengths (Mesa tu_cmd_buffer.cc:2621-2642;
++    //    update_vsc_pipe<CHIP>: VSC_BIN_SIZE A8XX encodes binh at shift 16, A7XX at shift 8).
++    st = writer.emit_reg32(VSC_BIN_SIZE(NM_PM4_CHIP, .binw = plan.bin_w, .binh = plan.bin_h));
+     if (st != NM_EMIT_OK) return st;
+     st = writer.emit_reg32(A6XX_VSC_EXPANDED_BIN_CNTL(.nx = plan.tile_count_x, .ny = plan.tile_count_y));
+     if (st != NM_EMIT_OK) return st;
+@@ -2308,7 +2316,8 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
+     if (st != NM_EMIT_OK) return st;
+     st = writer.emit_reg32(A6XX_VSC_PIPE_DATA_DRAW_LENGTH(.dword = NM_A740_VSC_DRAW_STRM_PITCH - NM_A740_VSC_PAD_BYTES));
+     if (st != NM_EMIT_OK) return st;
+-    // REG_A7XX_VSC_UNKNOWN_0D08 (0x0d08): Mesa tu_cmd_buffer.cc:2835 clears to 0 on A7XX.
++    // VSC_UNKNOWN_0D08 (0x0d08): Mesa update_vsc_pipe clears it to 0 for CHIP >= A7XX; the A8XX
++    // packer keeps reg 0x0d08, so this PKT4 is already chip-correct.
+     const uint32_t vsc_0d08_zero = 0u;
+     st = writer.emit_pkt4(0x0d08u, &vsc_0d08_zero, 1u);
+     if (st != NM_EMIT_OK) return st;
+@@ -2356,7 +2365,7 @@ NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va) {
+ 
+     // Non-concurrent BR binning (CONCURRENT_BIN_DISABLE): do NOT emit BV-only RM7_BIN_VISIBILITY_END
+     // or CP_MEM_TO_SCRATCH_MEM (Mesa tu_cmd_buffer.cc:3672 notes RM7_BIN_VISIBILITY_END is BV-only).
+-    return writer.emit_reg32(VPC_SO_OVERRIDE(A7XX, .disable = true));
++    return writer.emit_reg32(VPC_SO_OVERRIDE(NM_PM4_CHIP, .disable = true));
+ }
+ 
+ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+@@ -2720,7 +2729,10 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+         if (st != NM_EMIT_OK) return st;
+ 
+         // Adreno 750 (a7xx_gen3, has_abs_bin_mask=true) uses 5-dword CP_SET_BIN_DATA5_OFFSET with ABS_MASK.
+-        if (writer.is_a750()) {
++        // iceland NM-UP9: A8XX inherits a7xx_gen3 (freedreno_devices.py: the A840 template chain lists
++        // a7xx_gen3, whose props carry has_abs_bin_mask), so gen8 takes the same 5-dword form;
++        // A740 stays 4-dword and A750 is unchanged.
++        if (writer.is_a7xx_gen3_or_gen8()) {
+             const uint32_t bin_pkt[5] = {
+                 vsc->pipe_sizes[pipe] |
+                     CP_SET_BIN_DATA5_0_VSC_N(slot) |
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index e7596ab..eb10837 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -18,7 +18,20 @@
+ namespace {
+ // iceland NMUP7 (0047): upstream bd92010 draws with USE_VISIBILITY for its A7XX HW VSC path; gen8 has no
+ // HW VSC here and keeps f884d7e's IGNORE_VISIBILITY.
+-constexpr enum pc_di_vis_cull_mode kDrawVisCull = nm::kPm4Gen8 ? IGNORE_VISIBILITY : USE_VISIBILITY;
++// iceland NM-UP9: gen8 draws take USE_VISIBILITY when NM_A840_VSC is on (default; =0 restores
++// 0047 exactly). The cull is still gated by CP_SET_VISIBILITY_OVERRIDE, which sysmem pass begin
++// and non-VSC GMEM tile begin set to 1 and only a VSC tile begin clears (A7XX-proven shape).
++enum pc_di_vis_cull_mode draw_vis_cull() {
++    if constexpr (!nm::kPm4Gen8) {
++        return USE_VISIBILITY;
++    } else {
++        static const bool vsc_off = []() {
++            const char *env = std::getenv("NM_A840_VSC");
++            return env && env[0] == '0';
++        }();
++        return vsc_off ? IGNORE_VISIBILITY : USE_VISIBILITY;
++    }
++}
+ }  // namespace
+ 
+ namespace nm::pm4 {
+@@ -4181,7 +4194,7 @@ NmEmitStatus emit_draw_primitives(IbWriter &writer, uint32_t prim_type, uint32_t
+     const auto d0 = CP_DRAW_INDX_OFFSET_0(
+         .prim_type = pt,
+         .source_select = DI_SRC_SEL_AUTO_INDEX,
+-        .vis_cull = kDrawVisCull,
++        .vis_cull = draw_vis_cull(),
+     );
+     const uint32_t pkt[3] = {
+         static_cast<uint32_t>(d0.value),
+@@ -4250,7 +4263,7 @@ NmEmitStatus emit_draw_indexed_primitives(IbWriter &writer, uint32_t prim_type,
+     const auto d0 = CP_DRAW_INDX_OFFSET_0(
+         .prim_type = pt,
+         .source_select = DI_SRC_SEL_DMA,
+-        .vis_cull = kDrawVisCull,
++        .vis_cull = draw_vis_cull(),
+         .index_size = is_u32 ? INDEX4_SIZE_32_BIT : INDEX4_SIZE_16_BIT,
+     );
+     // Word 6 is MAX_INDICES (element count, NOT byte length; Mesa tu_cmd_buffer.cc:9085, #336 P0 #4).
+@@ -4300,7 +4313,7 @@ NmEmitStatus emit_draw_primitives_indirect(IbWriter &writer, uint32_t prim_type,
+     const uint32_t w0 =
+         A6XX_CP_DRAW_INDIRECT_MULTI_0_PRIM_TYPE(pt) |
+         A6XX_CP_DRAW_INDIRECT_MULTI_0_SOURCE_SELECT(DI_SRC_SEL_AUTO_INDEX) |
+-        A6XX_CP_DRAW_INDIRECT_MULTI_0_VIS_CULL(kDrawVisCull);
++        A6XX_CP_DRAW_INDIRECT_MULTI_0_VIS_CULL(draw_vis_cull());
+     const uint32_t w1 =
+         A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(INDIRECT_OP_NORMAL) |
+         A6XX_CP_DRAW_INDIRECT_MULTI_1_DST_OFF(vs_dp_dst_off);
+@@ -4367,7 +4380,7 @@ NmEmitStatus emit_draw_indexed_primitives_indirect(IbWriter &writer, uint32_t pr
+     const uint32_t w0 =
+         A6XX_CP_DRAW_INDIRECT_MULTI_0_PRIM_TYPE(pt) |
+         A6XX_CP_DRAW_INDIRECT_MULTI_0_SOURCE_SELECT(DI_SRC_SEL_DMA) |
+-        A6XX_CP_DRAW_INDIRECT_MULTI_0_VIS_CULL(kDrawVisCull) |
++        A6XX_CP_DRAW_INDIRECT_MULTI_0_VIS_CULL(draw_vis_cull()) |
+         A6XX_CP_DRAW_INDIRECT_MULTI_0_INDEX_SIZE(is_u32 ? INDEX4_SIZE_32_BIT : INDEX4_SIZE_16_BIT);
+     const uint32_t w1 =
+         A6XX_CP_DRAW_INDIRECT_MULTI_1_OPCODE(INDIRECT_OP_INDEXED) |
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index 40003a9..8f51389 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -50,7 +50,7 @@
+ // nm_pm4_a8xx_get_a840_sysmem_first (passes, and scissored passes it left in GMEM in mode 1).
+ //
+ // usage: a8xx_perf_rules_test on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|fbd-all
+-//        |fbd-spm|first-off|first-2 [batch-dir]
++//        |fbd-spm|first-off|first-2|vsc-on|vsc-off [batch-dir]
+ //   first-off the caller has set only NATIVE_METAL_A840_SYSMEM_FIRST=0; first-2 only NATIVE_METAL_A840_SYSMEM_FIRST=2
+ //   (off: the caller has also set NATIVE_METAL_A840_SYSMEM_FIRST=0)
+ //   batch-dir: the A840 UBWC cases' batches are also written there (<case>.batch), for pm4_batch_to_rd and cffdump
+@@ -67,6 +67,8 @@
+ //   fbd-off   the caller has set only NATIVE_METAL_FB_FETCH_DRAIN=0
+ //   fbd-all   the caller has set only NATIVE_METAL_FB_FETCH_DRAIN=2
+ //   fbd-spm   the caller has set only NATIVE_METAL_FB_FETCH_SPM=1
++//   vsc-on    only the NM-UP9 HW VSC case runs, with no NM_A840_VSC in the environment (default on)
++//   vsc-off   only the HW VSC case runs, with only NM_A840_VSC=0 set (the 95a61eb gen8 stream)
+ // The switches are read once per process, so the states are separate runs.
+ //
+ // Framebuffer-fetch drain (iceland 0038; lenzhang/UniXNU-xiaomipad8pro Turnip patch 0007, MIT): in an A840 sysmem
+@@ -1011,6 +1013,135 @@ void test_gmem_scissor_clip(bool clip_on) {
+     }
+ }
+ 
++// iceland NM-UP9: gen8 HW VSC binning (NM_A840_VSC, default on). A scissored 3392x2400 GMEM pass with
++// 20 draws and a VSC BO in the live config: on the A840 with the switch on, the stream carries one
++// BINNING_PASS (A8XX GRAS_SC_BIN_CNTL 0x8231 with render_mode BINNING_PASS, VPC_SO_OVERRIDE 0x9305,
++// VSC_BIN_SIZE 0xc02, VSC_BINNING_START/END, one 5-dword CP_SET_BIN_DATA5_OFFSET per tile — A8XX
++// inherits a7xx_gen3 has_abs_bin_mask) and its draws carry USE_VISIBILITY; with NM_A840_VSC=0 none of
++// that and the draws carry IGNORE_VISIBILITY (the 95a61eb stream). The A740 on the A7XX instance keeps
++// its HEAD binning in both modes (GRAS_SC_BIN_CNTL 0x80a1, 4-dword CP_SET_BIN_DATA5_OFFSET).
++// vsc-on: the caller has set no NM_A840_VSC (or =1); vsc-off: only NM_A840_VSC=0. With a batch-dir the
++// A840/A740 streams are also written there (a840-vsc.rd / a740-vsc.rd) for cffdump and the protect check.
++constexpr uint64_t kVscVa = 0x0000000126000000ULL;
++
++struct VscScan {
++    unsigned bin_start = 0, bin_end = 0;
++    unsigned bin_data5_4 = 0, bin_data5_5 = 0, bin_data5_other = 0;
++    unsigned draw_use = 0, draw_not_use = 0;
++    std::vector<std::pair<uint32_t, uint32_t>> regs;
++    VscScan(const std::vector<uint32_t> &ib1, const std::vector<uint32_t> &ib2) : regs(reg_writes(ib1)) {
++        auto scan7 = [&](const std::vector<uint32_t> &words) {
++            for (size_t i = 0; i < words.size();) {
++                const uint32_t w = words[i];
++                if ((w >> 28) == 7u) {
++                    const uint32_t count = w & 0x7FFFu;
++                    const uint32_t opcode = (w >> 16) & 0x7Fu;
++                    if (opcode == CP_EVENT_WRITE7 && count > 0u && i + 1u < words.size()) {
++                        const uint32_t ev = (words[i + 1u] & CP_EVENT_WRITE7_0_EVENT__MASK) >>
++                                            CP_EVENT_WRITE7_0_EVENT__SHIFT;
++                        if (ev == VSC_BINNING_START) ++bin_start;
++                        else if (ev == VSC_BINNING_END) ++bin_end;
++                    } else if (opcode == CP_SET_BIN_DATA5_OFFSET) {
++                        if (count == 4u) ++bin_data5_4;
++                        else if (count == 5u) ++bin_data5_5;
++                        else ++bin_data5_other;
++                    } else if (opcode == CP_DRAW_INDX_OFFSET && count > 0u && i + 1u < words.size()) {
++                        // CP_DRAW_INDX_OFFSET_0_VIS_CULL: bits 9:8, USE_VISIBILITY == 1.
++                        if (((words[i + 1u] >> 8u) & 3u) == 1u) ++draw_use;
++                        else ++draw_not_use;
++                    }
++                    i += 1u + count;
++                } else if ((w >> 28) == 4u) {
++                    i += 1u + (w & 0x7Fu);
++                } else {
++                    i += 1u;
++                }
++            }
++        };
++        scan7(ib1);
++        scan7(ib2);
++    }
++    // BINNING_PASS == 1 in a6xx_render_mode; `shift` is the field's shift for that chip's register.
++    bool wrote_binning(uint32_t reg, uint32_t shift) const {
++        for (const auto &r : regs) {
++            if (r.first == reg && ((r.second >> shift) & 7u) == 1u) return true;
++        }
++        return false;
++    }
++    bool wrote(uint32_t reg, uint32_t val) const {
++        for (const auto &r : regs) {
++            if (r.first == reg && r.second == val) return true;
++        }
++        return false;
++    }
++    bool wrote_any(uint32_t reg) const {
++        for (const auto &r : regs) {
++            if (r.first == reg) return true;
++        }
++        return false;
++    }
++};
++
++void test_vsc(bool on, const char *rd_dir) {
++    constexpr uint32_t kA840 = 0x44050a31u, kA740 = 0x43050a01u;
++    struct Case {
++        const char *name;
++        uint32_t chip;
++        bool gen8;
++        Pass pass;
++        const char *rd_name;
++    };
++    // Scissored (no A840 sysmem rule takes it). The A740 case is smaller: at 3392x2400 the A740
++    // planner/demote rules send it to sysmem, while 1024x768 with 20 draws lands in its VSC window
++    // (2 tiles x >=16 draws, or >=3 tiles x >=4 draws, and not >4 tiles for the R6 demote).
++    const Case cases[] = {
++        {"A840 scissored GMEM 3392x2400", kA840, true, {NM_RENDER_MODE_GMEM, 3392, 2400, 20, NM_LOAD_ACTION_LOAD}, "a840-vsc.rd"},
++        {"A740 scissored GMEM 1024x768", kA740, false, {NM_RENDER_MODE_GMEM, 1024, 768, 20, NM_LOAD_ACTION_LOAD}, "a740-vsc.rd"},
++    };
++    for (const auto &k : cases) {
++        const std::vector<uint8_t> batch = make_batch(k.pass, true);
++        NmPm4EmitConfig cfg = live_cfg(k.chip);
++        cfg.vsc_bo_va = kVscVa;
++        cfg.vsc_bo_bytes = 8u * 1024u * 1024u;
++        NmPm4SegmentedResult r{};
++        const NmEmitStatus st = k.gen8
++            ? nm_pm4_a8xx_emit_batch_inprocess(batch.data(), batch.size(), kAsGen, &cfg, &r)
++            : nm_pm4_a740_emit_batch_inprocess(batch.data(), batch.size(), kAsGen, &cfg, &r);
++        CHECK(st == NM_EMIT_OK && r.words && r.word_count > 0u, "%s: emit rc=%d [%s]", k.name, static_cast<int>(st),
++              k.gen8 ? nm_pm4_a8xx_last_error_detail() : nm_pm4_a740_last_error_detail());
++        if (st != NM_EMIT_OK) continue;
++        std::vector<uint32_t> ib1(r.words, r.words + r.word_count);
++        std::vector<uint32_t> ib2;
++        if (r.ib2_words && r.ib2_word_count > 0u) ib2.assign(r.ib2_words, r.ib2_words + r.ib2_word_count);
++        if (rd_dir) {
++            const std::string path = std::string(rd_dir) + "/" + k.rd_name;
++            const NmEmitStatus wst = k.gen8 ? nm_pm4_a8xx_write_rd(&r, 0x0000000105000000ULL, path.c_str())
++                                            : nm_pm4_a740_write_rd(&r, 0x0000000105000000ULL, path.c_str());
++            CHECK(wst == NM_EMIT_OK, "%s: write_rd rc=%d", k.name, static_cast<int>(wst));
++        }
++        if (k.gen8) nm_pm4_a8xx_result_free(&r); else nm_pm4_a740_result_free(&r);
++        const VscScan s(ib1, ib2);
++        const bool want_vsc = !k.gen8 || on; // the A740 bins in both modes; gen8 only with the switch on
++        const bool binning_regs = k.gen8 ? (s.wrote_binning(0x8231u, 11u) && s.wrote(0x9305u, 0u) &&
++                                          s.wrote_any(0x0c02u) && !s.wrote_binning(0x80a1u, 18u))
++                                         : (s.wrote_binning(0x80a1u, 18u) && s.wrote(0x9306u, 0u) &&
++                                            s.wrote_any(0x0c02u));
++        const bool bin_data = k.gen8 ? (s.bin_data5_5 >= 2u && s.bin_data5_4 == 0u)
++                                     : (s.bin_data5_4 >= 2u && s.bin_data5_5 == 0u);
++        CHECK(s.bin_start == (want_vsc ? 1u : 0u) && s.bin_end == (want_vsc ? 1u : 0u) &&
++                  s.bin_data5_other == 0u && binning_regs == want_vsc && bin_data == want_vsc,
++              "%s: binning start=%u end=%u data5(4)=%u data5(5)=%u other=%u regs=%d, want %s", k.name, s.bin_start,
++              s.bin_end, s.bin_data5_4, s.bin_data5_5, s.bin_data5_other, binning_regs ? 1 : 0,
++              want_vsc ? "one HW VSC binning pass" : "no binning (NM_A840_VSC=0)");
++        CHECK(want_vsc ? (s.draw_use > 0u && s.draw_not_use == 0u) : (s.draw_use == 0u && s.draw_not_use > 0u),
++              "%s: draws USE_VISIBILITY=%u other=%u, want %s", k.name, s.draw_use, s.draw_not_use,
++              want_vsc ? "USE_VISIBILITY" : "IGNORE_VISIBILITY");
++        std::printf("%-28s ib1=%u ib2=%u bin_start=%u bin_data5_4=%u bin_data5_5=%u draws_use=%u draws_other=%u\n",
++                    k.name, static_cast<unsigned>(ib1.size()), static_cast<unsigned>(ib2.size()), s.bin_start,
++                    s.bin_data5_4, s.bin_data5_5, s.draw_use, s.draw_not_use);
++    }
++}
++
+ // iceland FBF (0038): a 256 x 256 pass into a linear BGRA8 target: BEGIN_PASS, BIND plain, [viewport + scissor],
+ // DRAW, BIND B, DRAW, DRAW, BIND plain, DRAW, END_PASS. B reads colour attachment 0 (framebuffer fetch: fs_flags
+ // bits 8-15 = the colour mask) when `fetch`, else B is the plain pipeline again.
+@@ -1314,13 +1445,13 @@ void test_sysmem_first(uint32_t sf_mode) {
+ int main(int argc, char **argv) {
+     static const char *const kModes[] = {"on",       "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
+                                          "fsync-on", "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm",
+-                                         "first-off", "first-2"};
++                                         "first-off", "first-2",    "vsc-on",    "vsc-off"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+         std::fprintf(stderr,
+                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+-                     "fbd-all|fbd-spm|first-off|first-2 [batch-dir]\n",
++                     "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off [batch-dir]\n",
+                      argv[0]);
+         return 2;
+     }
+@@ -1341,6 +1472,23 @@ int main(int argc, char **argv) {
+                     "ones too; fetch passes and the A830 keep GMEM\n");
+         return 0;
+     }
++    // iceland NM-UP9: vsc-on/vsc-off run only the HW VSC case (the caller sets NM_A840_VSC=0 for
++    // vsc-off; the switches are read once per process).
++    const bool vsc_on = std::strcmp(argv[1], "vsc-on") == 0;
++    const bool vsc_off = std::strcmp(argv[1], "vsc-off") == 0;
++    if (vsc_on || vsc_off) {
++        test_vsc(vsc_on, argc == 3 ? argv[2] : nullptr);
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: HW VSC binning %s: %s\n", argv[1],
++                    vsc_on ? "A840 GMEM pass bins with the A8XX registers and USE_VISIBILITY draws; "
++                             "A740 keeps its HEAD binning"
++                           : "NM_A840_VSC=0: A840 pass has no binning and IGNORE_VISIBILITY draws; "
++                             "A740 keeps its HEAD binning");
++        return 0;
++    }
+     const bool comp_off = std::strcmp(argv[1], "comp-off") == 0;
+     const bool lrz_off = std::strcmp(argv[1], "lrz-off") == 0;
+     const bool clear_off = std::strcmp(argv[1], "clear-off") == 0;
+-- 
+2.43.0
+
