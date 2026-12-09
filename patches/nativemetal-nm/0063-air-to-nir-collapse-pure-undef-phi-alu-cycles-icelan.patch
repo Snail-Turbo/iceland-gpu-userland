@@ -1,0 +1,227 @@
+From 049ee82138a2ffaf67bc67f4868fffa21f4a51ea Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 22:42:37 +0200
+Subject: [PATCH 4/8] air-to-nir: collapse pure-undef phi/alu cycles (iceland
+ NM-A, PR #71 119cfa7)
+
+Carry UniXNU/NativeMetal PR #71 commit 119cfa7 (MIT) into
+ir3_pipeline.cpp beside the existing nir_opt_undef calls: a
+greatest-fixed-point pass marking phi/csel/mov/vec/pack/unpack
+instructions whose only external inputs are nir_undef and rewriting
+the surviving closed cycles to nir_undef, so nir_opt_undef and
+nir_opt_algebraic can fold them instead of leaving mutually-recursive
+undef-fed loop phis as uninitialised hardware registers.
+
+Bump the AIR compiler revision v33/up66 to v34/up67 in all four
+revision strings (the Mesa pin suffix stays at becd7d17) so cached
+shaders compiled without the pass miss.
+
+No metallib fixture exists in-tree for a runtime test; proved by a
+clean -fsyntax-only and object compile of ir3_pipeline.cpp against
+the pinned Mesa (becd7d17) headers, opt_undef_phi_cycles present.
+---
+ .../include/air_to_nir/compiler_revision.h    |   2 +-
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp        |   6 +-
+ cpp/air-to-nir/src/ir3_pipeline.cpp           | 122 ++++++++++++++++++
+ cpp/air-to-nir/tests/test_air_v6_unit.cpp     |   6 +-
+ 4 files changed, 129 insertions(+), 7 deletions(-)
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/compiler_revision.h b/cpp/air-to-nir/include/air_to_nir/compiler_revision.h
+index e3bcf19..542f1c6 100644
+--- a/cpp/air-to-nir/include/air_to_nir/compiler_revision.h
++++ b/cpp/air-to-nir/include/air_to_nir/compiler_revision.h
+@@ -17,7 +17,7 @@
+ // NM_AIR_DISABLE_PREAMBLE_CONSTS; each ends with the suffix below. NM_AIR_COMPILER_REVISION is the default one (both
+ // switches unset).
+ #define NM_AIR_ICELAND_REVISION_SUFFIX "+iceland-" NM_ICELAND_BUILD_TAG
+-#define NM_AIR_COMPILER_REVISION_BASE "air-to-nir-v33-a750r3-up66-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49"
++#define NM_AIR_COMPILER_REVISION_BASE "air-to-nir-v34-a750r3-up67-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49"
+ #define NM_AIR_COMPILER_REVISION NM_AIR_COMPILER_REVISION_BASE NM_AIR_ICELAND_REVISION_SUFFIX
+ 
+ #ifdef __cplusplus
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 35d2a35..9bf34b0 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -42,11 +42,11 @@ bool preamble_consts_disabled() {
+ // iceland CACHEKEY (patch 0032): each revision ends "+iceland-<build tag>", see air_to_nir/compiler_revision.h
+ constexpr const char *kRevisionAliasRtPre = NM_AIR_COMPILER_REVISION;
+ constexpr const char *kRevisionNoAliasRtPre =
+-    "air-to-nir-v33-a750r3-up66-noaliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49" NM_AIR_ICELAND_REVISION_SUFFIX;
++    "air-to-nir-v34-a750r3-up67-noaliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49" NM_AIR_ICELAND_REVISION_SUFFIX;
+ constexpr const char *kRevisionAliasRtNoPre =
+-    "air-to-nir-v33-a750r3-up66-aliasrt-nopreimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49" NM_AIR_ICELAND_REVISION_SUFFIX;
++    "air-to-nir-v34-a750r3-up67-aliasrt-nopreimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49" NM_AIR_ICELAND_REVISION_SUFFIX;
+ constexpr const char *kRevisionNoAliasRtNoPre =
+-    "air-to-nir-v33-a750r3-up66-noaliasrt-nopreimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49" NM_AIR_ICELAND_REVISION_SUFFIX;
++    "air-to-nir-v34-a750r3-up67-noaliasrt-nopreimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49" NM_AIR_ICELAND_REVISION_SUFFIX;
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index 23d9f95..1395c23 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -304,6 +304,126 @@ bool exceeds_ir3_spill_matrix_budget(const nir_shader *nir,
+     return false;
+ }
+ 
++// Greatest-fixed-point pass that collapses closed SSA cycles of `phi`, `csel`, `mov`, `vec`,
++// and `pack`/`unpack` instructions whose only external inputs are `nir_undef`.
++// Mesa's `nir_opt_remove_phis` only inspects one phi at a time and `nir_opt_undef` refuses to
++// replace `nir_undef` when any user is a `phi`. In shaders with structured-CFG state machines
++// (e.g., VideoToolbox's `VTMTSComputeFunction` 3-plane `v0a8` path), mutually-recursive loop
++// phis seeded solely by `nir_undef` survive all the way into `ir3` as uninitialized hardware
++// registers reading stale Adreno SP register-file state from prior dispatches.
++// Collapsing provably pure-undef cycles to `nir_undef` lets `nir_opt_undef` + `nir_opt_algebraic`
++// fold dead FP comparisons (matching LLVM's `InstSimplify` / `SCCP`) and eliminates the dead CF.
++bool is_undef_forwarding_alu(nir_op op) {
++    if (nir_op_is_selection(op) || nir_op_is_vec_or_mov(op)) return true;
++    switch (op) {
++        case nir_op_pack_32_2x16:
++        case nir_op_pack_32_2x16_split:
++        case nir_op_pack_32_4x8:
++        case nir_op_pack_32_4x8_split:
++        case nir_op_pack_64_2x32:
++        case nir_op_pack_64_2x32_split:
++        case nir_op_pack_64_4x16:
++        case nir_op_unpack_32_2x16:
++        case nir_op_unpack_32_2x16_split_x:
++        case nir_op_unpack_32_2x16_split_y:
++        case nir_op_unpack_32_4x8:
++        case nir_op_unpack_64_2x32:
++        case nir_op_unpack_64_2x32_split_x:
++        case nir_op_unpack_64_2x32_split_y:
++        case nir_op_unpack_64_4x16:
++            return true;
++        default:
++            return false;
++    }
++}
++
++bool opt_undef_phi_cycles(nir_shader *nir) {
++    bool any_progress = false;
++    nir_foreach_function_impl (impl, nir) {
++        nir_index_ssa_defs(impl);
++        const uint32_t num_defs = impl->ssa_alloc;
++        if (num_defs == 0u) continue;
++
++        std::vector<uint8_t> is_undef(num_defs, 0u);
++        std::vector<nir_instr *> candidates;
++        candidates.reserve(64u);
++
++        nir_foreach_block (block, impl) {
++            nir_foreach_instr (instr, block) {
++                if (instr->type == nir_instr_type_undef) {
++                    nir_undef_instr *u = nir_instr_as_undef(instr);
++                    if (u->def.index < num_defs) is_undef[u->def.index] = 1u;
++                } else if (instr->type == nir_instr_type_phi) {
++                    nir_phi_instr *phi = nir_instr_as_phi(instr);
++                    if (phi->def.index < num_defs && !exec_list_is_empty(&phi->srcs)) {
++                        is_undef[phi->def.index] = 1u;
++                        candidates.push_back(instr);
++                    }
++                } else if (instr->type == nir_instr_type_alu) {
++                    nir_alu_instr *alu = nir_instr_as_alu(instr);
++                    if (alu->def.index < num_defs && is_undef_forwarding_alu(alu->op)) {
++                        is_undef[alu->def.index] = 1u;
++                        candidates.push_back(instr);
++                    }
++                }
++            }
++        }
++
++        if (candidates.empty()) continue;
++
++        bool changed = true;
++        while (changed) {
++            changed = false;
++            for (nir_instr *instr : candidates) {
++                if (instr->type == nir_instr_type_phi) {
++                    nir_phi_instr *phi = nir_instr_as_phi(instr);
++                    if (!is_undef[phi->def.index]) continue;
++                    nir_foreach_phi_src (src, phi) {
++                        if (!src->src.ssa || src->src.ssa->index >= num_defs ||
++                            !is_undef[src->src.ssa->index]) {
++                            is_undef[phi->def.index] = 0u;
++                            changed = true;
++                            break;
++                        }
++                    }
++                } else {
++                    nir_alu_instr *alu = nir_instr_as_alu(instr);
++                    if (!is_undef[alu->def.index]) continue;
++                    const unsigned n = nir_op_infos[alu->op].num_inputs;
++                    const unsigned start = nir_op_is_selection(alu->op) ? 1u : 0u;
++                    for (unsigned i = start; i < n; ++i) {
++                        nir_def *s = alu->src[i].src.ssa;
++                        if (!s || s->index >= num_defs || !is_undef[s->index]) {
++                            is_undef[alu->def.index] = 0u;
++                            changed = true;
++                            break;
++                        }
++                    }
++                }
++            }
++        }
++
++        bool impl_progress = false;
++        nir_builder b = nir_builder_at(nir_before_impl(impl));
++        for (nir_instr *instr : candidates) {
++            nir_def *def = (instr->type == nir_instr_type_phi)
++                               ? &nir_instr_as_phi(instr)->def
++                               : &nir_instr_as_alu(instr)->def;
++            if (!is_undef[def->index]) continue;
++            b.cursor = nir_before_impl(impl);
++            nir_def *u = nir_undef(&b, def->num_components, def->bit_size);
++            nir_def_rewrite_uses(def, u);
++            nir_instr_remove(instr);
++            impl_progress = true;
++        }
++        if (impl_progress) {
++            nir_progress(true, impl, nir_metadata_control_flow);
++            any_progress = true;
++        }
++    }
++    return any_progress;
++}
++
+ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
+     promote_readonly_ssbo_can_reorder(nir);
+     mark_readonly_global_loads(nir);
+@@ -382,6 +502,7 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
+             }
+         }
+         progress |= nir_opt_remove_phis(nir);
++        progress |= opt_undef_phi_cycles(nir);
+         progress |= nir_opt_undef(nir);
+         if (!progress) break;
+     }
+@@ -411,6 +532,7 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
+                 progress |= nir_opt_dead_cf(nir);
+                 progress |= nir_opt_if(nir, nir_opt_if_optimize_phi_true_false);
+                 progress |= nir_opt_remove_phis(nir);
++                progress |= opt_undef_phi_cycles(nir);
+                 progress |= nir_opt_undef(nir);
+                 if (!progress) break;
+             }
+diff --git a/cpp/air-to-nir/tests/test_air_v6_unit.cpp b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+index dbefb3d..c5f89c5 100644
+--- a/cpp/air-to-nir/tests/test_air_v6_unit.cpp
++++ b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+@@ -1641,9 +1641,9 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
+ 
+     // iceland CACHEKEY: the revision now ends "+iceland-<build tag>" (air_to_nir/compiler_revision.h)
+     if (std::strcmp(nm_air_compiler_revision(), NM_AIR_COMPILER_REVISION) != 0 ||
+-        std::strncmp(nm_air_compiler_revision(), "air-to-nir-v33-a750r3-up66-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+iceland-",
+-                     sizeof("air-to-nir-v33-a750r3-up66-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+iceland-") - 1) != 0) {
+-        std::fprintf(stderr, "[FAIL] v10 const-buf expected v33-a750r3-up66 compiler revision for cache invalidation, got '%s'\n",
++        std::strncmp(nm_air_compiler_revision(), "air-to-nir-v34-a750r3-up67-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+iceland-",
++                     sizeof("air-to-nir-v34-a750r3-up67-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+iceland-") - 1) != 0) {
++        std::fprintf(stderr, "[FAIL] v10 const-buf expected v34-a750r3-up67 compiler revision for cache invalidation, got '%s'\n",
+                      nm_air_compiler_revision());
+         return false;
+     }
+-- 
+2.43.0
+

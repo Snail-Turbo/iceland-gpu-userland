@@ -18,15 +18,15 @@
     "patches": "unixnu/scripts/data/adreno-compiler-inputs.json"
   },
   "mesa_nm": {
-    "note": "the nm job only (NativeMetal): since 9 Dec 2026 (patch 0059) Mesa main at base gives tree directly (no mesa-iceland-nm series applied by this job; the gen8/ir3 fixes that series carried are merged upstream in !46598/!47203/!47044/!46978; !47215 open at pin time, not included); pin is the base commit id in NativeMetal's revision strings; the job then applies NativeMetal's own patches/000* (refreshed for this base in 0059)",
+    "note": "the nm job only (NativeMetal): since 9 Dec 2026 (patch 0059) Mesa main at base gives tree directly (no mesa-iceland-nm series applied by this job; the gen8/ir3 fixes that series carried are merged upstream); since patch 0060 the base is 1b7dfc3d56f4 (contains !47215 wave occupancy, merged 9 Dec); pin is the base commit id in NativeMetal's revision strings; the job then applies NativeMetal's own patches/000* (refreshed for this base in 0060)",
     "mirror": "https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa",
     "base_ref": "main",
-    "base": "becd7d175819317c499b75eaa742529b4fb7a092",
+    "base": "1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49",
     "series": "patches/mesa-iceland-nm",
     "series_patches": 0,
     "series_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "tree": "44ddd01ec0834991954d955b24e98d0b15fa23eb",
-    "pin": "becd7d175819317c499b75eaa742529b4fb7a092"
+    "tree": "b7eb8787f9d499670539a56cf22f57748a579eae",
+    "pin": "1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49"
   },
   "translator": {
     "repository": "https://github.com/steelbrain/metal2vulkan",

@@ -1,0 +1,324 @@
+From 9d8f8d954ed3b61a85f9463818209fc90b1114e8 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 22:33:49 +0200
+Subject: [PATCH 6/8] pm4: LRZ tiling-end flush on A840 sysmem, behind
+ NM_A840_LRZ_DIR (default off, NM-B7 row 9)
+
+Valid gen8 sysmem LRZ passes now end with Turnips tu_lrz_tiling_end shape
+(enable + disable_on_wrong_dir/fc held through LRZ_FLUSH_INVALIDATE, then
+the A8XX cntl reset) even when the slot is not kept for reuse, and per-draw
+dir_write is gpu_dir_tracking && z_write exactly. Batch 2 set enable/dir
+unconditionally (LOAD passes with no valid LRZ buffer) and was dropped in
+review; this widens only the already-valid flush case and stays opt-in
+(NM_A840_LRZ_DIR=1) until on-device validation. Gen8-only via constexpr;
+A7XX helper is compile-time false.
+
+Host: a8xx_perf_rules_test lrzdir-on/lrzdir-off (discard-store flush shape,
+LESS->GREATER invalidation, A740 sequence); full hosttest 105 PASS;
+example .rd streams byte-identical on both chips; full suite also passes
+with NM_A840_LRZ_DIR=1.
+---
+ cpp/pm4-a740/src/sysmem_3d.cpp              |  28 +++-
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp | 172 +++++++++++++++++++-
+ 2 files changed, 194 insertions(+), 6 deletions(-)
+
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index bf243b9..c858cf1 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -32,6 +32,28 @@ enum pc_di_vis_cull_mode draw_vis_cull() {
+         return vsc_off ? IGNORE_VISIBILITY : USE_VISIBILITY;
+     }
+ }
++
++// iceland NM-B7 (row 9): NM_A840_LRZ_DIR (read once, DEFAULT OFF — this switch is opt-in
++// until on-device validation exists). When on (gen8 only; NM_A840_LRZ_DIR=1), a valid sysmem
++// LRZ pass ends with Turnip's tu_lrz_tiling_end shape (tu_lrz.cc:885-936 in the Mesa pin):
++// GRAS_LRZ_CNTL enable + GRAS_LRZ_CNTL2 (disable_on_wrong_dir + fc_enable) held through the
++// LRZ_FLUSH_INVALIDATE so the fast-clear/direction metadata reaches DDR, then the A8XX cntl
++// reset — even when the slot is not kept for cross-pass reuse. Batch 2 set enable/dir bits
++// unconditionally (LOAD passes with no valid LRZ buffer included) and was dropped in review
++// for the GPU-fault risk; the widening here only reaches passes that already validated LRZ
++// (lrz.valid), and per-draw dir_write becomes Turnip's gpu_dir_tracking && z_write exactly
++// (tu_lrz.cc:1340). Unset/0 (and every A7XX stream) is the pre-existing sequence byte for byte.
++bool a840_lrz_dir_enabled() {
++    if constexpr (!nm::kPm4Gen8) {
++        return false;
++    } else {
++        static const bool enabled = []() {
++            const char *env = std::getenv("NM_A840_LRZ_DIR");
++            return env && env[0] == '1';
++        }();
++        return enabled;
++    }
++}
+ }  // namespace
+ 
+ namespace nm::pm4 {
+@@ -3810,7 +3832,7 @@ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState
+                 .greater = greater,
+                 .z_write_enable = z_write,
+                 .dir = hw_dir,
+-                .dir_write = sDisableLrzV126 ? true : z_write,
++                .dir_write = a840_lrz_dir_enabled() ? z_write : (sDisableLrzV126 ? true : z_write),
+                 .z_func = hw_zfunc,
+             );
+             const auto g_cntl2 = GRAS_LRZ_CNTL2(
+@@ -3885,7 +3907,9 @@ NmEmitStatus emit_sysmem_lrz_end(IbWriter &writer, NmSysmemLrzState &lrz) {
+     if (!lrz.active) {
+         return NM_EMIT_OK;
+     }
+-    const bool flush_for_reuse = lrz.keep_for_next_pass && lrz.valid;
++    // NM_A840_LRZ_DIR (default off, gen8): a valid pass flushes with the cntl pair held
++    // (tu_lrz_tiling_end) even when the slot is not kept for reuse; see a840_lrz_dir_enabled.
++    const bool flush_for_reuse = lrz.valid && (lrz.keep_for_next_pass || a840_lrz_dir_enabled());
+     lrz.active = false;
+     lrz.dirty = false;
+     NmEmitStatus st = NM_EMIT_OK;
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index 5baf467..5a5368a 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -50,7 +50,7 @@
+ // nm_pm4_a8xx_get_a840_sysmem_first (passes, and scissored passes it left in GMEM in mode 1).
+ //
+ // usage: a8xx_perf_rules_test on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|fbd-all
+-//        |fbd-spm|first-off|first-2|vsc-on|vsc-off [batch-dir]
++//        |fbd-spm|first-off|first-2|vsc-on|vsc-off|lrzdir-on|lrzdir-off [batch-dir]
+ //   first-off the caller has set only NATIVE_METAL_A840_SYSMEM_FIRST=0; first-2 only NATIVE_METAL_A840_SYSMEM_FIRST=2
+ //   (off: the caller has also set NATIVE_METAL_A840_SYSMEM_FIRST=0)
+ //   batch-dir: the A840 UBWC cases' batches are also written there (<case>.batch), for pm4_batch_to_rd and cffdump
+@@ -71,6 +71,8 @@
+ //   vsc-off   only the HW VSC case runs, with only NM_A840_VSC=0 set (the 95a61eb gen8 stream)
+ //   narrow-on only the iceland NM-A sysmem-first narrowing case runs, with no NM_A840_VSC set (default on)
+ //   narrow-off only that case runs, with only NM_A840_VSC=0 set (the pre-narrowing gen8 stream)
++//   lrzdir-on only the NM_A840_LRZ_DIR cases run, with only NM_A840_LRZ_DIR=1 set (tiling-end flush held)
++//   lrzdir-off only the NM_A840_LRZ_DIR cases run, with no NM_A840_LRZ_DIR in the environment (default off)
+ // The switches are read once per process, so the states are separate runs.
+ //
+ // Framebuffer-fetch drain (iceland 0038; lenzhang/UniXNU-xiaomipad8pro Turnip patch 0007, MIT): in an A840 sysmem
+@@ -281,6 +283,8 @@ struct Pass {
+     uint32_t tw = 0, th = 0; // size of the targets when it differs from the render area w x h (0: w x h)
+     uint32_t depth_fmt = NM_FMT_DEPTH32_FLOAT; // depth attachment format when depth is set
+     bool depth_ubwc = false;                  // the depth target is a UBWC surface (NM_A840_UBWC_DEPTH shape)
++    uint32_t depth_store = NM_STORE_ACTION_STORE; // depth attachment store action (NM_A840_LRZ_DIR cases)
++    uint32_t depth_compare_after_first = 0;   // when set, draws after the first test with this compare func
+ };
+ 
+ // BEGIN_PASS, BIND_RENDER_PIPELINE, SET_VIEWPORT_SCISSOR (only with `scissor`: viewport w x h, scissor `sc` or, when
+@@ -367,7 +371,7 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
+         rp.depth_stencil.pixel_format = depth_fmt;
+         rp.depth_stencil.layout = k.depth_ubwc ? NM_LAYOUT_UBWC_4 : NM_LAYOUT_TILED_6_3;
+         rp.depth_stencil.load_action = k.depth_load ? NM_LOAD_ACTION_LOAD : NM_LOAD_ACTION_CLEAR;
+-        rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
++        rp.depth_stencil.store_action = k.depth_store;
+         rp.depth_stencil.clear_value[0] = 0x3F800000u; // 1.0
+         if (depth_fmt == NM_FMT_DEPTH24_STENCIL8 && !k.depth_load) {
+             // Combined attachment: stencil actions ride the packed plane (load CLEAR, store STORE).
+@@ -402,6 +406,9 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
+     dss.depth_write_enable = 1;
+     dss.depth_compare_func = NM_COMPARE_LESS;
+     const uint32_t dss_off = k.depth ? push(&dss, sizeof(dss)) : 0u;
++    NmDepthStencilPayload dss2 = dss;
++    dss2.depth_compare_func = k.depth_compare_after_first;
++    const uint32_t dss2_off = (k.depth && k.depth_compare_after_first) ? push(&dss2, sizeof(dss2)) : 0u;
+ 
+     std::vector<NmCommandRecord> cmds;
+     std::vector<NmRelocEntry> rels;
+@@ -453,6 +460,15 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
+         cmds.push_back(c);
+     }
+     for (uint32_t d = 0; d < k.draws; ++d) {
++        if (d == 1u && dss2_off) {
++            NmCommandRecord c{};
++            c.opcode = NM_CMD_SET_DEPTH_STENCIL_STATE;
++            c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
++            c.pass_id = 1;
++            c.payload_offset = dss2_off;
++            c.payload_bytes = sizeof(dss2);
++            cmds.push_back(c);
++        }
+         NmCommandRecord c{};
+         c.opcode = NM_CMD_DRAW_PRIMITIVES;
+         c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+@@ -847,6 +863,136 @@ void test_lrz(bool lrz_on) {
+                 s.flushes, static_cast<unsigned long long>(nm_pm4_a8xx_get_a840_lrz_passes()));
+ }
+ 
++// NM_A840_LRZ_DIR (iceland NM-B7, row 9; default OFF, caller sets NM_A840_LRZ_DIR=1 for the -on
++// mode): a valid A840 sysmem LRZ pass whose depth is NOT kept for reuse (store DONT_CARE) ends
++// with Turnip's tu_lrz_tiling_end shape — CNTL enable + CNTL2 (disable_on_wrong_dir | fc) held
++// through LRZ_FLUSH_INVALIDATE, then both controls reset — instead of the pre-existing
++// disable-then-flush sequence. A LESS -> GREATER direction change with depth write invalidates
++// LRZ in the per-draw update on both settings: the second draw's CNTL is 0 and no enable-flush
++// follows. The A740 stream never changes (the switch is gen8-only).
++struct LrzEndShape {
++    bool saw_flush = false;
++    uint32_t cntl_before = ~0u, cntl2_before = ~0u; // last writes before the (last) flush
++    uint32_t cntl_after = ~0u, cntl2_after = ~0u;   // first writes after it
++};
++
++LrzEndShape lrz_end_shape(const std::vector<uint32_t> &words) {
++    LrzEndShape out{};
++    uint32_t last_cntl = ~0u, last_cntl2 = ~0u;
++    bool flushed = false;
++    for (size_t i = 0; i < words.size();) {
++        const uint32_t w = words[i];
++        if ((w >> 28) == 7u) {
++            const uint32_t count = w & 0x7FFFu;
++            const uint32_t opcode = (w >> 16) & 0x7Fu;
++            if (opcode == CP_EVENT_WRITE7 && count > 0u && i + 1u < words.size()) {
++                const uint32_t ev = (words[i + 1u] & CP_EVENT_WRITE7_0_EVENT__MASK) >> CP_EVENT_WRITE7_0_EVENT__SHIFT;
++                if (ev == LRZ_FLUSH_INVALIDATE) {
++                    out.saw_flush = true;
++                    out.cntl_before = last_cntl;
++                    out.cntl2_before = last_cntl2;
++                    out.cntl_after = ~0u;
++                    out.cntl2_after = ~0u;
++                    flushed = true;
++                }
++            } else if (opcode == CP_CONTEXT_REG_BUNCH) {
++                for (uint32_t j = 0; j + 1u < count && i + 2u + j < words.size(); j += 2u) {
++                    const uint32_t reg = words[i + 1u + j], val = words[i + 2u + j];
++                    if (reg == kRegLrzCntl) last_cntl = val;
++                    if (reg == kRegLrzCntl2) last_cntl2 = val;
++                }
++            }
++            i += 1u + count;
++        } else if ((w >> 28) == 4u) {
++            const uint32_t count = w & 0x7Fu;
++            const uint32_t base = ((w >> 8) & 0x7FFFFu);
++            for (uint32_t j = 0; j < count && i + 1u + j < words.size(); ++j) {
++                const uint32_t reg = base + j, val = words[i + 1u + j];
++                if (reg == kRegLrzCntl) last_cntl = val;
++                if (reg == kRegLrzCntl2) last_cntl2 = val;
++            }
++            i += 1u + count;
++        } else {
++            i += 1u;
++        }
++        if (flushed) {
++            if (out.cntl_after == ~0u && last_cntl != out.cntl_before) out.cntl_after = last_cntl;
++            if (out.cntl2_after == ~0u && last_cntl2 != out.cntl2_before) out.cntl2_after = last_cntl2;
++        }
++    }
++    return out;
++}
++
++void test_lrz_dir(bool dir_on) {
++    constexpr uint32_t kA840 = 0x44050a31u, kA740 = 0x43050a01u;
++    constexpr uint32_t kA840Scratch = 4u << 20, kUpstreamScratch = 2u << 20;
++    constexpr uint32_t kCntlEnable = A8XX_GRAS_LRZ_CNTL_ENABLE;
++    constexpr uint32_t kDirLE = A8XX_GRAS_LRZ_CNTL_DIR(LRZ_DIR_LE);
++    // Case 1: valid LRZ, depth discarded at store (slot not kept).
++    {
++        Pass p{NM_RENDER_MODE_SYSMEM, 1024, 768, 3, NM_LOAD_ACTION_CLEAR, false, true};
++        p.depth_store = NM_STORE_ACTION_DONT_CARE;
++        LrzScratch lrz(kA840Scratch);
++        std::vector<uint32_t> words;
++        const NmEmitStatus st = emit(kA840, true, make_batch(p), &words, &lrz);
++        CHECK(st == NM_EMIT_OK && !words.empty(), "lrzdir discard: emit rc=%d [%s]", static_cast<int>(st),
++              nm_pm4_a8xx_last_error_detail());
++        const LrzEndShape e = lrz_end_shape(words);
++        const LrzStream s(words);
++        const bool flush_first = e.saw_flush && (e.cntl_before & kCntlEnable) != 0u && e.cntl2_before == 3u;
++        CHECK(dir_on ? flush_first : (!flush_first && e.cntl_before == 0u && e.cntl2_before == 0u),
++              "lrzdir discard: flush shape cntl_before=0x%x cntl2_before=0x%x, want %s", e.cntl_before,
++              e.cntl2_before, dir_on ? "enable+cntl2=3 held through flush" : "controls 0 before flush");
++        // With the switch on the reset follows the flush; with it off the controls are already
++        // 0 before the flush (asserted above) and nothing rewrites them after it.
++        CHECK((!dir_on || (e.cntl_after == 0u && e.cntl2_after == 0u)) && s.last(kRegLrzCntl) == 0u &&
++                  s.last(kRegLrzCntl2) == 0u,
++              "lrzdir discard: controls reset (cntl_after=0x%x cntl2_after=0x%x)", e.cntl_after, e.cntl2_after);
++        CHECK(s.wrote_bits(kRegLrzCntl, kCntlEnable | kDirLE | A8XX_GRAS_LRZ_CNTL_DIR_WRITE),
++              "lrzdir discard: a LESS draw writes dir=LE with dir_write (Turnip gpu_dir_tracking && z_write)");
++        CHECK(lrz.tracker.slots[0].valid == 0u,
++              "lrzdir discard: slot not kept (valid=%u) on either setting", lrz.tracker.slots[0].valid);
++        std::printf("%-30s cntl_before_flush=0x%x cntl2=0x%x after=0x%x/0x%x\n", "A840 LRZ dir, discard store",
++                    e.cntl_before, e.cntl2_before, e.cntl_after, e.cntl2_after);
++    }
++    // Case 2: direction change LESS -> GREATER with depth write invalidates LRZ (either setting).
++    {
++        Pass p{NM_RENDER_MODE_SYSMEM, 1024, 768, 3, NM_LOAD_ACTION_CLEAR, false, true};
++        p.depth_compare_after_first = NM_COMPARE_GREATER;
++        LrzScratch lrz(kA840Scratch);
++        std::vector<uint32_t> words;
++        const NmEmitStatus st = emit(kA840, true, make_batch(p), &words, &lrz);
++        CHECK(st == NM_EMIT_OK && !words.empty(), "lrzdir dirchange: emit rc=%d [%s]", static_cast<int>(st),
++              nm_pm4_a8xx_last_error_detail());
++        const LrzStream s(words);
++        const LrzEndShape e = lrz_end_shape(words);
++        CHECK(s.wrote_bits(kRegLrzCntl, kCntlEnable | kDirLE) && s.last(kRegLrzCntl) == 0u &&
++                  e.saw_flush && e.cntl_before == 0u && e.cntl2_before == 0u,
++              "lrzdir dirchange: LESS draw enables, GREATER draw disables to 0 and the flush is not "
++              "enable-held (cntl_before=0x%x)",
++              e.cntl_before);
++        std::printf("%-30s dirchange: last cntl=0x%x flushes=%u\n", "A840 LRZ dir, LESS->GREATER",
++                    s.last(kRegLrzCntl), s.flushes);
++    }
++    // Case 3: the A740 stream is the pre-existing sequence with the switch set or not.
++    {
++        Pass p{NM_RENDER_MODE_SYSMEM, 1024, 768, 3, NM_LOAD_ACTION_CLEAR, false, true};
++        p.depth_store = NM_STORE_ACTION_DONT_CARE;
++        LrzScratch lrz(kUpstreamScratch);
++        std::vector<uint32_t> plain, words;
++        NmEmitStatus st = emit(kA740, false, make_batch(p), &plain);
++        st = emit(kA740, false, make_batch(p), &words, &lrz);
++        const LrzEndShape e = lrz_end_shape(words);
++        const LrzStream s(words);
++        // GRAS_LRZ_CNTL's offset differs on A7XX, so only the shared CNTL2 reset is read here;
++        // byte-identity of the A740 stream across the switch is proven by the modes' prints.
++        CHECK(st == NM_EMIT_OK && e.saw_flush && s.clears == 1u && s.last(kRegLrzCntl2) == 0u,
++              "lrzdir A740: rc=%d cntl2_before=0x%x clears=%u, want the pre-existing sequence",
++              static_cast<int>(st), e.cntl2_before, s.clears);
++        std::printf("%-30s A740 cntl2_before_flush=0x%x (unchanged)\n", "A740 LRZ dir", e.cntl2_before);
++    }
++}
++
+ // Clear extent of a sysmem pass whose render area is smaller than its targets (iceland 0030). nm-gpubench's
+ // pass_fusion_matrix renders a 31 x 29 area (renderTargetWidth/Height, viewport and scissor) of 64 x 64 targets:
+ // pass 1 Clear + Store, pass 2 Load + Store, over a sentinel. Pixels outside the 32 x 32 tile "halo" must keep the
+@@ -1532,13 +1678,15 @@ void test_sysmem_first(uint32_t sf_mode) {
+ int main(int argc, char **argv) {
+     static const char *const kModes[] = {"on",        "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
+                                          "fsync-on",  "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm",
+-                                         "first-off", "first-2",    "vsc-on",    "vsc-off", "narrow-on", "narrow-off"};
++                                         "first-off", "first-2",    "vsc-on",    "vsc-off", "narrow-on", "narrow-off",
++                                         "lrzdir-on", "lrzdir-off"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+         std::fprintf(stderr,
+                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+-                     "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off [batch-dir]\n",
++                     "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
++                     "lrzdir-on|lrzdir-off [batch-dir]\n",
+                      argv[0]);
+         return 2;
+     }
+@@ -1559,6 +1707,22 @@ int main(int argc, char **argv) {
+                     "ones too; fetch passes and the A830 keep GMEM\n");
+         return 0;
+     }
++    // iceland NM-B7: lrzdir-on/lrzdir-off run only the LRZ direction cases (the caller sets
++    // NM_A840_LRZ_DIR=1 for lrzdir-on; read once per process). Default off.
++    const bool lrzdir_on = std::strcmp(argv[1], "lrzdir-on") == 0;
++    const bool lrzdir_off = std::strcmp(argv[1], "lrzdir-off") == 0;
++    if (lrzdir_on || lrzdir_off) {
++        test_lrz_dir(lrzdir_on);
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: LRZ direction %s: %s\n", argv[1],
++                    lrzdir_on ? "valid A840 sysmem LRZ passes flush with enable+fc+disable_on_wrong_dir "
++                                "held (tu_lrz_tiling_end), then reset; direction change still disables"
++                              : "pre-existing disable-then-flush end; direction change disables");
++        return 0;
++    }
+     // iceland NM-UP9: vsc-on/vsc-off run only the HW VSC case (the caller sets NM_A840_VSC=0 for
+     // vsc-off; the switches are read once per process).
+     const bool vsc_on = std::strcmp(argv[1], "vsc-on") == 0;
+-- 
+2.43.0
+

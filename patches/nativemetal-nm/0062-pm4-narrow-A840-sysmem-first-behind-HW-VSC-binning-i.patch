@@ -1,0 +1,257 @@
+From 266f7053b3ed74618056cb32fde2e4c75c2b058c Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 22:41:02 +0200
+Subject: [PATCH 3/8] pm4: narrow A840 sysmem-first behind HW VSC binning
+ (iceland NM-A)
+
+Unscissored A840 passes the GMEM stage will actually bin under HW VSC
+(>=3 tiles and >=4 draws, or 2 tiles and >=16 draws, VSC BO present,
+IB2 on, no indirect draw, pipe plan fits) stay in GMEM instead of
+going to sysmem. Small, few-draw, single-tile, compositor-UBWC and
+no-BO passes keep sysmem; NM_A840_VSC=0 or NM_DISABLE_HW_VSC restores
+the pre-narrowing stream byte for byte, and A7XX is untouched.
+
+Host: 103-test suite + narrow-on/narrow-off cases, chain streams
+identical on both chips, kill-switch streams identical to pristine
+e2e5eb7 with a VSC BO, cffdump UNKNOWN set == NM-UP9 vsc-on set,
+protect-check 0 protected writes.
+---
+ cpp/pm4-a740/src/emitter.cpp                |  37 ++++++-
+ cpp/pm4-a8xx/tests/a8xx_live_route_test.cpp |   8 ++
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp | 112 +++++++++++++++++++-
+ 3 files changed, 151 insertions(+), 6 deletions(-)
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 3a6a6a3..b55773c 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -123,6 +123,13 @@ bool a840_sysmem_clear_area_enabled() {
+ //   NATIVE_METAL_A840_SYSMEM_FIRST=0           off: the stream before 0041, exactly
+ // The boot-line word nm-sysmem-first=0 turns it off for every process (read once from kern.bootargs, whole word, as
+ // nm-fbfetch-drain=0) and wins over the environment. Any other value of the variable is 1.
++// iceland NM-A: with HW VSC binning on gen8 (NM-UP9, NM_A840_VSC default on), this rule is narrowed to the passes
++// binning cannot serve (see a840_vsc_gmem_candidate in emit_batch_impl): a pass the later GMEM stage will actually
++// bin (>=3 tiles and >=4 draws, or 2 tiles and >=16 draws, VSC BO present, IB2 on, no indirect draw, pipe plan OK)
++// stays in GMEM instead of going to sysmem. Small / few-draw / single-tile passes, passes the compositor or
++// small-pass rule already took, and every pass when NM_A840_VSC=0 or NATIVE_METAL_DISABLE_HW_VSC=1 keep the exact
++// stream this rule gave before: NM_A840_VSC=0 (or nm-sysmem-first=0 / NATIVE_METAL_A840_SYSMEM_FIRST=0 for the rule
++// itself) restores it byte for byte. A7XX never enters the branch (chip gate unchanged).
+ uint32_t a840_sysmem_first_mode() {
+     static const uint32_t mode = []() -> uint32_t {
+ #if defined(__APPLE__)
+@@ -2703,6 +2710,27 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     if (att.pixel_format == NM_FMT_NONE) continue;
+                                     a840_compositor_pass = att.layout == NM_LAYOUT_UBWC_4 && att.va != 0ULL;
+                                 }
++                                // iceland NM-A: gen8 sysmem-first narrowing. A pass is a GMEM+VSC candidate only
++                                // when the GMEM stage below will actually bin it: the same tile/draw fit as
++                                // vsc_tile_draw_fit (>=3 tiles with >=4 draws, or 2 tiles with >=16 draws, at most
++                                // 2048 draws), the VSC BO the live ffi path allocates, IB2 on, no indirect draw
++                                // (binning cannot replay one), and a pipe plan that fits. Every conjunct is a
++                                // chip-840 / switch gate the fall-through below already honoured: with
++                                // NM_A840_VSC=0, NATIVE_METAL_DISABLE_HW_VSC=1 or no VSC BO this is false and the
++                                // pass takes sysmem-first exactly as before, and the A7XX arm never computes it.
++                                // Prediction misses are safe: if the later stage still cannot bin the pass, its
++                                // own pre-VSC demotion sends it to sysmem (high_tile_pre_vsc_demote /
++                                // fallback_sysmem), never to an unculled multi-tile replay a rule here chose.
++                                NmA740VscPlan a840_vsc_probe{};
++                                const bool a840_vsc_gmem_candidate =
++                                    limits.chip_id == NM_ADRENO840_CHIP_ID &&
++                                    a840_vsc_enabled() && !hw_vsc_disabled() && vsc_gmem_tiled_1x_enabled() &&
++                                    limits.vsc_bo_va != 0ULL &&
++                                    limits.vsc_bo_bytes >= NM_A740_VSC_MIN_BO_BYTES &&
++                                    limits.enable_gmem_ib2 && !has_indirect_draw &&
++                                    early_draw_count >= 4u && early_draw_count <= 2048u &&
++                                    ((plan.total_tiles >= 3u) || (plan.total_tiles == 2u && early_draw_count >= 16u)) &&
++                                    plan_gmem_vsc_pipes(plan, a840_vsc_probe);
+                                 if (a840_compositor_pass) {
+                                     batch_a840_compositor_sysmem += 1ULL;
+                                     rp.render_mode = NM_RENDER_MODE_SYSMEM;
+@@ -2713,9 +2741,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                            !has_transient_color && !has_memoryless_ds && any_persistent_color) {
+                                     // iceland NMPERF (0041): sysmem-first, see a840_sysmem_first_mode. A scissored
+                                     // pass is taken only in mode 2; in mode 1 it keeps GMEM and is counted.
++                                    // iceland NM-A: a GMEM+VSC candidate is left in GMEM for HW binning instead
++                                    // (not counted in passes; a scissored candidate in mode 1 is still counted in
++                                    // scissor_gmem, as every scissored pass it leaves in GMEM is).
+                                     if (!has_scissor_cmd || a840_sysmem_first_mode() == 2u) {
+-                                        batch_a840_sysmem_first += 1ULL;
+-                                        rp.render_mode = NM_RENDER_MODE_SYSMEM;
++                                        if (!a840_vsc_gmem_candidate) {
++                                            batch_a840_sysmem_first += 1ULL;
++                                            rp.render_mode = NM_RENDER_MODE_SYSMEM;
++                                        }
+                                     } else {
+                                         batch_a840_scissor_gmem += 1ULL;
+                                     }
+diff --git a/cpp/pm4-a8xx/tests/a8xx_live_route_test.cpp b/cpp/pm4-a8xx/tests/a8xx_live_route_test.cpp
+index d416ab2..e6ffa82 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_live_route_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_live_route_test.cpp
+@@ -67,6 +67,14 @@ NmPm4EmitConfig live_cfg(uint32_t chip, bool ib2) {
+     cfg.chip_id = chip;
+     cfg.flags = (ib2 ? NM_PM4_EMIT_FLAG_GMEM_IB2 : 0u) | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+     // No LRZ scratch / tracker here; a8xx_perf_rules_test covers the config that carries them.
++    // iceland NM-A: NM_TEST_VSC_BO=1 puts the 8 MiB VSC BO the live ffi path allocates into the A840
++    // config (gen8 only; unset is the historical config), so the chain batches run the gen8
++    // sysmem-first narrowing / HW VSC path the device takes.
++    const char *test_vsc_bo = std::getenv("NM_TEST_VSC_BO");
++    if (chip == 0x44050a31u && test_vsc_bo && test_vsc_bo[0] == '1' && test_vsc_bo[1] == '\0') {
++        cfg.vsc_bo_va = 0x0000000126000000ULL;
++        cfg.vsc_bo_bytes = 8u * 1024u * 1024u;
++    }
+     return cfg;
+ }
+ 
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index 8f51389..5baf467 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -69,6 +69,8 @@
+ //   fbd-spm   the caller has set only NATIVE_METAL_FB_FETCH_SPM=1
+ //   vsc-on    only the NM-UP9 HW VSC case runs, with no NM_A840_VSC in the environment (default on)
+ //   vsc-off   only the HW VSC case runs, with only NM_A840_VSC=0 set (the 95a61eb gen8 stream)
++//   narrow-on only the iceland NM-A sysmem-first narrowing case runs, with no NM_A840_VSC set (default on)
++//   narrow-off only that case runs, with only NM_A840_VSC=0 set (the pre-narrowing gen8 stream)
+ // The switches are read once per process, so the states are separate runs.
+ //
+ // Framebuffer-fetch drain (iceland 0038; lenzhang/UniXNU-xiaomipad8pro Turnip patch 0007, MIT): in an A840 sysmem
+@@ -1142,6 +1144,91 @@ void test_vsc(bool on, const char *rd_dir) {
+     }
+ }
+ 
++// iceland NM-A: gen8 sysmem-first narrowing. With HW VSC on (no NM_A840_VSC in the environment) and a VSC BO in
++// the live config, an unscissored A840 pass the GMEM stage will bin (>=3 tiles and >=4 draws) stays in GMEM and
++// bins instead of going to sysmem by sysmem-first; few-draw, small, UBWC-compositor and no-BO passes keep sysmem,
++// and with NM_A840_VSC=0 (narrow-off) every A840 pass keeps the pre-narrowing stream. The A740 keeps its HEAD
++// GMEM+VSC stream in both modes.
++void test_vsc_narrow(bool on, const char *rd_dir) {
++    constexpr uint32_t kA840 = 0x44050a31u, kA740 = 0x43050a01u;
++    constexpr uint32_t G = NM_RENDER_MODE_GMEM, L = NM_LOAD_ACTION_LOAD;
++    struct Case {
++        const char *name;
++        uint32_t chip;
++        bool gen8;
++        Pass pass;
++        bool vsc_bo;
++        bool want_gmem_on;   // narrow-on expectation (the A740 bins in both modes)
++        bool want_bin_on;
++        bool want_first_on;  // counted by sysmem-first in narrow-on
++        bool want_first_off; // counted by sysmem-first in narrow-off (NM_A840_VSC=0)
++        const char *rd_name;
++    };
++    const Case cases[] = {
++        {"A840 3392x2400 20 draws", kA840, true, {G, 3392, 2400, 20, L}, true, true, true, false, true, "narrow-a840-big.rd"},
++        {"A840 3392x2400 9 draws", kA840, true, {G, 3392, 2400, 9, L}, true, true, true, false, true, "narrow-a840-9.rd"},
++        {"A840 3392x2400 3 draws", kA840, true, {G, 3392, 2400, 3, L}, true, false, false, true, true, nullptr},
++        {"A840 256x256 1 draw small", kA840, true, {G, 256, 256, 1, L}, true, false, false, false, false, nullptr},
++        {"A840 UBWC 3392x2400 20 draws", kA840, true, {G, 3392, 2400, 20, L, true}, true, false, false, false, false, nullptr},
++        {"A840 3392x2400 20 draws no BO", kA840, true, {G, 3392, 2400, 20, L}, false, false, false, true, true, nullptr},
++        {"A840 depth 3392x2400 20 draws", kA840, true, {G, 3392, 2400, 20, NM_LOAD_ACTION_CLEAR, false, true}, true,
++         true, true, false, true, "narrow-a840-depth.rd"},
++        {"A740 1024x768 20 draws", kA740, false, {G, 1024, 768, 20, L}, true, true, true, false, false, "narrow-a740.rd"},
++    };
++    for (const auto &k : cases) {
++        nm_pm4_a8xx_reset_pass_emit_stats();
++        nm_pm4_a740_reset_pass_emit_stats();
++        const std::vector<uint8_t> batch = make_batch(k.pass, false);
++        NmPm4EmitConfig cfg = live_cfg(k.chip);
++        if (k.vsc_bo) {
++            cfg.vsc_bo_va = kVscVa;
++            cfg.vsc_bo_bytes = 8u * 1024u * 1024u;
++        }
++        NmPm4SegmentedResult r{};
++        const NmEmitStatus st = k.gen8
++            ? nm_pm4_a8xx_emit_batch_inprocess(batch.data(), batch.size(), kAsGen, &cfg, &r)
++            : nm_pm4_a740_emit_batch_inprocess(batch.data(), batch.size(), kAsGen, &cfg, &r);
++        CHECK(st == NM_EMIT_OK && r.words && r.word_count > 0u, "%s: emit rc=%d [%s]", k.name, static_cast<int>(st),
++              k.gen8 ? nm_pm4_a8xx_last_error_detail() : nm_pm4_a740_last_error_detail());
++        if (st != NM_EMIT_OK) continue;
++        std::vector<uint32_t> ib1(r.words, r.words + r.word_count);
++        std::vector<uint32_t> ib2;
++        if (r.ib2_words && r.ib2_word_count > 0u) ib2.assign(r.ib2_words, r.ib2_words + r.ib2_word_count);
++        if (rd_dir && k.rd_name) {
++            const std::string path = std::string(rd_dir) + "/" + k.rd_name;
++            const NmEmitStatus wst = k.gen8 ? nm_pm4_a8xx_write_rd(&r, 0x0000000105000000ULL, path.c_str())
++                                            : nm_pm4_a740_write_rd(&r, 0x0000000105000000ULL, path.c_str());
++            CHECK(wst == NM_EMIT_OK, "%s: write_rd rc=%d", k.name, static_cast<int>(wst));
++            // The batch too, so the live-route test can replay it on either build (base vs new stream diff).
++            const std::string bpath = path.substr(0, path.size() - 3u) + ".batch";
++            std::FILE *bf = std::fopen(bpath.c_str(), "wb");
++            CHECK(bf && std::fwrite(batch.data(), 1, batch.size(), bf) == batch.size(), "write %s", bpath.c_str());
++            if (bf) std::fclose(bf);
++        }
++        if (k.gen8) nm_pm4_a8xx_result_free(&r); else nm_pm4_a740_result_free(&r);
++        NmPm4PassEmitStats ps{};
++        if (k.gen8) nm_pm4_a8xx_get_pass_emit_stats(&ps); else nm_pm4_a740_get_pass_emit_stats(&ps);
++        NmPm4A840SysmemFirstStats sf{};
++        nm_pm4_a8xx_get_a840_sysmem_first(&sf);
++        const VscScan s(ib1, ib2);
++        const bool want_gmem = k.gen8 ? (on ? k.want_gmem_on : k.want_first_off ? false : k.want_gmem_on && false)
++                                     : k.want_gmem_on;
++        const bool want_bin = k.gen8 ? (on ? k.want_bin_on : false) : k.want_bin_on;
++        const bool want_first = on ? k.want_first_on : k.want_first_off;
++        CHECK(ps.gmem_emitted == (want_gmem ? 1u : 0u) && ps.sysmem_emitted == (want_gmem ? 0u : 1u) &&
++                  sf.passes == (want_first ? 1u : 0u) && s.bin_start == (want_bin ? 1u : 0u) &&
++                  s.bin_end == (want_bin ? 1u : 0u),
++              "%s (%s): gmem=%llu sysmem=%llu first=%llu bin_start=%u, want %s%s", k.name, on ? "narrow-on" : "narrow-off",
++              static_cast<unsigned long long>(ps.gmem_emitted), static_cast<unsigned long long>(ps.sysmem_emitted),
++              static_cast<unsigned long long>(sf.passes), s.bin_start, want_gmem ? "GMEM" : "sysmem",
++              want_bin ? " with binning" : "");
++        std::printf("%-32s %s gmem=%llu sysmem=%llu first=%llu bin=%u draws_use=%u draws_other=%u\n", k.name,
++                    on ? "narrow-on " : "narrow-off", static_cast<unsigned long long>(ps.gmem_emitted),
++                    static_cast<unsigned long long>(ps.sysmem_emitted), static_cast<unsigned long long>(sf.passes),
++                    s.bin_start, s.draw_use, s.draw_not_use);
++    }
++}
++
+ // iceland FBF (0038): a 256 x 256 pass into a linear BGRA8 target: BEGIN_PASS, BIND plain, [viewport + scissor],
+ // DRAW, BIND B, DRAW, DRAW, BIND plain, DRAW, END_PASS. B reads colour attachment 0 (framebuffer fetch: fs_flags
+ // bits 8-15 = the colour mask) when `fetch`, else B is the plain pipeline again.
+@@ -1443,15 +1530,15 @@ void test_sysmem_first(uint32_t sf_mode) {
+ } // namespace
+ 
+ int main(int argc, char **argv) {
+-    static const char *const kModes[] = {"on",       "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
+-                                         "fsync-on", "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm",
+-                                         "first-off", "first-2",    "vsc-on",    "vsc-off"};
++    static const char *const kModes[] = {"on",        "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
++                                         "fsync-on",  "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm",
++                                         "first-off", "first-2",    "vsc-on",    "vsc-off", "narrow-on", "narrow-off"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+         std::fprintf(stderr,
+                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+-                     "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off [batch-dir]\n",
++                     "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off [batch-dir]\n",
+                      argv[0]);
+         return 2;
+     }
+@@ -1489,6 +1576,23 @@ int main(int argc, char **argv) {
+                              "A740 keeps its HEAD binning");
+         return 0;
+     }
++    // iceland NM-A: narrow-on/narrow-off run only the sysmem-first narrowing case (the caller sets
++    // NM_A840_VSC=0 for narrow-off; the switches are read once per process).
++    const bool narrow_on = std::strcmp(argv[1], "narrow-on") == 0;
++    const bool narrow_off = std::strcmp(argv[1], "narrow-off") == 0;
++    if (narrow_on || narrow_off) {
++        test_vsc_narrow(narrow_on, argc == 3 ? argv[2] : nullptr);
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: gen8 sysmem-first narrowing %s: %s\n", argv[1],
++                    narrow_on ? "A840 passes the GMEM stage will bin stay GMEM+VSC with a VSC BO; few-draw, "
++                                "small, UBWC-compositor and no-BO passes keep sysmem; A740 unchanged"
++                              : "NM_A840_VSC=0: every A840 pass keeps the pre-narrowing sysmem-first stream; "
++                                "A740 unchanged");
++        return 0;
++    }
+     const bool comp_off = std::strcmp(argv[1], "comp-off") == 0;
+     const bool lrz_off = std::strcmp(argv[1], "lrz-off") == 0;
+     const bool clear_off = std::strcmp(argv[1], "clear-off") == 0;
+-- 
+2.43.0
+

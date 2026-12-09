@@ -1,0 +1,437 @@
+From 5756b8a1dc8af14dabac8b916ca24aea8cf46c86 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 22:59:30 +0200
+Subject: [PATCH 1/8] mesa: move the pin from becd7d175819 to 1b7dfc3d56f4
+ (mesa/mesa main, contains !47215)
+
+Frozen pin is the mesa/mesa main tip at 2026-12-09T20:24:30Z: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (2026-12-09T19:50:39Z, tree b7eb8787f9d499670539a56cf22f57748a579eae, VERSION 27.0.0-devel). Containment of !47215 is direct: its two commits ae269c127315 and 4a8bf17d0347 (head) sit in main history 7-8 back from the tip (GitLab commits list; git merge-base --is-ancestor in a depth-300 blobless fetch of main says YES for the head and for the old becd pin); becd..main is 56 commits and contains the !47215 head. merge_commit_sha is null for marge-bot merges in this API, so ancestry is proven against the MR head sha instead. Of those 56 commits only the two !47215 commits touch freedreno registers/tu_shader/devices/ir3.
+
+Registers: exactly 2 of 19 vendored XMLs differ from becd (adreno/a6xx.xml, adreno/a8xx_enums.xml - precisely !47215's register files); freedreno_pm4.h and gen_header.py unchanged. Generated a6xx.xml.h/a6xx-pack.xml.h regenerated bit-exact (tools/verify_mesa_pin.py PASS, 11 headers) and manifests/mesa_pin.json rewritten; a8xx_enums.xml.h regenerated too (it is included by NM but outside GEN_SPECS; the unchanged a8xx_descriptors.xml.h reproduces bit-exact as control). !47215 splits SP_PS_CNTL_1 into A7XX (no WAVE_PAIR_MODE field) and A8XX- variants with typed enum a8xx_wave_pair_mode (A8XX_WAVE_PAIR_ENABLE=0); NM pm4 does not set wave_pair_mode, so packed bits are 0 on both chips exactly as at becd. One derivation citation updated for the +1 line shift at freedreno_devices.py:1437 (descriptors_a740.cpp:1596-1604 -> 1597-1605); all other cited sites are line-identical between the pins.
+
+Host proof (lane nmup10/mesa2): verify_mesa_pin PASS; cargo with CI skip list rc=0 (schema+plan+backend 23+45+4 passed, ffi host-mock 37 passed); 103-test host C++ suite 103 PASS/0 FAIL on both new tree and the e2e5eb7 baseline; all 17 example streams (8x A7XX 0x43050a01, 9x A840 0x44050a31) and desc.rd byte-identical to baseline - the !47215 occupancy changes live in the ir3 compiler libraries/dev_info, which the pm4 pack path does not exercise, and SP_PS_CNTL_1 bits are unchanged; new cffdump 0 unknowns on all 18 streams; protect-check PASS.
+---
+ README.md                                     |  2 +-
+ cpp/pm4-a740/README.md                        |  2 +-
+ .../include/pm4_a740/mesa_a740_regs.hpp       |  2 +-
+ cpp/pm4-a740/src/descriptors_a740.cpp         |  2 +-
+ .../mesa-registers/generated/a6xx-pack.xml.h  | 42 ++++++++++++++++---
+ .../mesa-registers/generated/a6xx.xml.h       | 35 +++++++++++++---
+ .../mesa-registers/generated/a8xx_enums.xml.h |  5 +++
+ .../mesa-registers/xml/adreno/a6xx.xml        |  8 +++-
+ .../mesa-registers/xml/adreno/a8xx_enums.xml  |  9 ++++
+ .../include/pm4_a830/mesa_a830_regs.hpp       |  2 +-
+ .../scripts/run-sheng-full-hw-loop.sh         |  2 +-
+ manifests/mesa_pin.json                       | 22 +++++-----
+ manifests/xnu_mesa_audit.json                 |  4 +-
+ rust/metal-plan/src/lib.rs                    |  2 +-
+ rust/native-metal-v2-ffi/src/lib.rs           |  2 +-
+ tools/verify_mesa_pin.py                      |  6 +--
+ 16 files changed, 109 insertions(+), 38 deletions(-)
+
+diff --git a/README.md b/README.md
+index d823bd8..e5aee2c 100644
+--- a/README.md
++++ b/README.md
+@@ -34,7 +34,7 @@ rust/metal-plan/                 Platform-agnostic render-pass / GMEM / UBWC4 /
+ - `rust/backend-linux-msm/`: Linux `drm/msm` ioctl backend plus `devfreq`/OPP/thermal/performance-counter readers for direct silicon verification.
+ - `rust/runner-tablet/`: Static `musl` BusyBox executor (`pm4-runner`) for live Adreno 740 hardware tests.
+ - `rust/harness-host/`: Host-side hardware regression and microbenchmark harness (`smoke-3d`, `smoke-frame2`, GMEM/FP16 probes).
+-- `cpp/pm4-a740/`: Adreno 740 PM4 emitter (Sysmem, GMEM, UBWC4, MSAA 4×, multi-MRT, indirect draws, primitive restart, per-tile state management) using pinned upstream Mesa headers (`becd7d175819`).
++- `cpp/pm4-a740/`: Adreno 740 PM4 emitter (Sysmem, GMEM, UBWC4, MSAA 4×, multi-MRT, indirect draws, primitive restart, per-tile state management) using pinned upstream Mesa headers (`1b7dfc3d56f4`).
+ - `cpp/air-to-nir/`: Direct Apple AIR bitcode → Mesa NIR → Adreno 740 IR3 compiler (`air-to-nir-v9`), stitching graph lowering, and atomic POSIX disk cache.
+ - `cpp/compiler-shim/`: Thin C ABI shader compilation shim.
+ - `objc/NativeAdrenoMetalV2/`: macOS `arm64e` Metal bundle (`MTLDevice`, queues, command buffers, render/compute/blit encoders, `IOSurface` import + 32B-pitch GPU shadow backing, `RustPacBoundary.c`).
+diff --git a/cpp/pm4-a740/README.md b/cpp/pm4-a740/README.md
+index 11c83bd..b24150f 100644
+--- a/cpp/pm4-a740/README.md
++++ b/cpp/pm4-a740/README.md
+@@ -1,6 +1,6 @@
+ # `cpp/pm4-a740` — Adreno 740 PM4 Emitter
+ 
+-Directly `#include`s pinned upstream Mesa generated headers (`becd7d175819317c499b75eaa742529b4fb7a092`) stored in `third_party/mesa-registers/` (verified bit-exact by `tools/verify_mesa_pin.py`).
++Directly `#include`s pinned upstream Mesa generated headers (`1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49`) stored in `third_party/mesa-registers/` (verified bit-exact by `tools/verify_mesa_pin.py`).
+ 
+ Enforces Contract 2 & Contract 3:
+ - Read-only consumption of immutable `NmCommandBatch` blobs (zero raw pointers, zero resource ownership).
+diff --git a/cpp/pm4-a740/include/pm4_a740/mesa_a740_regs.hpp b/cpp/pm4-a740/include/pm4_a740/mesa_a740_regs.hpp
+index f9eb7f9..84df4d0 100644
+--- a/cpp/pm4-a740/include/pm4_a740/mesa_a740_regs.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/mesa_a740_regs.hpp
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Direct inclusion of upstream pinned Mesa generated A740 register/PM4 headers
+-// (commit becd7d175819317c499b75eaa742529b4fb7a092, verified by tools/verify_mesa_pin.py).
++// (commit 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49, verified by tools/verify_mesa_pin.py).
+ #pragma once
+ 
+ #include <bit>
+diff --git a/cpp/pm4-a740/src/descriptors_a740.cpp b/cpp/pm4-a740/src/descriptors_a740.cpp
+index bca50cd..8038be4 100644
+--- a/cpp/pm4-a740/src/descriptors_a740.cpp
++++ b/cpp/pm4-a740/src/descriptors_a740.cpp
+@@ -241,7 +241,7 @@ bool map_tex_format(uint16_t fmt, uint16_t layout, enum a6xx_format &hw_fmt,
+         // Depth24Stencil8 (gen8 only, gated in the front end): single packed Z24+S8 plane.
+         // Turnip fd6_format_table.c:224-226 (Z24_UNORM_S8_UINT tex=rb=FMT6_Z24_UNORM_S8_UINT);
+         // the stencil-aspect view X24S8_UINT samples FMT6_Z24_UINT_S8_UINT (fd6_view.cc:252-253,
+-        // has_z24uint_s8uint on the A840's a7xx_base chain, freedreno_devices.py:809,1596-1604).
++        // has_z24uint_s8uint on the A840's a7xx_base chain, freedreno_devices.py:809,1597-1605).
+         case NM_FMT_DEPTH24_STENCIL8:
+             hw_fmt = FMT6_Z24_UNORM_S8_UINT;
+             return true;
+diff --git a/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx-pack.xml.h b/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx-pack.xml.h
+index c378f04..51895e0 100644
+--- a/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx-pack.xml.h
++++ b/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx-pack.xml.h
+@@ -21448,7 +21448,6 @@ struct A7XX_SP_PS_CNTL_1 {
+     uint32_t							sysval_regs_count;
+     bool							defer_wave_alloc_dis;
+     uint32_t							evict_buf_mode;
+-    uint32_t							wave_pair_mode;
+     uint32_t							num_total_var;
+     uint32_t							dword;
+     uint32_t							unknown;
+@@ -21456,6 +21455,18 @@ struct A7XX_SP_PS_CNTL_1 {
+ 
+ #define A7XX_SP_PS_CNTL_1(...) pack_A7XX_SP_PS_CNTL_1(__struct_cast(A7XX_SP_PS_CNTL_1) { __VA_ARGS__ })
+ 
++struct A8XX_SP_PS_CNTL_1 {
++    uint32_t							sysval_regs_count;
++    bool							defer_wave_alloc_dis;
++    uint32_t							evict_buf_mode;
++    uint32_t							num_total_var;
++    enum a8xx_wave_pair_mode					wave_pair_mode;
++    uint32_t							dword;
++    uint32_t							unknown;
++};
++
++#define A8XX_SP_PS_CNTL_1(...) pack_A8XX_SP_PS_CNTL_1(__struct_cast(A8XX_SP_PS_CNTL_1) { __VA_ARGS__ })
++
+ struct A6XX_HLSQ_LOAD_STATE_GEOM_CMD {
+     uint32_t							dword;
+     uint32_t							unknown;
+@@ -58540,12 +58551,13 @@ __SP_VRS_CONFIG(struct __SP_VRS_CONFIG fields) {
+ #endif /* __cplusplus */
+ #ifdef __cplusplus
+ struct __SP_PS_CNTL_1 {
+-    /* A7XX- fields: */
++    /* A7XX fields: */
+     uint32_t							sysval_regs_count;
+     bool							defer_wave_alloc_dis;
+     uint32_t							evict_buf_mode;
+-    uint32_t							wave_pair_mode;
+     uint32_t							num_total_var;
++    /* A8XX- fields: */
++    enum a8xx_wave_pair_mode					wave_pair_mode;
+     /* fallback fields: */
+     uint32_t							unknown;
+     uint32_t							dword;
+@@ -58553,12 +58565,30 @@ struct __SP_PS_CNTL_1 {
+ template <chip CHIP>
+ static CONSTEXPR inline struct fd_reg_pair
+ __SP_PS_CNTL_1(struct __SP_PS_CNTL_1 fields) {
+-  if (CHIP >= A7XX) {
++  if (CHIP == A7XX) {
+ #ifndef NDEBUG
+     assert((fields.sysval_regs_count                 & 0xffffff00) == 0);
+     assert((fields.evict_buf_mode                    & 0xfffffffc) == 0);
+-    assert((fields.wave_pair_mode                    & 0xfffffffc) == 0);
+     assert((fields.num_total_var                     & 0xffffff00) == 0);
++    assert((fields.unknown                           & 0x001fe7ff) == 0);
++#endif
++
++    return (struct fd_reg_pair) {
++        .reg = (uint32_t)0x0000a9ae,
++        .value =
++            (fields.sysval_regs_count                 <<  0) |
++            (fields.defer_wave_alloc_dis              <<  8) |
++            (fields.evict_buf_mode                    <<  9) |
++            (fields.num_total_var                     << 13) |
++            fields.unknown | fields.dword,
++    };
++  } else
++  if (CHIP >= A8XX) {
++#ifndef NDEBUG
++    assert((fields.sysval_regs_count                 & 0xffffff00) == 0);
++    assert((fields.evict_buf_mode                    & 0xfffffffc) == 0);
++    assert((fields.num_total_var                     & 0xffffff00) == 0);
++    assert((fields.wave_pair_mode                    & 0xfffffffc) == 0);
+     assert((fields.unknown                           & 0x001fffff) == 0);
+ #endif
+ 
+@@ -58568,8 +58598,8 @@ __SP_PS_CNTL_1(struct __SP_PS_CNTL_1 fields) {
+             (fields.sysval_regs_count                 <<  0) |
+             (fields.defer_wave_alloc_dis              <<  8) |
+             (fields.evict_buf_mode                    <<  9) |
+-            (fields.wave_pair_mode                    << 11) |
+             (fields.num_total_var                     << 13) |
++            (fields.wave_pair_mode                    << 11) |
+             fields.unknown | fields.dword,
+     };
+   } else
+diff --git a/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx.xml.h b/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx.xml.h
+index a654453..d909c5e 100644
+--- a/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx.xml.h
++++ b/cpp/pm4-a740/third_party/mesa-registers/generated/a6xx.xml.h
+@@ -14545,12 +14545,6 @@ static CONSTEXPR inline uint32_t A7XX_SP_PS_CNTL_1_EVICT_BUF_MODE(uint32_t val)
+ {
+ 	return ((val) << A7XX_SP_PS_CNTL_1_EVICT_BUF_MODE__SHIFT) & A7XX_SP_PS_CNTL_1_EVICT_BUF_MODE__MASK;
+ }
+-#define A7XX_SP_PS_CNTL_1_WAVE_PAIR_MODE__MASK			0x00001800
+-#define A7XX_SP_PS_CNTL_1_WAVE_PAIR_MODE__SHIFT			11
+-static CONSTEXPR inline uint32_t A7XX_SP_PS_CNTL_1_WAVE_PAIR_MODE(uint32_t val)
+-{
+-	return ((val) << A7XX_SP_PS_CNTL_1_WAVE_PAIR_MODE__SHIFT) & A7XX_SP_PS_CNTL_1_WAVE_PAIR_MODE__MASK;
+-}
+ #define A7XX_SP_PS_CNTL_1_NUM_TOTAL_VAR__MASK			0x001fe000
+ #define A7XX_SP_PS_CNTL_1_NUM_TOTAL_VAR__SHIFT			13
+ static CONSTEXPR inline uint32_t A7XX_SP_PS_CNTL_1_NUM_TOTAL_VAR(uint32_t val)
+@@ -14559,6 +14553,34 @@ static CONSTEXPR inline uint32_t A7XX_SP_PS_CNTL_1_NUM_TOTAL_VAR(uint32_t val)
+ }
+ 
+ 
++#define REG_A8XX_SP_PS_CNTL_1					__FD_DEPRECATED 0x0000a9ae
++#define A8XX_SP_PS_CNTL_1_SYSVAL_REGS_COUNT__MASK		0x000000ff
++#define A8XX_SP_PS_CNTL_1_SYSVAL_REGS_COUNT__SHIFT		0
++static CONSTEXPR inline uint32_t A8XX_SP_PS_CNTL_1_SYSVAL_REGS_COUNT(uint32_t val)
++{
++	return ((val) << A8XX_SP_PS_CNTL_1_SYSVAL_REGS_COUNT__SHIFT) & A8XX_SP_PS_CNTL_1_SYSVAL_REGS_COUNT__MASK;
++}
++#define A8XX_SP_PS_CNTL_1_DEFER_WAVE_ALLOC_DIS			0x00000100
++#define A8XX_SP_PS_CNTL_1_EVICT_BUF_MODE__MASK			0x00000600
++#define A8XX_SP_PS_CNTL_1_EVICT_BUF_MODE__SHIFT			9
++static CONSTEXPR inline uint32_t A8XX_SP_PS_CNTL_1_EVICT_BUF_MODE(uint32_t val)
++{
++	return ((val) << A8XX_SP_PS_CNTL_1_EVICT_BUF_MODE__SHIFT) & A8XX_SP_PS_CNTL_1_EVICT_BUF_MODE__MASK;
++}
++#define A8XX_SP_PS_CNTL_1_NUM_TOTAL_VAR__MASK			0x001fe000
++#define A8XX_SP_PS_CNTL_1_NUM_TOTAL_VAR__SHIFT			13
++static CONSTEXPR inline uint32_t A8XX_SP_PS_CNTL_1_NUM_TOTAL_VAR(uint32_t val)
++{
++	return ((val) << A8XX_SP_PS_CNTL_1_NUM_TOTAL_VAR__SHIFT) & A8XX_SP_PS_CNTL_1_NUM_TOTAL_VAR__MASK;
++}
++#define A8XX_SP_PS_CNTL_1_WAVE_PAIR_MODE__MASK			0x00001800
++#define A8XX_SP_PS_CNTL_1_WAVE_PAIR_MODE__SHIFT			11
++static CONSTEXPR inline uint32_t A8XX_SP_PS_CNTL_1_WAVE_PAIR_MODE(enum a8xx_wave_pair_mode val)
++{
++	return ((val) << A8XX_SP_PS_CNTL_1_WAVE_PAIR_MODE__SHIFT) & A8XX_SP_PS_CNTL_1_WAVE_PAIR_MODE__MASK;
++}
++
++
+ #define REG_A6XX_HLSQ_LOAD_STATE_GEOM_CMD			0x0000b820
+ 
+ 
+@@ -18351,6 +18373,7 @@ template<> constexpr inline uint16_t DRAW_REGS<A8XX>[] = {
+ 	0xa9a6,
+ 	0xa9a7,
+ 	0xa9a9,
++	0xa9ae,
+ 	0xa9c6,
+ 	0xa9e0,
+ 	0xa9e1,
+diff --git a/cpp/pm4-a740/third_party/mesa-registers/generated/a8xx_enums.xml.h b/cpp/pm4-a740/third_party/mesa-registers/generated/a8xx_enums.xml.h
+index c274d8f..7cedad4 100644
+--- a/cpp/pm4-a740/third_party/mesa-registers/generated/a8xx_enums.xml.h
++++ b/cpp/pm4-a740/third_party/mesa-registers/generated/a8xx_enums.xml.h
+@@ -314,6 +314,11 @@ enum a8xx_tex_swiz {
+ 	A8XX_SWIZ_W = 6,
+ };
+ 
++enum a8xx_wave_pair_mode {
++	A8XX_WAVE_PAIR_ENABLE = 0,
++	A8XX_WAVE_PAIR_DISABLE = 1,
++};
++
+ #ifdef __cplusplus
+ #endif
+ #endif /* A8XX_ENUMS_XML */
+diff --git a/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a6xx.xml b/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a6xx.xml
+index f5079fc..9462058 100644
+--- a/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a6xx.xml
++++ b/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a6xx.xml
+@@ -4663,12 +4663,16 @@ by a particular renderpass/blit.
+ 		<bitfield name="PRIMITIVE_FSR_ENABLE" pos="3" type="boolean"/>
+ 	</reg32>
+ 
+-	<reg32 offset="0xa9ae" name="SP_PS_CNTL_1" variants="A7XX-" usage="draw">
++	<bitset name="a7xx_sp_ps_cntl_1" inline="yes">
+ 		<bitfield name="SYSVAL_REGS_COUNT" low="0" high="7" type="uint"/>
+ 		<bitfield name="DEFER_WAVE_ALLOC_DIS" pos="8" type="boolean"/>
+ 		<bitfield name="EVICT_BUF_MODE" low="9" high="10"/>
+-		<bitfield name="WAVE_PAIR_MODE" low="11" high="12"/>
+ 		<bitfield name="NUM_TOTAL_VAR" low="13" high="20"/>
++	</bitset>
++
++	<reg32 offset="0xa9ae" name="SP_PS_CNTL_1" variants="A7XX" type="a7xx_sp_ps_cntl_1" usage="draw"/>
++	<reg32 offset="0xa9ae" name="SP_PS_CNTL_1" variants="A8XX-" type="a7xx_sp_ps_cntl_1" usage="draw">
++		<bitfield name="WAVE_PAIR_MODE" low="11" high="12" type="a8xx_wave_pair_mode"/>
+ 	</reg32>
+ 
+ 	<reg32 offset="0xb820" name="HLSQ_LOAD_STATE_GEOM_CMD"/>
+diff --git a/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a8xx_enums.xml b/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a8xx_enums.xml
+index c842db8..38f1060 100644
+--- a/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a8xx_enums.xml
++++ b/cpp/pm4-a740/third_party/mesa-registers/xml/adreno/a8xx_enums.xml
+@@ -296,4 +296,13 @@ xsi:schemaLocation="https://gitlab.freedesktop.org/freedreno/ rules-fd.xsd">
+ 	<value name="A8XX_SWIZ_W" value="6"/>
+ </enum>
+ 
++<enum name="a8xx_wave_pair_mode">
++	<doc>
++		How FS wave pairs are dispatched. With A8XX_WAVE_PAIR_ENABLE
++		two wave pairs are dispatched and get registers together.
++	</doc>
++	<value name="A8XX_WAVE_PAIR_ENABLE" value="0"/>
++	<value name="A8XX_WAVE_PAIR_DISABLE" value="1"/>
++</enum>
++
+ </database>
+diff --git a/cpp/pm4-a830/include/pm4_a830/mesa_a830_regs.hpp b/cpp/pm4-a830/include/pm4_a830/mesa_a830_regs.hpp
+index 1455ae7..60b3fdd 100644
+--- a/cpp/pm4-a830/include/pm4_a830/mesa_a830_regs.hpp
++++ b/cpp/pm4-a830/include/pm4_a830/mesa_a830_regs.hpp
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Direct inclusion of upstream pinned Mesa generated A830 / Gen8 register & PM4 headers
+-// (commit becd7d175819317c499b75eaa742529b4fb7a092, verified by tools/verify_mesa_pin.py).
++// (commit 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49, verified by tools/verify_mesa_pin.py).
+ #pragma once
+ 
+ #include <bit>
+diff --git a/linux-busybox/scripts/run-sheng-full-hw-loop.sh b/linux-busybox/scripts/run-sheng-full-hw-loop.sh
+index fcaa223..783c804 100755
+--- a/linux-busybox/scripts/run-sheng-full-hw-loop.sh
++++ b/linux-busybox/scripts/run-sheng-full-hw-loop.sh
+@@ -503,7 +503,7 @@ FLAG_IS_RESPONSE = 1 << 0
+ FLAG_IS_ERROR = 1 << 1
+ EXPECTED_CHIP_ID = 0x43050A01
+ 
+-# Pinned Mesa becd7d175819 Adreno 740 PM4 Type-7 constants (freedreno_pm4.h / adreno_pm4.xml.h / a6xx.xml.h)
++# Pinned Mesa 1b7dfc3d56f4 Adreno 740 PM4 Type-7 constants (freedreno_pm4.h / adreno_pm4.xml.h / a6xx.xml.h)
+ CP_TYPE7_PKT = 0x70000000
+ CP_NOP = 16
+ CP_WAIT_MEM_WRITES = 18
+diff --git a/manifests/mesa_pin.json b/manifests/mesa_pin.json
+index 75f9c4f..64a569f 100644
+--- a/manifests/mesa_pin.json
++++ b/manifests/mesa_pin.json
+@@ -1,23 +1,23 @@
+ {
+   "schema": "nativemetal-mesa-pin/v1",
+   "mesa_repository": "https://gitlab.freedesktop.org/mesa/mesa",
+-  "mesa_commit": "becd7d175819317c499b75eaa742529b4fb7a092",
+-  "mesa_tree": "44ddd01ec0834991954d955b24e98d0b15fa23eb",
+-  "provenance": "Clean upstream src/freedreno/registers + src/freedreno/common/freedreno_pm4.h from mesa/mesa main becd7d175819317c499b75eaa742529b4fb7a092",
++  "mesa_commit": "1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49",
++  "mesa_tree": "b7eb8787f9d499670539a56cf22f57748a579eae",
++  "provenance": "Clean upstream src/freedreno/registers + src/freedreno/common/freedreno_pm4.h from mesa/mesa main 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49",
+   "all_headers_bit_exact_reproduced": true,
+   "generated_headers": {
+     "a6xx.xml.h": {
+       "xml_source": "adreno/a6xx.xml",
+       "mode": "c-defines",
+-      "bytes": 627929,
+-      "sha256": "e461e7b6704843a2afc673b48b029549a37114061a376f216c657b170149513c",
++      "bytes": 628977,
++      "sha256": "d3de99fde298ee6bde094bd2f625fb191d558059a7c39986ef7ef3fc59db1977",
+       "reproduced_bit_exact": true
+     },
+     "a6xx-pack.xml.h": {
+       "xml_source": "adreno/a6xx.xml",
+       "mode": "c-pack-structs",
+-      "bytes": 1877174,
+-      "sha256": "ade7ac80859690ed6fe09c7949ef288ebc75659b34b4abf43e14050a752e2647",
++      "bytes": 1878299,
++      "sha256": "58319f1b795d2d56f53c4ad08b6945fcfa53f9126489c5701bdb885262bf4653",
+       "reproduced_bit_exact": true
+     },
+     "a6xx_descriptors.xml.h": {
+@@ -86,8 +86,8 @@
+   },
+   "source_files": {
+     "xml/adreno/a6xx.xml": {
+-      "bytes": 282511,
+-      "sha256": "b24f28a603466b57fbfa9d1fbd93120489831f36be132016c73be7a66f997f4c"
++      "bytes": 282723,
++      "sha256": "34cb733cf172df5520b6c9883a1e4a1db9b8a75bca16a7b77ff78486a9be23e4"
+     },
+     "xml/adreno/a6xx_descriptors.xml": {
+       "bytes": 8874,
+@@ -118,8 +118,8 @@
+       "sha256": "9cd1aef6e79b34e70ab302357b1bf38cebe37fb375aad15b8a06520399eabf51"
+     },
+     "xml/adreno/a8xx_enums.xml": {
+-      "bytes": 15388,
+-      "sha256": "18d5d8f4871125be7a0fc6d99c33269779532180ced872f33e508be02fc6ceeb"
++      "bytes": 15668,
++      "sha256": "dcfadd9e7abc8b7c1c21f66f633f027ef131007f100e2ee34c20144d2659ce9c"
+     },
+     "xml/adreno/a8xx_perfcntrs.xml": {
+       "bytes": 115927,
+diff --git a/manifests/xnu_mesa_audit.json b/manifests/xnu_mesa_audit.json
+index a2aa38c..088136d 100644
+--- a/manifests/xnu_mesa_audit.json
++++ b/manifests/xnu_mesa_audit.json
+@@ -108,8 +108,8 @@
+   "mesa_pin": {
+     "source_pin_file": "scripts/data/adreno-compiler-inputs.json",
+     "repository": "https://gitlab.freedesktop.org/mesa/mesa",
+-    "commit": "becd7d175819317c499b75eaa742529b4fb7a092",
+-    "tree": "44ddd01ec0834991954d955b24e98d0b15fa23eb",
++    "commit": "1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49",
++    "tree": "b7eb8787f9d499670539a56cf22f57748a579eae",
+     "vm_source_dirs": [
+       "~/Developer/UniXNU-build/src/UniXNU/.cache/mesa-work",
+       "~/Developer/UniXNU-build/experiments/gpu-golden-capture/work/mesa-work"
+diff --git a/rust/metal-plan/src/lib.rs b/rust/metal-plan/src/lib.rs
+index f8fa369..3fbef40 100644
+--- a/rust/metal-plan/src/lib.rs
++++ b/rust/metal-plan/src/lib.rs
+@@ -456,7 +456,7 @@ mod tests {
+         // PipelineCacheKey rejects missing linked functions (Contract 7)
+         let mut key = PipelineCacheKeyInput {
+             chip_id: ADRENO740_CHIP_ID,
+-            compiler_rev: "mesa-becd7d175819".into(),
++            compiler_rev: "mesa-1b7dfc3d56f4".into(),
+             shader_abi: 1,
+             shader_content_hash: [1u8; 32],
+             function_constants_hash: [2u8; 32],
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 6ce1614..68f7874 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -10232,7 +10232,7 @@ mod tests {
+         assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+ 
+         // 10-dimension PipelineCacheKey FFI + Contract 7 missing linked function rejection
+-        let rev = b"air-to-nir-mesa-becd7d17\0";
++        let rev = b"air-to-nir-mesa-1b7dfc3d\0";
+         let sh = [0x11u8; 32];
+         let fc = [0x22u8; 32];
+         let rl = [0x33u8; 32];
+diff --git a/tools/verify_mesa_pin.py b/tools/verify_mesa_pin.py
+index 6cedec4..20d21db 100755
+--- a/tools/verify_mesa_pin.py
++++ b/tools/verify_mesa_pin.py
+@@ -10,8 +10,8 @@ import sys
+ from pathlib import Path
+ 
+ MESA_REPO = "https://gitlab.freedesktop.org/mesa/mesa"
+-MESA_COMMIT = "becd7d175819317c499b75eaa742529b4fb7a092"
+-MESA_TREE = "44ddd01ec0834991954d955b24e98d0b15fa23eb"
++MESA_COMMIT = "1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49"
++MESA_TREE = "b7eb8787f9d499670539a56cf22f57748a579eae"
+ 
+ GEN_SPECS = [
+     ("adreno/a6xx.xml", "c-defines", "a6xx.xml.h"),
+@@ -96,7 +96,7 @@ def main() -> int:
+         "mesa_repository": MESA_REPO,
+         "mesa_commit": MESA_COMMIT,
+         "mesa_tree": MESA_TREE,
+-        "provenance": "Clean upstream src/freedreno/registers + src/freedreno/common/freedreno_pm4.h from mesa/mesa main becd7d175819317c499b75eaa742529b4fb7a092",
++        "provenance": "Clean upstream src/freedreno/registers + src/freedreno/common/freedreno_pm4.h from mesa/mesa main 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49",
+         "all_headers_bit_exact_reproduced": len(mismatches) == 0,
+         "generated_headers": repro_results,
+         "source_files": extra_files,
+-- 
+2.43.0
+

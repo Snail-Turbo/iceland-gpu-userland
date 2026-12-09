@@ -1,0 +1,488 @@
+From c0db24438c51028421d9c5b175a518bb1b91ec22 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 22:42:25 +0200
+Subject: [PATCH 7/8] pm4/rust: gen8 perf-counter sample command behind
+ NM_A840_PERFCTR (NM-B7 row 33)
+
+New NM_CMD_SAMPLE_PERF_COUNTERS (34) end to end: schema (json/C/Rust),
+metal-plan PlannedOp + FFI nm_v2_batch_sample_perf_counters (88-byte
+bounds-checked entry), and the gen8 emitter case. The emitter programs a
+fixed 10-counter A8XX catalogue (CP[1..2], RBBM/PC/VPC/TSE/RAS/UCHE/RB/LRZ
+slot 0; a8xx_perfcntrs.json enums) and CP_REG_TO_MEM-reads timestamp +
+values to the dst BO. Protect analysis (nmb/scripts/perfctr_protect.py
+against gain9 hakios_iceland_gpu.c protect[]): every catalogue SEL reg is
+CP-writable (only reserved CP_SEL[0] is NORDWR), counter regs RDONLY, so
+no kernel allowlist change is needed for this path. Default on gen8
+(NM_A840_PERFCTR=0 rejects honestly); A7XX rejects. Slice-aperture groups
+(SP/VFD/TP) stay out (kernel UAPI owns them on Linux gen8). No ObjC caller
+yet: MTLCounterSampleBuffer/supportsGPUStatistics stay NO (STATUS).
+
+Host: perfctr-on/off PM4 decode tests; hosttest 107 PASS; FFI test passes,
+metal-plan/FFI failures identical to base (bc1 + 4 pre-existing);
+verify_schemas PASS; example .rd byte-identical both chips.
+---
+ cpp/pm4-a740/src/emitter.cpp                | 78 +++++++++++++++++
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp | 95 ++++++++++++++++++++-
+ objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h |  3 +
+ rust/metal-plan/src/batch_builder.rs        | 54 ++++++++++++
+ rust/native-metal-v2-ffi/src/lib.rs         | 69 +++++++++++++++
+ schema/command_batch.schema                 |  1 +
+ schema/include/native_metal/command_batch.h |  1 +
+ schema/rust/src/command_batch.rs            |  1 +
+ 8 files changed, 299 insertions(+), 3 deletions(-)
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index b55773c..ca7b108 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -248,6 +248,16 @@ bool a840_vsc_enabled() {
+     return enabled;
+ }
+ 
++// NM_A840_PERFCTR (read once): gen8 perf-counter sampling is on by default; =0 makes
++// NM_CMD_SAMPLE_PERF_COUNTERS an honest NM_EMIT_ERR_UNSUPPORTED_FEATURE. A7XX never samples.
++[[maybe_unused]] bool a840_perfctr_enabled() {
++    static const bool enabled = []() {
++        const char *env = std::getenv("NM_A840_PERFCTR");
++        return !(env && env[0] == '0');
++    }();
++    return enabled;
++}
++
+ bool vsc_gmem_tiled_1x_enabled() {
+     static const bool enabled = []() {
+         const char *env = std::getenv("NATIVE_METAL_VSC_GMEM_TILED_1X");
+@@ -7006,6 +7016,74 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 break;
+             }
+ 
++            case NM_CMD_SAMPLE_PERF_COUNTERS: {
++                // iceland NM-B7 (row 33): gen8-only fixed-catalogue perf-counter sample.
++                // Entry (88 bytes at dst_va): [0] CP_ALWAYS_ON_COUNTER timestamp, then ten
++                // u64 counter values in the catalogue order below. Selects are the A8XX
++                // a8xx_perfcntrs.json groups whose SEL regs are CP-writable under the kernel
++                // protect table (gain9 hakios_iceland_gpu.c protect[]; analysis in
++                // nmb/scripts/perfctr_protect.py): CP_SEL[1..2] (slot 0 is the one protected,
++                // reserved reg), RBBM/PC/VPC/TSE/RAS/UCHE/RB/LRZ slot 0. Counter-value regs
++                // are RDONLY-protected (CP reads allowed). Slice-aperture groups (SP/VFD/TP)
++                // are deliberately absent in v1: kernel UAPI owns slice selection on Linux
++                // (Turnip tu_device.cc:1936 "gen8 must use kernel UAPI for perfcntr").
++                const uint64_t dst_va = cmd.inline_args[0];
++                if (dst_va == 0 || (dst_va & 7u) != 0) {
++                    return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                }
++                if constexpr (!nm::kPm4Gen8) {
++                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                } else {
++                    if (!a840_perfctr_enabled()) {
++                        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                    }
++                    st = writer.ensure_budget(96, n_bos + 1, n_relocs, 0);
++                    if (st != NM_EMIT_OK) return st;
++                    st = attach_cmd_refs();
++                    if (st != NM_EMIT_OK) return st;
++
++                    // (sel_reg, sel_val, counter_reg) — append-only catalogue; the Rust
++                    // PERF_COUNTER_SAMPLE_BYTES (88) and the host test pin this order.
++                    struct PerfCtr { uint32_t sel_reg; uint32_t sel_val; uint32_t ctr_reg; };
++                    static constexpr PerfCtr kCatalogue[] = {
++                        {0x8d1u, 1u, 0x1b2u}, // CP[1]  A8XX_PERF_CP_ALWAYS_COUNT -> RBBM_PERFCTR_CP[1]
++                        {0x8d2u, 3u, 0x1b4u}, // CP[2]  A8XX_PERF_CP_BUSY_CYCLES   -> RBBM_PERFCTR_CP[2]
++                        {0x441u, 1u, 0x1ccu}, // RBBM[0] A8XX_PERF_RBBM_US_ALWAYS_COUNT
++                        {0x9e30u, 1u, 0x1d4u}, // PC[0]  A8XX_PERF_PC_US_BUSY_CYCLES
++                        {0x9690u, 1u, 0x200u}, // VPC[0] A8XX_PERF_VPC_FE_BUSY_CYCLES
++                        {0x8710u, 1u, 0x216u}, // TSE[0] A8XX_PERF_TSE_BE_BUSY_CYCLES
++                        {0x8720u, 1u, 0x21eu}, // RAS[0] A8XX_PERF_RAS_BUSY_CYCLES
++                        {0x0e20u, 1u, 0x226u}, // UCHE[0] A8XX_PERF_UCHE_BUSY_CYCLES
++                        {0x8e10u, 1u, 0x29eu}, // RB[0]  A8XX_PERF_RB_BUSY_CYCLES
++                        {0x8730u, 1u, 0x2b2u}, // LRZ[0] A8XX_PERF_LRZ_BUSY_CYCLES
++                    };
++                    // CP[1..2] selects are contiguous: one pkt4 of 2.
++                    const uint32_t cp_sels[2] = {kCatalogue[0].sel_val, kCatalogue[1].sel_val};
++                    st = writer.emit_pkt4(kCatalogue[0].sel_reg, cp_sels, 2);
++                    if (st != NM_EMIT_OK) return st;
++                    for (size_t i = 2; i < sizeof(kCatalogue) / sizeof(kCatalogue[0]); ++i) {
++                        st = writer.emit_pkt4(kCatalogue[i].sel_reg, &kCatalogue[i].sel_val, 1);
++                        if (st != NM_EMIT_OK) return st;
++                    }
++                    const auto emit_ctr_read = [&](uint32_t reg, uint64_t va) -> NmEmitStatus {
++                        const auto r2m0 = CP_REG_TO_MEM_0(.reg = reg, .cnt = 2, .is_64b = true);
++                        const uint32_t pkt[3] = {
++                            static_cast<uint32_t>(r2m0.value),
++                            static_cast<uint32_t>(va & 0xFFFFFFFFu),
++                            static_cast<uint32_t>(va >> 32u),
++                        };
++                        return writer.emit_pkt7(CP_REG_TO_MEM, pkt, 3);
++                    };
++                    st = emit_ctr_read(REG_A8XX_CP_ALWAYS_ON_COUNTER, dst_va);
++                    if (st != NM_EMIT_OK) return st;
++                    for (size_t i = 0; i < sizeof(kCatalogue) / sizeof(kCatalogue[0]); ++i) {
++                        st = emit_ctr_read(kCatalogue[i].ctr_reg, dst_va + 8ull * (i + 1u));
++                        if (st != NM_EMIT_OK) return st;
++                    }
++                }
++                break;
++            }
++
+             case NM_CMD_SIGNAL_FENCE: {
+                 if (writer.in_pass()) {
+                     st = emit_render_pass_inner_cmd(writer, ci, false, cur_pass_state);
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index 5a5368a..b9a42ef 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -50,7 +50,7 @@
+ // nm_pm4_a8xx_get_a840_sysmem_first (passes, and scissored passes it left in GMEM in mode 1).
+ //
+ // usage: a8xx_perf_rules_test on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|fbd-all
+-//        |fbd-spm|first-off|first-2|vsc-on|vsc-off|lrzdir-on|lrzdir-off [batch-dir]
++//        |fbd-spm|first-off|first-2|vsc-on|vsc-off|lrzdir-on|lrzdir-off|perfctr-on|perfctr-off [batch-dir]
+ //   first-off the caller has set only NATIVE_METAL_A840_SYSMEM_FIRST=0; first-2 only NATIVE_METAL_A840_SYSMEM_FIRST=2
+ //   (off: the caller has also set NATIVE_METAL_A840_SYSMEM_FIRST=0)
+ //   batch-dir: the A840 UBWC cases' batches are also written there (<case>.batch), for pm4_batch_to_rd and cffdump
+@@ -863,6 +863,79 @@ void test_lrz(bool lrz_on) {
+                 s.flushes, static_cast<unsigned long long>(nm_pm4_a8xx_get_a840_lrz_passes()));
+ }
+ 
++// NM_A840_PERFCTR (iceland NM-B7, row 33; default ON gen8, NM_A840_PERFCTR=0 turns it off):
++// SAMPLE_PERF_COUNTERS programs the fixed A8XX catalogue selects (CP_PERFCTR_CP_SEL[1..2] — slot
++// 0 is the one NORDWR-protected reserved reg — plus RBBM/PC/VPC/TSE/RAS/UCHE/RB/LRZ slot 0) and
++// reads timestamp + 10 counters to dst via CP_REG_TO_MEM. Off (and any A7XX emit) rejects the
++// command honestly. Modes: perfctr-on (no switch in env), perfctr-off (NM_A840_PERFCTR=0).
++void test_perfctr(bool perf_on) {
++    constexpr uint32_t kA840 = 0x44050a31u, kA740 = 0x43050a01u;
++    constexpr uint64_t kPerfVa = 0x0000000112000000ULL;
++    std::vector<NmResourceDescriptor> ress = {make_res(5, NM_RES_BUFFER, kPerfVa, 4096)};
++    NmCommandRecord c{};
++    c.opcode = NM_CMD_SAMPLE_PERF_COUNTERS;
++    c.resource_start = 0;
++    c.resource_count = 1;
++    c.inline_args[0] = kPerfVa;
++    std::vector<NmCommandRecord> cmds = {c};
++    std::vector<NmRelocEntry> rels = {NmRelocEntry{0, 0, 0, kPerfVa, 2, 0}};
++    const std::vector<uint8_t> batch = build_batch(cmds, ress, rels, {});
++    static constexpr uint32_t kWantSel[][2] = {
++        {0x8d1u, 1u}, {0x8d2u, 3u}, {0x441u, 1u}, {0x9e30u, 1u}, {0x9690u, 1u},
++        {0x8710u, 1u}, {0x8720u, 1u}, {0x0e20u, 1u}, {0x8e10u, 1u}, {0x8730u, 1u}};
++    static constexpr uint32_t kWantCtr[] = {0x8e7u, 0x1b2u, 0x1b4u, 0x1ccu, 0x1d4u,
++                                            0x200u, 0x216u, 0x21eu, 0x226u, 0x29eu, 0x2b2u};
++    for (uint32_t chip : {kA840, kA740}) {
++        const bool gen8 = chip == kA840;
++        std::vector<uint32_t> words;
++        const NmEmitStatus st = emit(chip, gen8, batch, &words);
++        const bool want_ok = perf_on && gen8;
++        if (!want_ok) {
++            CHECK(st == NM_EMIT_ERR_UNSUPPORTED_FEATURE,
++                  "perfctr %s: rc=%d, want UNSUPPORTED_FEATURE (%s)", gen8 ? "A840" : "A740",
++                  static_cast<int>(st), gen8 ? "NM_A840_PERFCTR=0" : "A7XX never samples");
++            continue;
++        }
++        CHECK(st == NM_EMIT_OK && !words.empty(), "perfctr A840: emit rc=%d [%s]", static_cast<int>(st),
++              nm_pm4_a8xx_last_error_detail());
++        const auto regs = reg_writes(words);
++        for (const auto &w : kWantSel) {
++            bool found = false;
++            for (const auto &r : regs) found = found || (r.first == w[0] && r.second == w[1]);
++            CHECK(found, "perfctr A840: select reg 0x%x = %u not in stream", w[0], w[1]);
++        }
++        // CP_REG_TO_MEM reads in order: timestamp (CP_ALWAYS_ON_COUNTER 0x8e7), then catalogue.
++        std::vector<std::pair<uint32_t, uint64_t>> reads;
++        for (size_t i = 0; i < words.size();) {
++            const uint32_t w = words[i];
++            if ((w >> 28) == 7u) {
++                const uint32_t count = w & 0x7FFFu;
++                const uint32_t opcode = (w >> 16) & 0x7Fu;
++                if (opcode == CP_REG_TO_MEM && count == 3u && i + 3u < words.size()) {
++                    reads.emplace_back(words[i + 1u] & 0x3FFFFu,
++                                       words[i + 2u] | (static_cast<uint64_t>(words[i + 3u]) << 32));
++                }
++                i += 1u + count;
++            } else if ((w >> 28) == 4u) {
++                i += 1u + (w & 0x7Fu);
++            } else {
++                i += 1u;
++            }
++        }
++        CHECK(reads.size() == sizeof(kWantCtr) / sizeof(kWantCtr[0]),
++              "perfctr A840: %zu REG_TO_MEM reads, want %zu", reads.size(),
++              sizeof(kWantCtr) / sizeof(kWantCtr[0]));
++        for (size_t i = 0; i < reads.size() && i < sizeof(kWantCtr) / sizeof(kWantCtr[0]); ++i) {
++            CHECK(reads[i].first == kWantCtr[i] && reads[i].second == kPerfVa + 8ull * i,
++                  "perfctr A840: read %zu reg=0x%x dst=0x%llx, want reg=0x%x dst=+88*%zu", i, reads[i].first,
++                  static_cast<unsigned long long>(reads[i].second), kWantCtr[i], i);
++        }
++        std::printf("%-30s selects=%zu reads=%zu first=0x%x last=0x%x\n", "A840 perfctr sample", regs.size(),
++                    reads.size(), reads.empty() ? 0u : reads.front().first,
++                    reads.empty() ? 0u : reads.back().first);
++    }
++}
++
+ // NM_A840_LRZ_DIR (iceland NM-B7, row 9; default OFF, caller sets NM_A840_LRZ_DIR=1 for the -on
+ // mode): a valid A840 sysmem LRZ pass whose depth is NOT kept for reuse (store DONT_CARE) ends
+ // with Turnip's tu_lrz_tiling_end shape — CNTL enable + CNTL2 (disable_on_wrong_dir | fc) held
+@@ -1679,14 +1752,14 @@ int main(int argc, char **argv) {
+     static const char *const kModes[] = {"on",        "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
+                                          "fsync-on",  "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm",
+                                          "first-off", "first-2",    "vsc-on",    "vsc-off", "narrow-on", "narrow-off",
+-                                         "lrzdir-on", "lrzdir-off"};
++                                         "lrzdir-on", "lrzdir-off", "perfctr-on", "perfctr-off"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+         std::fprintf(stderr,
+                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+                      "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
+-                     "lrzdir-on|lrzdir-off [batch-dir]\n",
++                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off [batch-dir]\n",
+                      argv[0]);
+         return 2;
+     }
+@@ -1707,6 +1780,22 @@ int main(int argc, char **argv) {
+                     "ones too; fetch passes and the A830 keep GMEM\n");
+         return 0;
+     }
++    // iceland NM-B7: perfctr-on/perfctr-off run only the perf-counter cases (the caller sets
++    // NM_A840_PERFCTR=0 for perfctr-off; default on gen8).
++    const bool perfctr_on = std::strcmp(argv[1], "perfctr-on") == 0;
++    const bool perfctr_off = std::strcmp(argv[1], "perfctr-off") == 0;
++    if (perfctr_on || perfctr_off) {
++        test_perfctr(perfctr_on);
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: perf counters %s: %s\n", argv[1],
++                    perfctr_on ? "A840 programs the fixed catalogue selects and reads timestamp + 10 "
++                                 "counters to dst; A740 rejects"
++                               : "NM_A840_PERFCTR=0: A840 and A740 both reject the command");
++        return 0;
++    }
+     // iceland NM-B7: lrzdir-on/lrzdir-off run only the LRZ direction cases (the caller sets
+     // NM_A840_LRZ_DIR=1 for lrzdir-on; read once per process). Default off.
+     const bool lrzdir_on = std::strcmp(argv[1], "lrzdir-on") == 0;
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index dc065e1..f85479b 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -660,6 +660,9 @@ int32_t nm_v2_batch_signal_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32
+ /* Write the GPU CP_ALWAYS_ON_COUNTER (64-bit, 19.2 MHz) to dst + dst_offset (8-byte aligned). */
+ int32_t nm_v2_batch_write_timestamp(NmV2CommandBatch *batch, uint64_t dst_id, uint32_t dst_gen,
+                                     uint16_t dst_kind, uint16_t dst_flags, uint64_t dst_offset);
++/* iceland NM-B7 (row 33): one gen8 perf-counter sample (88-byte entry) into dst + dst_offset. */
++int32_t nm_v2_batch_sample_perf_counters(NmV2CommandBatch *batch, uint64_t dst_id, uint32_t dst_gen,
++                                         uint16_t dst_kind, uint16_t dst_flags, uint64_t dst_offset);
+ int32_t nm_v2_batch_wait_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32_t ev_gen,
+                                uint16_t ev_kind, uint16_t ev_flags, uint64_t ev_offset,
+                                uint64_t value, uint32_t gpu_poll);
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index bf60308..3ab175b 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -513,6 +513,13 @@ enum PlannedOp {
+         dst: NmResourceToken,
+         dst_offset: u64,
+     },
++    // iceland NM-B7 (row 33): gen8 perf-counter sample. The emitter programs a fixed
++    // 10-counter catalogue (a8xx_perfcntrs.json groups) and reads one 88-byte entry:
++    // [0]=CP_ALWAYS_ON_COUNTER timestamp, [1..]=catalogue values in emitter order.
++    SamplePerfCounters {
++        dst: NmResourceToken,
++        dst_offset: u64,
++    },
+     FenceDep(NmFenceDependency),
+     PresentScanout {
+         target: NmResourceToken,
+@@ -2364,6 +2371,14 @@ impl CommandPlan {
+         self.ops.push(PlannedOp::WriteTimestamp { dst, dst_offset });
+     }
+ 
++    /// Bytes one perf-counter sample entry occupies in `dst` (timestamp + 10 counters, all u64).
++    pub const PERF_COUNTER_SAMPLE_BYTES: u64 = 88;
++
++    pub fn sample_perf_counters(&mut self, dst: NmResourceToken, dst_offset: u64) {
++        self.explicit_leases.add(dst, ACCESS_WRITE);
++        self.ops.push(PlannedOp::SamplePerfCounters { dst, dst_offset });
++    }
++
+     pub fn add_fence_dependency(&mut self, dep: NmFenceDependency) {
+         self.ops.push(PlannedOp::FenceDep(dep));
+     }
+@@ -6609,6 +6624,44 @@ impl CommandPlan {
+                         reserved: 0,
+                     });
+                 }
++                PlannedOp::SamplePerfCounters { dst, dst_offset } => {
++                    let dst_idx = ensure_res(dst, &mut resources, res_index_by_id)?;
++                    let desc = resources[dst_idx as usize];
++                    let end = dst_offset
++                        .checked_add(Self::PERF_COUNTER_SAMPLE_BYTES)
++                        .ok_or(EmitStatus::BoundsOverflow)?;
++                    if end > desc.gpu_addr.size_bytes {
++                        eprintln!(
++                            "[NM-V2-BOUNDS] SamplePerfCounters dst_off={} end={} bo_sz={}",
++                            dst_offset, end, desc.gpu_addr.size_bytes
++                        );
++                        return Err(EmitStatus::BoundsOverflow.into());
++                    }
++                    let va = desc
++                        .gpu_addr
++                        .va
++                        .checked_add(dst_offset)
++                        .ok_or(EmitStatus::BoundsOverflow)?;
++                    let cmd_idx = commands.len() as u32;
++                    commands.push(NmCommandRecord {
++                        opcode: CommandOpcode::SamplePerfCounters as u16,
++                        flags: base_flags,
++                        pass_id: cur_pass_id,
++                        resource_start: dst_idx,
++                        resource_count: 1,
++                        payload_offset: 0,
++                        payload_bytes: 0,
++                        inline_args: [va, 0, 0, 0, 0],
++                    });
++                    relocs.push(NmRelocEntry {
++                        command_index: cmd_idx,
++                        resource_index: dst_idx,
++                        offset_in_resource: dst_offset,
++                        expected_va: va,
++                        access_flags: ACCESS_WRITE,
++                        reserved: 0,
++                    });
++                }
+                 PlannedOp::FenceDep(dep) => {
+                     validate_fence_dependency(&dep, self.backend_kind as u32, min_fence_generation)
+                         .map_err(PlanError::InvalidFence)?;
+@@ -7567,6 +7620,7 @@ fn pass_has_sync_or_non_render_op(ops: &[PlannedOp]) -> bool {
+                 | PlannedOp::SignalEvent { .. }
+                 | PlannedOp::WaitEvent { .. }
+                 | PlannedOp::WriteTimestamp { .. }
++                | PlannedOp::SamplePerfCounters { .. }
+                 | PlannedOp::FenceDep(_)
+         )
+     })
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index f5956e9..4bd3fd1 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -6272,6 +6272,33 @@ pub extern "C" fn nm_v2_batch_write_timestamp(
+     })
+ }
+ 
++/// iceland NM-B7 (row 33): record one gen8 perf-counter sample (88-byte entry: timestamp +
++/// 10-counter fixed catalogue, see `PlanarCommandBatch::sample_perf_counters`) into `dst` at
++/// `dst_offset` (8-byte aligned) at this point of the batch. Gen8-only in the emitter
++/// (`NM_A840_PERFCTR`, default on); A7XX rejects the command. No ObjC caller yet:
++/// `MTLCounterSampleBuffer` stays unimplemented (see STATUS).
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_batch_sample_perf_counters(
++    batch: *mut NmV2CommandBatch,
++    dst_id: u64,
++    dst_gen: u32,
++    dst_kind: u16,
++    dst_flags: u16,
++    dst_offset: u64,
++) -> i32 {
++    guard_ffi(|| {
++        if batch.is_null() || dst_id == 0 || (dst_offset & 7) != 0 {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let b = unsafe { &*batch };
++        let Ok(mut p) = b.plan.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        p.sample_perf_counters(token_from_raw(dst_id, dst_gen, dst_kind, dst_flags), dst_offset);
++        NM_V2_OK
++    })
++}
++
+ #[unsafe(no_mangle)]
+ #[allow(clippy::too_many_arguments)]
+ pub extern "C" fn nm_v2_batch_wait_event(
+@@ -9527,6 +9554,48 @@ mod tests {
+         nm_v2_device_destroy(dev);
+     }
+ 
++    #[test]
++    fn ffi_batch_sample_perf_counters_validates_args_and_records_a_write() {
++        let mut dev: *mut NmV2Device = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++        let mut buf = NmV2ResourceInfo::default();
++        assert_eq!(
++            nm_v2_resource_alloc(
++                dev,
++                ResourceKind::Buffer as u16,
++                4096,
++                4096,
++                PixelFormat::None as u16,
++                4096,
++                1,
++                4096,
++                0,
++                &mut buf,
++            ),
++            NM_V2_OK
++        );
++        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
++        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
++        let (id, g, k, f) = (buf.token_id, buf.token_generation, buf.token_kind, buf.token_flags);
++        assert_eq!(
++            nm_v2_batch_sample_perf_counters(core::ptr::null_mut(), id, g, k, f, 0),
++            NM_V2_ERR_INVALID_ARG
++        );
++        assert_eq!(nm_v2_batch_sample_perf_counters(batch, 0, g, k, f, 0), NM_V2_ERR_INVALID_ARG);
++        assert_eq!(nm_v2_batch_sample_perf_counters(batch, id, g, k, f, 4), NM_V2_ERR_INVALID_ARG);
++        assert_eq!(nm_v2_batch_has_write_to(dev, batch, id), 0);
++        assert_eq!(nm_v2_batch_sample_perf_counters(batch, id, g, k, f, 0), NM_V2_OK);
++        assert_eq!(nm_v2_batch_barrier(batch, 1, 0), NM_V2_OK);
++        assert_eq!(nm_v2_batch_sample_perf_counters(batch, id, g, k, f, 8), NM_V2_OK);
++        assert_ne!(nm_v2_batch_has_write_to(dev, batch, id), 0, "a perfctr sample is a GPU write to dst");
++        let mut fence = 0u64;
++        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
++        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
++        nm_v2_batch_destroy(batch);
++        assert_eq!(nm_v2_resource_destroy(dev, id, g, k, f), NM_V2_OK);
++        nm_v2_device_destroy(dev);
++    }
++
+     #[test]
+     fn nm0b_iceland_a840_mock_device_info_flags_and_cache_key() {
+         let backend = XnuAdrenoBackend::new(backend_xnu_adreno::transport::MockXnuTransport::iceland_a840(), 1)
+diff --git a/schema/command_batch.schema b/schema/command_batch.schema
+index ae59ecd..6080bc5 100644
+--- a/schema/command_batch.schema
++++ b/schema/command_batch.schema
+@@ -47,6 +47,7 @@
+         "WRITE_TIMESTAMP": 31,
+         "WAIT_FENCE": 32,
+         "SIGNAL_FENCE": 33,
++        "SAMPLE_PERF_COUNTERS": 34,
+         "DRAW_PRIMITIVES": 40,
+         "DRAW_INDEXED_PRIMITIVES": 41,
+         "BIND_RENDER_PIPELINE": 42,
+diff --git a/schema/include/native_metal/command_batch.h b/schema/include/native_metal/command_batch.h
+index 3255a52..1218a52 100644
+--- a/schema/include/native_metal/command_batch.h
++++ b/schema/include/native_metal/command_batch.h
+@@ -43,6 +43,7 @@ enum NmCommandOpcode {
+     NM_CMD_WRITE_TIMESTAMP            = 31,
+     NM_CMD_WAIT_FENCE                 = 32,
+     NM_CMD_SIGNAL_FENCE               = 33,
++    NM_CMD_SAMPLE_PERF_COUNTERS       = 34,
+     NM_CMD_DRAW_PRIMITIVES            = 40,
+     NM_CMD_DRAW_INDEXED_PRIMITIVES    = 41,
+     NM_CMD_BIND_RENDER_PIPELINE       = 42,
+diff --git a/schema/rust/src/command_batch.rs b/schema/rust/src/command_batch.rs
+index f37eb35..9e9f0ed 100644
+--- a/schema/rust/src/command_batch.rs
++++ b/schema/rust/src/command_batch.rs
+@@ -35,6 +35,7 @@ pub enum CommandOpcode {
+     WriteTimestamp = 31,
+     WaitFence = 32,
+     SignalFence = 33,
++    SamplePerfCounters = 34,
+     DrawPrimitives = 40,
+     DrawIndexedPrimitives = 41,
+     BindRenderPipeline = 42,
+-- 
+2.43.0
+

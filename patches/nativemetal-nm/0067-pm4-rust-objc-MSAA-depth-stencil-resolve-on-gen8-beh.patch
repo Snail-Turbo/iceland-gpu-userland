@@ -1,0 +1,1469 @@
+From e942526e3d11247e4a0e2d448481de16f1d9ea75 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 22:55:10 +0200
+Subject: [PATCH 8/8] pm4/rust/objc: MSAA depth/stencil resolve on gen8, behind
+ NM_A840_DSRESOLVE (NM-B7 row 14)
+
+Plumbing end to end: HAS_DS_RESOLVE_TARGET trailing descs in the BEGIN_PASS
+payload (depth plane, then separate-stencil plane); metal-plan validates
+(D16/D32F depth, S8 separate stencil, resolve store pairing, leases) and
+accepts only on A8XX chip ids; FFI gains
+nm_v2_batch_begin_render_pass_mrt_full_dsresolve (mrt_full refactored to a
+shared impl); emitter parses the trailing descs (gen8+switch, else honest
+UNSUPPORTED) and resolves in both epilogues: sysmem via A2D scale with
+samples_average=false (Mesa tu_clear_blit.cc:6041, DS ifmt mapping), GMEM
+via BLIT_EVENT_STORE sample-0 to the 1x target. ObjC direct path accepts
+real-MSAA depth resolveTexture on gen8 (plane 0, immediate store actions;
+deferred and combined D32S8/D24S8 plane resolves stay refused) and flips
+supportsMSAADepthResolve only; filters/stencil answers stay NO.
+Default on gen8 (NM_A840_DSRESOLVE=0 restores refusals); A7XX rejects in
+planner and emitter, single-sample lowering path unchanged.
+
+Host: dsres-on/off PM4 decode tests (A2D dst VA, SRC samples_average=0);
+planner freeze test (trailing desc + lease, non-gen8 reject); FFI pairing
+validation test; hosttest 109 PASS; metal-plan 46p/1f and FFI 39p/4f with
+failures identical to base; example .rd byte-identical both chips.
+---
+ cpp/pm4-a740/include/pm4_a740/ib_writer.hpp   |  10 +-
+ cpp/pm4-a740/src/emitter.cpp                  | 100 +++++-
+ cpp/pm4-a740/src/gmem_a740.cpp                |  28 +-
+ cpp/pm4-a740/src/sysmem_3d.cpp                | 190 +++++++++++
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   | 135 +++++++-
+ .../NativeAdrenoMetalV2.mm                    |  50 ++-
+ objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h   |   8 +
+ .../tests/nmv2_objc_runtime_test.mm           |  11 +
+ rust/metal-plan/src/batch_builder.rs          | 299 +++++++++++++++++-
+ rust/native-metal-v2-ffi/src/lib.rs           | 218 ++++++++++++-
+ schema/include/native_metal/command_batch.h   |   4 +
+ schema/rust/src/command_batch.rs              |   2 +
+ 12 files changed, 1020 insertions(+), 35 deletions(-)
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index 5b31389..0f40235 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -445,6 +445,12 @@ NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
+                                       const NmRenderPassAttachmentDesc &dst_1x,
+                                       uint32_t render_w, uint32_t render_h,
+                                       uint32_t sample_count);
++// iceland NM-B7 (row 14): sysmem MSAA depth/stencil resolve (A2D, sample 0; gen8-gated by caller).
++NmEmitStatus emit_sysmem_ds_msaa_resolve(IbWriter &writer,
++                                         const NmRenderPassAttachmentDesc &src_msaa,
++                                         const NmRenderPassAttachmentDesc &dst_1x,
++                                         uint32_t render_w, uint32_t render_h,
++                                         uint32_t sample_count, bool is_stencil);
+ 
+ // Dynamic render-encoder state category bitmask for emit_metal_default_dynamic_state()
+ // and per-tile GMEM dynamic state reset (avoids re-emitting untouched categories on tiles k >= 1).
+@@ -507,7 +513,9 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
+                                     const NmA740GmemClipRect *clip = nullptr,
+                                     bool hw_vsc_active = false,
+                                     bool disable_sample_counter = false,
+-                                    const NmRenderPassAttachmentDesc *sep_stencil = nullptr);
++                                    const NmRenderPassAttachmentDesc *sep_stencil = nullptr,
++                                    const NmRenderPassAttachmentDesc *ds_resolve = nullptr,
++                                    const NmRenderPassAttachmentDesc *stencil_resolve = nullptr);
+ NmEmitStatus emit_gmem_inter_pass_sync(IbWriter &writer);
+ NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer);
+ NmEmitStatus emit_render_pipeline_state(IbWriter &writer, const NmRenderPipelinePayload &pl,
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index ca7b108..c3867af 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -250,6 +250,17 @@ bool a840_vsc_enabled() {
+ 
+ // NM_A840_PERFCTR (read once): gen8 perf-counter sampling is on by default; =0 makes
+ // NM_CMD_SAMPLE_PERF_COUNTERS an honest NM_EMIT_ERR_UNSUPPORTED_FEATURE. A7XX never samples.
++// NM_A840_DSRESOLVE (read once): gen8 depth/stencil MSAA resolve is on by default
++// (NM_CMD batches carrying DS resolve were previously rejected outright); =0 restores
++// that rejection. A7XX never resolves (planner + emitter both reject).
++[[maybe_unused]] bool a840_dsresolve_enabled() {
++    static const bool enabled = []() {
++        const char *env = std::getenv("NM_A840_DSRESOLVE");
++        return !(env && env[0] == '0');
++    }();
++    return enabled;
++}
++
+ [[maybe_unused]] bool a840_perfctr_enabled() {
+     static const bool enabled = []() {
+         const char *env = std::getenv("NM_A840_PERFCTR");
+@@ -1186,6 +1197,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+     uint32_t active_sysmem_resolve_mask = 0u;
+     NmRenderPassAttachmentDesc active_sysmem_src[8]{};
+     NmRenderPassAttachmentDesc active_sysmem_dst[8]{};
++    // iceland NM-B7 (row 14): sysmem DS-resolve state for the END_PASS epilogue.
++    NmRenderPassAttachmentDesc active_sysmem_ds_src{};
++    NmRenderPassAttachmentDesc active_sysmem_ds_dst{};
++    NmRenderPassAttachmentDesc active_sysmem_sep_src{};
++    NmRenderPassAttachmentDesc active_sysmem_stencil_dst{};
++    bool active_sysmem_has_ds_resolve = false;
++    bool active_sysmem_has_stencil_resolve = false;
+     uint32_t active_sysmem_w = 0u;
+     uint32_t active_sysmem_h = 0u;
+     uint32_t active_sysmem_samples = 1u;
+@@ -2225,6 +2243,45 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     const NmRenderPassAttachmentDesc *sep_stencil_ptr =
+                         has_sep_stencil ? &sep_stencil : nullptr;
+ 
++                    // iceland NM-B7 (row 14): trailing depth/stencil MSAA resolve targets
++                    // (payload order after sep stencil: ds_resolve, then stencil_resolve).
++                    NmRenderPassAttachmentDesc ds_resolve{};
++                    NmRenderPassAttachmentDesc stencil_resolve{};
++                    bool has_ds_resolve = false;
++                    bool has_stencil_resolve = false;
++                    if (rp.has_depth_stencil &&
++                        (rp.depth_stencil.flags & NM_ATT_FLAG_HAS_DS_RESOLVE_TARGET) != 0u) {
++                        if (!nm::kPm4Gen8 || !a840_dsresolve_enabled()) {
++                            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                        }
++                        if (cmd.payload_bytes < resolve_cursor + sizeof(NmRenderPassAttachmentDesc)) {
++                            return NM_EMIT_ERR_INVALID_ARGUMENT;
++                        }
++                        std::memcpy(&ds_resolve,
++                                    batch_bytes + hdr.payload_offset + cmd.payload_offset + resolve_cursor,
++                                    sizeof(NmRenderPassAttachmentDesc));
++                        resolve_cursor += static_cast<uint32_t>(sizeof(NmRenderPassAttachmentDesc));
++                        has_ds_resolve = true;
++                    }
++                    if (has_sep_stencil &&
++                        (sep_stencil.flags & NM_ATT_FLAG_HAS_DS_RESOLVE_TARGET) != 0u) {
++                        if (!nm::kPm4Gen8 || !a840_dsresolve_enabled()) {
++                            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                        }
++                        if (cmd.payload_bytes < resolve_cursor + sizeof(NmRenderPassAttachmentDesc)) {
++                            return NM_EMIT_ERR_INVALID_ARGUMENT;
++                        }
++                        std::memcpy(&stencil_resolve,
++                                    batch_bytes + hdr.payload_offset + cmd.payload_offset + resolve_cursor,
++                                    sizeof(NmRenderPassAttachmentDesc));
++                        resolve_cursor += static_cast<uint32_t>(sizeof(NmRenderPassAttachmentDesc));
++                        has_stencil_resolve = true;
++                    }
++                    const NmRenderPassAttachmentDesc *ds_resolve_ptr =
++                        has_ds_resolve ? &ds_resolve : nullptr;
++                    const NmRenderPassAttachmentDesc *stencil_resolve_ptr =
++                        has_stencil_resolve ? &stencil_resolve : nullptr;
++
+                     // Pre-scan active occlusion query offsets ONLY when visibilityResultBuffer is bound
+                     // (`oq_vis_va != 0`); passes without OQ skip this loop completely (zero overhead).
+                     if (oq_vis_va != 0ULL) {
+@@ -4384,7 +4441,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                         if (st != NM_EMIT_OK) return st;
+                                     }
+                                     st = emit_gmem_tile_end_mrt(writer, rp, plan, resolve_colors, resolve_mask,
+-                                                                tile_clip, run_hw_vsc, gmem_has_oq, sep_stencil_ptr);
++                                                                tile_clip, run_hw_vsc, gmem_has_oq, sep_stencil_ptr,
++                                                                ds_resolve_ptr, stencil_resolve_ptr);
+                                     if (st != NM_EMIT_OK) return st;
+                                 }
+                             }
+@@ -4807,6 +4865,26 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             active_sysmem_dst[i] = resolve_colors[i];
+                         }
+                     }
++                    // iceland NM-B7 (row 14): save DS resolve for the sysmem epilogue.
++                    active_sysmem_has_ds_resolve = false;
++                    active_sysmem_has_stencil_resolve = false;
++                    if (ds_resolve_ptr != nullptr) {
++                        if (rp.depth_stencil.store_action != NM_STORE_ACTION_MULTISAMPLE_RESOLVE &&
++                            rp.depth_stencil.store_action != NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) {
++                            return NM_EMIT_ERR_INVALID_ARGUMENT;
++                        }
++                        active_sysmem_ds_src = rp.depth_stencil;
++                        active_sysmem_ds_dst = *ds_resolve_ptr;
++                        active_sysmem_has_ds_resolve = true;
++                    }
++                    if (stencil_resolve_ptr != nullptr) {
++                        if (sep_stencil_ptr == nullptr) {
++                            return NM_EMIT_ERR_INVALID_ARGUMENT;
++                        }
++                        active_sysmem_sep_src = *sep_stencil_ptr;
++                        active_sysmem_stencil_dst = *stencil_resolve_ptr;
++                        active_sysmem_has_stencil_resolve = true;
++                    }
+                 } else {
+                     st = ensure_sysmem_ccu_mode();
+                     if (st != NM_EMIT_OK) return st;
+@@ -4829,7 +4907,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 const uint32_t resolve_cnt = static_cast<uint32_t>(std::popcount(active_sysmem_resolve_mask));
+                 const uint32_t oq_end_dw = cur_pass_oq.slots.empty()
+                     ? 0u : (cur_pass_oq.extra_host_dwords() + 8u);
+-                const uint32_t end_budget = 64u + 100u * resolve_cnt + oq_end_dw;
++                // iceland NM-B7: +100 per DS resolve (A2D epilogue), mirroring color resolves.
++                const uint32_t ds_resolve_cnt = (active_sysmem_has_ds_resolve ? 1u : 0u) +
++                                                (active_sysmem_has_stencil_resolve ? 1u : 0u);
++                const uint32_t end_budget = 64u + 100u * (resolve_cnt + ds_resolve_cnt) + oq_end_dw;
+                 st = writer.ensure_budget(end_budget, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                 if (st != NM_EMIT_OK) return st;
+                 if (cur_pass_state.oq_hw_open && cur_pass_state.oq_slot_idx >= 0) {
+@@ -4875,6 +4956,21 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     }
+                     active_sysmem_resolve_mask = 0u;
+                 }
++                // iceland NM-B7 (row 14): sysmem depth/stencil MSAA resolve epilogue.
++                if (active_sysmem_has_ds_resolve) {
++                    st = emit_sysmem_ds_msaa_resolve(writer, active_sysmem_ds_src, active_sysmem_ds_dst,
++                                                     active_sysmem_w, active_sysmem_h,
++                                                     active_sysmem_samples, false);
++                    if (st != NM_EMIT_OK) return st;
++                    active_sysmem_has_ds_resolve = false;
++                }
++                if (active_sysmem_has_stencil_resolve) {
++                    st = emit_sysmem_ds_msaa_resolve(writer, active_sysmem_sep_src, active_sysmem_stencil_dst,
++                                                     active_sysmem_w, active_sysmem_h,
++                                                     active_sysmem_samples, true);
++                    if (st != NM_EMIT_OK) return st;
++                    active_sysmem_has_stencil_resolve = false;
++                }
+                 st = writer.end_pass(pass_id);
+                 if (st != NM_EMIT_OK) return st;
+                 cur_pass_oq = PassOqState{};
+diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
+index 59e94e2..d23cb90 100644
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -2775,10 +2775,13 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
+                                     const NmA740GmemClipRect *clip,
+                                     bool hw_vsc_active,
+                                     bool disable_sample_counter,
+-                                    const NmRenderPassAttachmentDesc *sep_stencil) {
++                                    const NmRenderPassAttachmentDesc *sep_stencil,
++                                    const NmRenderPassAttachmentDesc *ds_resolve,
++                                    const NmRenderPassAttachmentDesc *stencil_resolve) {
+     // MSAA resolves (BLIT_EVENT_STORE or store_cp_blit) write the whole render area of every tile;
+     // a clipped pass loaded only the clip, so it cannot resolve.
+-    if (clip != nullptr && resolve_mask != 0u) return NM_EMIT_ERR_INVALID_ARGUMENT;
++    if (clip != nullptr && (resolve_mask != 0u || ds_resolve != nullptr || stencil_resolve != nullptr))
++        return NM_EMIT_ERR_INVALID_ARGUMENT;
+     GmemResolveRects rects{};
+     if (!gmem_resolve_rects(rp, plan, clip, rects)) return NM_EMIT_ERR_INVALID_ARGUMENT;
+     const auto &mem = rects.mem;
+@@ -2898,6 +2901,17 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
+             if (st != NM_EMIT_OK) return st;
+             emitted_group1 = true;
+         }
++        // iceland NM-B7 (row 14): depth MSAA resolve — GMEM depth plane to the 1x resolve
++        // target (emit_resolve_mem_blit picks sample 0 for DS aspects, Mesa #240.2).
++        if (!is_s8_only && ds_resolve != nullptr &&
++            (ds.store_action == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
++             ds.store_action == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE)) {
++            st = emit_resolve_mem_blit(writer, *ds_resolve, plan.depth_gmem_offset, rp.sample_count,
++                                       1u, 0x8u, ResolveClearAspect::Depth, BLIT_EVENT_STORE,
++                                       mem.x0, mem.y0, mem.x2, mem.y2);
++            if (st != NM_EMIT_OK) return st;
++            emitted_group1 = true;
++        }
+         if (is_s8_only || ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 || has_sep_stencil) {
+             const auto &st_att = has_sep_stencil ? *sep_stencil : ds;
+             uint32_t s_load = 0u, s_store = 0u;
+@@ -2910,6 +2924,16 @@ NmEmitStatus emit_gmem_tile_end_mrt(IbWriter &writer,
+                 if (st != NM_EMIT_OK) return st;
+                 emitted_group1 = true;
+             }
++            // iceland NM-B7 (row 14): separate-stencil MSAA resolve to the 1x target.
++            if (stencil_resolve != nullptr && has_sep_stencil &&
++                (s_store == NM_STORE_ACTION_MULTISAMPLE_RESOLVE ||
++                 s_store == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE)) {
++                st = emit_resolve_mem_blit(writer, *stencil_resolve, plan.stencil_gmem_offset, rp.sample_count,
++                                           1u, 0x9u, ResolveClearAspect::Stencil, BLIT_EVENT_STORE,
++                                           mem.x0, mem.y0, mem.x2, mem.y2);
++                if (st != NM_EMIT_OK) return st;
++                emitted_group1 = true;
++            }
+         }
+     }
+     if (emitted_group1) {
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index c858cf1..0989802 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -1925,6 +1925,196 @@ NmEmitStatus emit_sysmem_msaa_resolve(IbWriter &writer,
+     return writer.emit_a740_barrier(true, true, true);
+ }
+ 
++// iceland NM-B7 (row 14): sysmem MSAA depth/stencil resolve via A2D scale (Mesa
++// tu_clear_blit.cc resolve_sysmem -> r2d_ops; samples_average=false for depth/stencil per
++// tu_clear_blit.cc:6041, i.e. sample 0). Formats: Depth16Unorm / Depth32Float (depth plane)
++// and Stencil8 (separate stencil plane) only; A2D ifmt per Mesa format_to_ifmt
++// (Z16/Z32 -> R2D_FLOAT32, S8 -> R2D_INT8). Gen8-gated by the caller (NM_A840_DSRESOLVE).
++NmEmitStatus emit_sysmem_ds_msaa_resolve(IbWriter &writer,
++                                         const NmRenderPassAttachmentDesc &src_msaa,
++                                         const NmRenderPassAttachmentDesc &dst_1x,
++                                         uint32_t render_w, uint32_t render_h,
++                                         uint32_t sample_count, bool is_stencil) {
++    if ((sample_count != 2u && sample_count != 4u &&
++         !(sample_count == 8u && nm::kPm4Gen8 && a840_msaa8_env_on())) ||
++        render_w == 0 || render_h == 0 ||
++        src_msaa.width < render_w || src_msaa.height < render_h ||
++        dst_1x.width < render_w || dst_1x.height < render_h ||
++        src_msaa.pixel_format != dst_1x.pixel_format) {
++        return NM_EMIT_ERR_INVALID_ARGUMENT;
++    }
++    enum a6xx_format hw_fmt = FMT6_NONE;
++    enum adreno_2d_ifmt ifmt = R2D_FLOAT32;
++    enum adreno_2d_output_ifmt_type out_ifmt = OUTPUT_IFMT_2D_FLOAT;
++    if (is_stencil) {
++        if (src_msaa.pixel_format != NM_FMT_STENCIL8) return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++        hw_fmt = FMT6_8_UINT;
++        ifmt = R2D_INT8;
++        out_ifmt = OUTPUT_IFMT_2D_UINT;
++    } else if (src_msaa.pixel_format == NM_FMT_DEPTH16_UNORM) {
++        hw_fmt = FMT6_16_UNORM;
++    } else if (src_msaa.pixel_format == NM_FMT_DEPTH32_FLOAT) {
++        hw_fmt = FMT6_32_FLOAT;
++    } else {
++        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++    }
++
++    const bool src_ubwc = (src_msaa.layout == NM_LAYOUT_UBWC_4);
++    const bool dst_ubwc = (dst_1x.layout == NM_LAYOUT_UBWC_4);
++    NmA740Ubwc4Layout src_ubwc_layout{};
++    NmA740Ubwc4Layout dst_ubwc_layout{};
++    if (src_ubwc) {
++        NmEmitStatus ust = nm_a740_validate_ubwc4_surface(
++            src_msaa.va, src_msaa.size_bytes, 1u,
++            src_msaa.width, src_msaa.height, src_msaa.stride_bytes,
++            src_msaa.pixel_format, sample_count, 1u, 1u, &src_ubwc_layout);
++        if (ust != NM_EMIT_OK) return ust;
++    } else if (src_msaa.layout == NM_LAYOUT_TILED_6_3) {
++        NmA740Tiled63Layout src_tiled{};
++        NmEmitStatus tst = nm_a740_validate_tiled63_surface(
++            src_msaa.va, src_msaa.size_bytes, 1u,
++            src_msaa.width, src_msaa.height, src_msaa.stride_bytes,
++            src_msaa.pixel_format, sample_count, 1u, &src_tiled);
++        if (tst != NM_EMIT_OK) return tst;
++    } else {
++        return NM_EMIT_ERR_INVALID_ARGUMENT;
++    }
++    if (dst_ubwc) {
++        NmEmitStatus ust = nm_a740_validate_ubwc4_surface(
++            dst_1x.va, dst_1x.size_bytes, 1u,
++            dst_1x.width, dst_1x.height, dst_1x.stride_bytes,
++            dst_1x.pixel_format, 1u, 1u, 1u, &dst_ubwc_layout);
++        if (ust != NM_EMIT_OK) return ust;
++    } else if (dst_1x.layout == NM_LAYOUT_TILED_6_3) {
++        NmA740Tiled63Layout dst_tiled{};
++        NmEmitStatus tst = nm_a740_validate_tiled63_surface(
++            dst_1x.va, dst_1x.size_bytes, 1u,
++            dst_1x.width, dst_1x.height, dst_1x.stride_bytes,
++            dst_1x.pixel_format, 1u, 1u, &dst_tiled);
++        if (tst != NM_EMIT_OK) return tst;
++    } else {
++        return NM_EMIT_ERR_INVALID_ARGUMENT;
++    }
++
++    bool dummy_dis = false;
++    const auto hw_src_samples = map_samples(sample_count, dummy_dis);
++    const auto src_tile = (src_ubwc || src_msaa.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
++    const auto dst_tile = (dst_ubwc || dst_1x.layout == NM_LAYOUT_TILED_6_3) ? TILE6_3 : TILE6_LINEAR;
++    const uint64_t src_pixel_va = src_ubwc ? (src_msaa.va + src_ubwc_layout.pixel_offset) : src_msaa.va;
++    const uint64_t dst_pixel_va = dst_ubwc ? (dst_1x.va + dst_ubwc_layout.pixel_offset) : dst_1x.va;
++
++    const uint32_t m_blit = pack_marker(RM6_BLIT2DSCALE);
++    NmEmitStatus st = writer.emit_pkt7(CP_SET_MARKER, &m_blit, 1);
++    if (st != NM_EMIT_OK) return st;
++
++    st = writer.emit_reg32(A6XX_RB_A2D_PIXEL_CNTL(.pixel_op = PIXEL_OP_DISABLED));
++    if (st != NM_EMIT_OK) return st;
++    st = writer.emit_reg32(A6XX_RB_A2D_BLT_CNTL(
++        .rotate = ROTATE_0, .color_format = hw_fmt, .mask = 0xFu,
++        .ifmt = ifmt, .raster_mode = TYPE_TILED));
++    if (st != NM_EMIT_OK) return st;
++    st = writer.emit_reg32(GRAS_A2D_BLT_CNTL(
++        NM_PM4_CHIP, .rotate = ROTATE_0, .color_format = hw_fmt, .mask = 0xFu,
++        .ifmt = ifmt, .raster_mode = TYPE_TILED));
++    if (st != NM_EMIT_OK) return st;
++    st = writer.emit_reg32(TPL1_A2D_BLT_CNTL(NM_PM4_CHIP, .type = A6XX_TEX_2D, .start_offset_texels = 0));
++    if (st != NM_EMIT_OK) return st;
++    st = writer.emit_reg32(SP_A2D_OUTPUT_INFO(
++        NM_PM4_CHIP,
++        .half_precision = false,
++        .ifmt_type = out_ifmt,
++        .color_format = hw_fmt,
++        .srgb = false,
++        .mask = 0xFu));
++    if (st != NM_EMIT_OK) return st;
++
++    const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(
++        NM_PM4_CHIP,
++        .color_format = hw_fmt,
++        .tile_mode = src_tile,
++        .color_swap = WZYX,
++        .flags = src_ubwc,
++        .srgb = false,
++        .samples = hw_src_samples,
++        .samples_average = false,
++        .unk20 = true,
++        .unk22 = true,
++    );
++    const auto src_size = TPL1_A2D_SRC_TEXTURE_SIZE(NM_PM4_CHIP, .width = src_msaa.width, .height = src_msaa.height);
++    const auto src_pitch = TPL1_A2D_SRC_TEXTURE_PITCH(NM_PM4_CHIP, .pitch = src_msaa.stride_bytes);
++    const uint32_t src_regs[5] = {
++        static_cast<uint32_t>(src_info.value),
++        static_cast<uint32_t>(src_size.value),
++        static_cast<uint32_t>(src_pixel_va & 0xFFFFFFFFu),
++        static_cast<uint32_t>((src_pixel_va >> 32) & 0xFFFFFFFFu),
++        static_cast<uint32_t>(src_pitch.value),
++    };
++    st = writer.emit_pkt4(src_info.reg, src_regs, 5);
++    if (st != NM_EMIT_OK) return st;
++
++    const uint32_t src_flag_reg = __TPL1_A2D_SRC_TEXTURE_FLAG_BASE<NM_PM4_CHIP>({}).reg;
++    const uint32_t src_flag_words[3] = {
++        src_ubwc ? static_cast<uint32_t>(src_msaa.va & 0xFFFFFFFFu) : 0u,
++        src_ubwc ? static_cast<uint32_t>((src_msaa.va >> 32) & 0xFFFFFFFFu) : 0u,
++        src_ubwc ? src_ubwc_layout.flag_pitch_reg_val : 0u,
++    };
++    st = writer.emit_pkt4(src_flag_reg, src_flag_words, 3);
++    if (st != NM_EMIT_OK) return st;
++
++    const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
++        .color_format = hw_fmt,
++        .tile_mode = dst_tile,
++        .color_swap = WZYX,
++        .flags = dst_ubwc,
++        .srgb = false,
++        .samples = MSAA_ONE,
++    );
++    const auto dst_pitch = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = dst_1x.stride_bytes);
++    const uint32_t dst_regs[4] = {
++        static_cast<uint32_t>(dst_info.value),
++        static_cast<uint32_t>(dst_pixel_va & 0xFFFFFFFFu),
++        static_cast<uint32_t>((dst_pixel_va >> 32) & 0xFFFFFFFFu),
++        static_cast<uint32_t>(dst_pitch.value),
++    };
++    st = writer.emit_pkt4(dst_info.reg, dst_regs, 4);
++    if (st != NM_EMIT_OK) return st;
++
++    const uint32_t dst_flag_words[3] = {
++        dst_ubwc ? static_cast<uint32_t>(dst_1x.va & 0xFFFFFFFFu) : 0u,
++        dst_ubwc ? static_cast<uint32_t>((dst_1x.va >> 32) & 0xFFFFFFFFu) : 0u,
++        dst_ubwc ? dst_ubwc_layout.flag_pitch_reg_val : 0u,
++    };
++    st = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flag_words, 3);
++    if (st != NM_EMIT_OK) return st;
++
++    const auto tl = GRAS_A2D_DEST_TL(NM_PM4_CHIP, .x = 0, .y = 0);
++    const auto br = GRAS_A2D_DEST_BR(NM_PM4_CHIP, .x = render_w - 1u, .y = render_h - 1u);
++    const uint32_t rect[2] = {static_cast<uint32_t>(tl.value), static_cast<uint32_t>(br.value)};
++    st = writer.emit_pkt4(tl.reg, rect, 2);
++    if (st != NM_EMIT_OK) return st;
++
++    const auto sx0 = GRAS_A2D_SRC_XMIN(NM_PM4_CHIP, .gras_a2d_src_xmin = 0);
++    const uint32_t src_win[4] = {
++        0u,
++        static_cast<uint32_t>((render_w - 1u) << 8),
++        0u,
++        static_cast<uint32_t>((render_h - 1u) << 8),
++    };
++    st = writer.emit_pkt4(sx0.reg, src_win, 4);
++    if (st != NM_EMIT_OK) return st;
++
++    const auto sc_tl = GRAS_A2D_SCISSOR_TL(NM_PM4_CHIP, .x = 0, .y = 0);
++    const auto sc_br = GRAS_A2D_SCISSOR_BR(NM_PM4_CHIP, .x = render_w - 1u, .y = render_h - 1u);
++    const uint32_t scissor[2] = {static_cast<uint32_t>(sc_tl.value), static_cast<uint32_t>(sc_br.value)};
++    st = writer.emit_pkt4(sc_tl.reg, scissor, 2);
++    if (st != NM_EMIT_OK) return st;
++
++    const uint32_t blit_w = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
++    st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
++    if (st != NM_EMIT_OK) return st;
++    return writer.emit_a740_barrier(true, true, true);
++}
++
+ namespace {
+ 
+ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPipelinePayload &pl,
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index b9a42ef..e6b5e03 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -863,6 +863,122 @@ void test_lrz(bool lrz_on) {
+                 s.flushes, static_cast<unsigned long long>(nm_pm4_a8xx_get_a840_lrz_passes()));
+ }
+ 
++// NM_A840_DSRESOLVE (iceland NM-B7, row 14; default ON gen8, =0 rejects): a sysmem MSAA
++// Depth32Float pass with a depth resolve target ends with an A2D scale blit whose SRC info
++// carries samples=4x and samples_average=0 (sample 0, Mesa tu_clear_blit.cc:6041) and whose
++// DST base is the 1x resolve texture. A7XX and NM_A840_DSRESOLVE=0 reject the batch.
++// Modes: dsres-on (no switch in env), dsres-off (NM_A840_DSRESOLVE=0).
++void test_dsresolve(bool ds_on) {
++    constexpr uint32_t kA840 = 0x44050a31u, kA740 = 0x43050a01u;
++    constexpr uint64_t kDsDstVa = 0x0000000116000000ULL;
++    NmA740Tiled63Layout dl{}, dlr{};
++    CHECK(nm_a740_compute_tiled63_layout(256, 256, NM_FMT_DEPTH32_FLOAT, 4, 1, &dl) == NM_EMIT_OK, "dsres layout4x");
++    CHECK(nm_a740_compute_tiled63_layout(256, 256, NM_FMT_DEPTH32_FLOAT, 1, 1, &dlr) == NM_EMIT_OK, "dsres layout1x");
++    std::vector<NmResourceDescriptor> ress = {
++        make_res(4, NM_RES_TEXTURE_2D, kDepthVa, dl.total_bo_bytes, NM_FMT_DEPTH32_FLOAT, 256, 256, dl.pixel_pitch),
++        make_res(6, NM_RES_TEXTURE_2D, kDsDstVa, dlr.total_bo_bytes, NM_FMT_DEPTH32_FLOAT, 256, 256, dlr.pixel_pitch),
++    };
++    ress[0].layout = NM_LAYOUT_TILED_6_3;
++    ress[1].layout = NM_LAYOUT_TILED_6_3;
++    NmRenderPassBeginPayload rp{};
++    rp.render_mode = NM_RENDER_MODE_SYSMEM;
++    rp.color_count = 0;
++    rp.has_depth_stencil = 1;
++    rp.sample_count = 4;
++    rp.render_width = 256;
++    rp.render_height = 256;
++    rp.depth_stencil.va = kDepthVa;
++    rp.depth_stencil.size_bytes = dl.total_bo_bytes;
++    rp.depth_stencil.width = 256;
++    rp.depth_stencil.height = 256;
++    rp.depth_stencil.stride_bytes = dl.pixel_pitch;
++    rp.depth_stencil.array_pitch_bytes = dl.layer_size;
++    rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
++    rp.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
++    rp.depth_stencil.load_action = NM_LOAD_ACTION_LOAD;
++    rp.depth_stencil.store_action = NM_STORE_ACTION_MULTISAMPLE_RESOLVE;
++    rp.depth_stencil.flags = NM_ATT_FLAG_HAS_DS_RESOLVE_TARGET;
++    NmRenderPassAttachmentDesc dst{};
++    dst.va = kDsDstVa;
++    dst.size_bytes = dlr.total_bo_bytes;
++    dst.width = 256;
++    dst.height = 256;
++    dst.stride_bytes = dlr.pixel_pitch;
++    dst.array_pitch_bytes = dlr.layer_size;
++    dst.pixel_format = NM_FMT_DEPTH32_FLOAT;
++    dst.layout = NM_LAYOUT_TILED_6_3;
++    dst.store_action = NM_STORE_ACTION_STORE;
++    std::vector<uint8_t> payload;
++    const uint32_t rp_off = static_cast<uint32_t>(payload.size());
++    payload.resize(payload.size() + sizeof(rp));
++    std::memcpy(payload.data() + rp_off, &rp, sizeof(rp));
++    const uint32_t dst_off = static_cast<uint32_t>(payload.size());
++    payload.resize(payload.size() + sizeof(dst));
++    std::memcpy(payload.data() + dst_off, &dst, sizeof(dst));
++    std::vector<NmCommandRecord> cmds;
++    {
++        NmCommandRecord c{};
++        c.opcode = NM_CMD_BEGIN_PASS;
++        c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
++        c.pass_id = 1;
++        c.resource_start = 0;
++        c.resource_count = 2;
++        c.payload_offset = rp_off;
++        c.payload_bytes = sizeof(rp) + sizeof(dst);
++        c.inline_args[0] = 1;
++        c.inline_args[1] = 1;
++        cmds.push_back(c);
++    }
++    {
++        NmCommandRecord c{};
++        c.opcode = NM_CMD_END_PASS;
++        c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
++        c.pass_id = 1;
++        c.inline_args[0] = 1;
++        cmds.push_back(c);
++    }
++    std::vector<NmRelocEntry> rels = {NmRelocEntry{0, 0, 0, kDepthVa, 2, 0},
++                                      NmRelocEntry{0, 1, 0, kDsDstVa, 2, 0}};
++    const std::vector<uint8_t> batch = build_batch(cmds, ress, rels, payload);
++    for (uint32_t chip : {kA840, kA740}) {
++        const bool gen8 = chip == kA840;
++        std::vector<uint32_t> words;
++        const NmEmitStatus st = emit(chip, gen8, batch, &words);
++        const bool want_ok = ds_on && gen8;
++        if (!want_ok) {
++            CHECK(st == NM_EMIT_ERR_UNSUPPORTED_FEATURE,
++                  "dsres %s: rc=%d, want UNSUPPORTED_FEATURE (%s)", gen8 ? "A840" : "A740",
++                  static_cast<int>(st), gen8 ? "NM_A840_DSRESOLVE=0" : "A7XX never DS-resolves");
++            continue;
++        }
++        CHECK(st == NM_EMIT_OK && !words.empty(), "dsres A840: emit rc=%d [%s]", static_cast<int>(st),
++              nm_pm4_a8xx_last_error_detail());
++        const auto regs = reg_writes(words);
++        bool src_ok = false;
++        for (const auto &r : regs) {
++            if (r.first == 0xb2c0u && (r.second & 0xC000u) == (2u << 14) && (r.second & 0x40000u) == 0u) src_ok = true;
++        }
++        CHECK(src_ok, "dsres A840: no SRC_TEXTURE_INFO with samples=4x && !samples_average");
++        bool dst_ok = false;
++        for (const auto &r : regs) {
++            if (r.first == 0x8c18u && r.second == static_cast<uint32_t>(kDsDstVa)) dst_ok = true;
++            if (r.first == 0x8c19u && r.second == static_cast<uint32_t>(kDsDstVa >> 32)) dst_ok = dst_ok || false;
++        }
++        bool dst_hi = false;
++        for (const auto &r : regs) {
++            if (r.first == 0x8c19u && r.second == static_cast<uint32_t>(kDsDstVa >> 32)) dst_hi = true;
++        }
++        CHECK(dst_ok && dst_hi, "dsres A840: resolve dst VA not written to RB_A2D_DEST_BUFFER_BASE");
++        unsigned blits = 0;
++        for (const Op &op : decode_pkt7(words)) {
++            if (op.opcode == CP_BLIT) ++blits;
++        }
++        CHECK(blits >= 1u, "dsres A840: no CP_BLIT in stream (blits=%u)", blits);
++        std::printf("%-30s blits=%u src_ok=%d dst_ok=%d\n", "A840 DS resolve", blits, src_ok ? 1 : 0,
++                    dst_ok ? 1 : 0);
++    }
++}
++
+ // NM_A840_PERFCTR (iceland NM-B7, row 33; default ON gen8, NM_A840_PERFCTR=0 turns it off):
+ // SAMPLE_PERF_COUNTERS programs the fixed A8XX catalogue selects (CP_PERFCTR_CP_SEL[1..2] — slot
+ // 0 is the one NORDWR-protected reserved reg — plus RBBM/PC/VPC/TSE/RAS/UCHE/RB/LRZ slot 0) and
+@@ -1752,14 +1868,14 @@ int main(int argc, char **argv) {
+     static const char *const kModes[] = {"on",        "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
+                                          "fsync-on",  "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm",
+                                          "first-off", "first-2",    "vsc-on",    "vsc-off", "narrow-on", "narrow-off",
+-                                         "lrzdir-on", "lrzdir-off", "perfctr-on", "perfctr-off"};
++                                         "lrzdir-on", "lrzdir-off", "perfctr-on", "perfctr-off", "dsres-on", "dsres-off"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+         std::fprintf(stderr,
+                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+                      "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
+-                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off [batch-dir]\n",
++                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off [batch-dir]\n",
+                      argv[0]);
+         return 2;
+     }
+@@ -1780,6 +1896,21 @@ int main(int argc, char **argv) {
+                     "ones too; fetch passes and the A830 keep GMEM\n");
+         return 0;
+     }
++    // iceland NM-B7: dsres-on/dsres-off run only the DS-resolve cases (caller sets
++    // NM_A840_DSRESOLVE=0 for dsres-off; default on gen8).
++    const bool dsres_on = std::strcmp(argv[1], "dsres-on") == 0;
++    const bool dsres_off = std::strcmp(argv[1], "dsres-off") == 0;
++    if (dsres_on || dsres_off) {
++        test_dsresolve(dsres_on);
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: DS resolve %s: %s\n", argv[1],
++                    dsres_on ? "A840 sysmem MSAA depth resolve blits sample 0 to the 1x target; A740 rejects"
++                             : "NM_A840_DSRESOLVE=0: A840 and A740 both reject");
++        return 0;
++    }
+     // iceland NM-B7: perfctr-on/perfctr-off run only the perf-counter cases (the caller sets
+     // NM_A840_PERFCTR=0 for perfctr-off; default on gen8).
+     const bool perfctr_on = std::strcmp(argv[1], "perfctr-on") == 0;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 4ededa8..225a6f8 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1040,6 +1040,9 @@ NM_V2_A840_FEATURE_ENV(msaa8, "NM_A840_MSAA8")
+ NM_V2_A840_FEATURE_ENV(yuv, "NM_A840_YUV")
+ NM_V2_A840_FEATURE_ENV(workingset, "NM_A840_WORKINGSET")
+ NM_V2_A840_FEATURE_ENV(border, "NM_A840_BORDER")
++// iceland NM-B7 (row 14): real-MSAA depth resolve on gen8 (planner+emitter sysmem/GMEM);
++// =0 restores the refusal. The pm4 emitter reads NM_A840_DSRESOLVE too.
++NM_V2_A840_FEATURE_ENV(dsresolve, "NM_A840_DSRESOLVE")
+ #undef NM_V2_A840_FEATURE_ENV
+ 
+ // iceland NMF2 (NM_A840_MSAA8): 1/2/4 always; 8 only on gen8 with the switch on and only for
+@@ -22940,6 +22943,9 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+     BOOL stencil0Stores = NO;
+     NmV2RenderAttachmentDesc sepStencilAtt{};
+     BOOL hasSepStencil = NO;
++    // iceland NM-B7 (row 14): real-MSAA depth resolve target (non-lowered passes only).
++    NmV2RenderAttachmentDesc dsResolveAtt{};
++    BOOL hasDsResolve = NO;
+     id<MTLTexture> depthRawTex = nil;
+     NSUInteger depthRawLevel = 0;
+     NSUInteger depthRawSlice = 0;
+@@ -23352,7 +23358,12 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+         const BOOL dSingleLowered = (dApiSamples > 1u && dSamples == 1u);
+         uint32_t dStore = 0;
+         if (depthAtt.resolveTexture != nil) {
+-            if (!dSingleLowered) {
++            // iceland NM-B7 (row 14): real (non-lowered) MSAA depth resolve on gen8 with
++            // NM_A840_DSRESOLVE (default on): the MSAA depth texture stays the attachment,
++            // the resolve target rides the BEGIN_PASS trailing desc to sysmem/GMEM epilogues.
++            const BOOL dRealResolve = !dSingleLowered &&
++                nm_v2_a840_dsresolve_enabled(nm_v2_device_chip_id(dtex->_device));
++            if (!dSingleLowered && !dRealResolve) {
+                 NMV2_LOCK(self) {
+                     _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                            @"MSAA depth resolveTexture is not yet supported");
+@@ -23417,12 +23428,29 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+                  stCheck.storeAction == MTLStoreActionMultisampleResolve);
+             const BOOL dExactDims =
+                 (drtex->_desc.width == dtex->_desc.width && drtex->_desc.height == dtex->_desc.height);
+-            if (depthAtt.storeAction == MTLStoreActionMultisampleResolve &&
++            if (!dRealResolve && depthAtt.storeAction == MTLStoreActionMultisampleResolve &&
+                 depthAtt.loadAction != MTLLoadActionLoad && dExactDims && stencilAllowsDirectSwap &&
+                 (drtex->_layout == NM_LAYOUT_TILED_6_3 || drtex->_layout == NM_LAYOUT_UBWC_4)) {
+                 dtex = drtex;
+                 dStore = NM_STORE_ACTION_STORE;
+                 depthDirectSwapped = YES;
++            } else if (dRealResolve) {
++                uint32_t rs = 0;
++                if (depthAtt.storeAction == MTLStoreActionUnknown ||
++                    !nm_v2_map_store_action(depthAtt.storeAction, &rs) ||
++                    (rs != NM_STORE_ACTION_MULTISAMPLE_RESOLVE &&
++                     rs != NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE)) {
++                    NMV2_LOCK(self) { _error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported depth MultisampleResolve storeAction (deferred resolve is not supported)"); }
++                    return nil;
++                }
++                dStore = rs;
++                dsResolveAtt.token_id = drtex->_res.token_id;
++                dsResolveAtt.token_generation = drtex->_res.token_generation;
++                dsResolveAtt.token_kind = drtex->_res.token_kind;
++                dsResolveAtt.token_flags = drtex->_res.token_flags;
++                dsResolveAtt.load_action = NM_LOAD_ACTION_DONT_CARE;
++                dsResolveAtt.store_action = NM_STORE_ACTION_STORE;
++                hasDsResolve = YES;
+             } else {
+                 if (dWantsResolve || dDeferredResolve) {
+                     dStore = NM_STORE_ACTION_STORE;
+@@ -23931,13 +23959,18 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+         }
+     }
+ 
+-    const int32_t rc = (hasVisDesc || hasSepStencil)
++    const int32_t rc = hasDsResolve
++        ? nm_v2_batch_begin_render_pass_mrt_full_dsresolve(
++              _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask,
++              hasSepStencil ? &sepStencilAtt : nullptr, &dsResolveAtt, nullptr, renderArrayLen,
++              hasVisDesc ? &visDesc : nullptr)
++        : ((hasVisDesc || hasSepStencil)
+         ? nm_v2_batch_begin_render_pass_mrt_full(
+               _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask,
+               hasSepStencil ? &sepStencilAtt : nullptr, renderArrayLen,
+               hasVisDesc ? &visDesc : nullptr)
+         : nm_v2_batch_begin_render_pass_mrt_ex(
+-              _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask, renderArrayLen);
++              _batch, &rp, resolveMask ? resolveColors : nullptr, resolveMask, renderArrayLen));
+     if (rc != NM_V2_OK) {
+         nm_v2_oslog_err("begin_render_pass_mrt_ex failed rc=%d %ux%u colors=%u ds=%u mode=%u arr=%u",
+                         rc, rp.render_width, rp.render_height, rp.color_count,
+@@ -37580,8 +37613,13 @@ static void nm_v2_fill_base_limits(id device);
+ - (BOOL)supports3DBCTextures { return NO; }
+ - (BOOL)supportsBinaryLibraries { return NO; }
+ - (BOOL)supportsStatefulDynamicLibraries { return NO; }
+-// Render passes refuse depth/stencil resolveTexture.
+-- (BOOL)supportsMSAADepthResolve { return NO; }
++// iceland NM-B7 (row 14): real-MSAA depth resolve on gen8 (NM_A840_DSRESOLVE, default on):
++// sysmem A2D + GMEM sample-0 store in epilogues. Filtered resolve and stencil-only resolve
++// via the direct descriptor path stay NO (separate-stencil tokens are plumbed in
++// planner/emitter but the descriptor path keeps refusing them honestly).
++- (BOOL)supportsMSAADepthResolve {
++    return nm_v2_a840_dsresolve_enabled(nm_v2_device_chip_id(self));
++}
+ - (BOOL)supportsMSAADepthResolveFilter { return NO; }
+ - (BOOL)supportsMSAAStencilResolve { return NO; }
+ - (BOOL)supportsMSAAStencilResolveFilter { return NO; }
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index f85479b..04ce5f7 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -737,6 +737,14 @@ int32_t nm_v2_batch_begin_render_pass_mrt_full(
+     const NmV2RenderAttachmentDesc *resolves_8, uint32_t resolve_mask,
+     const NmV2RenderAttachmentDesc *separate_stencil,
+     uint32_t render_array_length, const NmV2VisibilityPassDesc *visibility);
++/* iceland NM-B7 (row 14): mrt_full plus depth/stencil MSAA resolve targets (nullable). */
++int32_t nm_v2_batch_begin_render_pass_mrt_full_dsresolve(
++    NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
++    const NmV2RenderAttachmentDesc *resolves_8, uint32_t resolve_mask,
++    const NmV2RenderAttachmentDesc *separate_stencil,
++    const NmV2RenderAttachmentDesc *ds_resolve,
++    const NmV2RenderAttachmentDesc *stencil_resolve,
++    uint32_t render_array_length, const NmV2VisibilityPassDesc *visibility);
+ int32_t nm_v2_batch_set_visibility_result(NmV2CommandBatch *batch, uint32_t mode, uint64_t offset);
+ int32_t nm_v2_batch_bind_render_pipeline_full_ext2(NmV2CommandBatch *batch,
+                                                    const NmV2RenderPipelineDesc *desc,
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index b5e3333..91dea2d 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -86,6 +86,12 @@ static bool nmv2_border_expected(void) {
+     if (e != nullptr && e[0] == '0') return false;
+     return nmv2_mock_is_a840();
+ }
++// iceland NM-B7 (row 14): gen8 answers MSAA depth resolve (NM_A840_DSRESOLVE, built in; =0 off); A7XX NO.
++static bool nmv2_dsresolve_expected(void) {
++    const char *e = getenv("NM_A840_DSRESOLVE");
++    if (e != nullptr && e[0] == '0') return false;
++    return nmv2_mock_is_a840();
++}
+ // iceland NMF3: the raised gen8 working-set cap (NM_A840_WORKINGSET, built in; =0 keeps 2 GiB).
+ static bool nmv2_workingset_raised(void) {
+     const char *e = getenv("NM_A840_WORKINGSET");
+@@ -3080,6 +3086,11 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
+     assert([dev supportsTextureSampleCount:4]);
+     // iceland NMF2: 8x on gen8 with NM_A840_MSAA8 (built in); A7XX (and gen8 with =0) says no.
+     assert([dev supportsTextureSampleCount:8] == nmv2_msaa8_expected());
++    // iceland NM-B7 (row 14): depth resolve YES on gen8+NM_A840_DSRESOLVE; filters/stencil stay NO.
++    assert([dev supportsMSAADepthResolve] == nmv2_dsresolve_expected());
++    assert(![dev supportsMSAADepthResolveFilter]);
++    assert(![dev supportsMSAAStencilResolve]);
++    assert(![dev supportsMSAAStencilResolveFilter]);
+ 
+     MTLTextureDescriptor *msDesc = [[MTLTextureDescriptor alloc] init];
+     msDesc.textureType = MTLTextureType2DMultisample;
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 3ab175b..dbc0046 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -730,6 +730,10 @@ impl CommandPlan {
+         }
+         if let Some(ds) = desc.depth_stencil_attachment {
+             self.explicit_leases.add(ds.texture, ACCESS_READ | ACCESS_WRITE);
++            // iceland NM-B7 (row 14): depth/stencil resolve targets are GPU writes too.
++            if let Some(res_tex) = ds.resolve_texture {
++                self.explicit_leases.add(res_tex, ACCESS_WRITE);
++            }
+         }
+         let pid = self.next_pass_id;
+         self.next_pass_id += 1;
+@@ -849,10 +853,14 @@ impl CommandPlan {
+         visibility: Option<(NmResourceToken, VisibilityResultType)>,
+     ) -> Result<u32, PlanError> {
+         if let Some(st) = separate_stencil_attachment {
+-            if depth_stencil_attachment.is_none()
+-                || st.texture.id == 0
+-                || st.resolve_texture.is_some()
+-                || matches!(
++            // iceland NM-B7 (row 14): separate-stencil MSAA resolve is accepted here and
++            // validated at freeze; a resolve target without a resolve store (or vice versa)
++            // is rejected by the freeze-time checks.
++            if depth_stencil_attachment.is_none() || st.texture.id == 0 {
++                return Err(EmitStatus::UnsupportedFeature.into());
++            }
++            if st.resolve_texture.is_some()
++                != matches!(
+                     st.store_action,
+                     StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve
+                 )
+@@ -879,6 +887,9 @@ impl CommandPlan {
+         )?;
+         if let Some(st) = separate_stencil_attachment {
+             self.explicit_leases.add(st.texture, ACCESS_READ | ACCESS_WRITE);
++            if let Some(res_tex) = st.resolve_texture {
++                self.explicit_leases.add(res_tex, ACCESS_WRITE);
++            }
+             self.pass_separate_stencil.push((pid, st));
+         }
+         Ok(pid)
+@@ -3704,14 +3715,24 @@ impl CommandPlan {
+                         let mut ds_rdesc_opt: Option<NmResourceDescriptor> = None;
+                         let mut sep_stencil_rdesc_opt: Option<NmResourceDescriptor> = None;
+                         let mut sep_stencil_att_pl: Option<NmRenderPassAttachmentDesc> = None;
++                        // iceland NM-B7 (row 14): depth/stencil MSAA resolve trailing descs
++                        // (payload order: color resolves, sep stencil, ds resolve, stencil resolve).
++                        let mut ds_resolve_att_pl: Option<NmRenderPassAttachmentDesc> = None;
++                        let mut stencil_resolve_att_pl: Option<NmRenderPassAttachmentDesc> = None;
+                         if let Some(ds) = rp.depth_stencil_attachment {
+-                            if ds.resolve_texture.is_some()
+-                                || matches!(
+-                                    ds.store_action,
+-                                    StoreAction::MultisampleResolve
+-                                        | StoreAction::StoreAndMultisampleResolve
+-                                )
+-                            {
++                            let ds_wants_resolve = matches!(
++                                ds.store_action,
++                                StoreAction::MultisampleResolve
++                                    | StoreAction::StoreAndMultisampleResolve
++                            );
++                            if ds.resolve_texture.is_some() && !ds_wants_resolve {
++                                return Err(PlanError::Emit(EmitStatus::InvalidArgument));
++                            }
++                            if ds.resolve_texture.is_none() && ds_wants_resolve {
++                                return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
++                            }
++                            // Gen8-only (emitter NM_A840_DSRESOLVE); chip_id 0x44...... is A8XX.
++                            if ds.resolve_texture.is_some() && (self.chip_id >> 24) != 0x44 {
+                                 return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                             }
+                             let ridx = ensure_res(ds.texture, &mut resources, res_index_by_id)?;
+@@ -3744,7 +3765,8 @@ impl CommandPlan {
+                                             as u16);
+                             let depth_needs_io = !is_s8_only
+                                 && (matches!(ds.load_action, LoadAction::Load)
+-                                    || matches!(ds.store_action, StoreAction::Store));
++                                    || matches!(ds.store_action, StoreAction::Store)
++                                    || ds.resolve_texture.is_some());
+                             let (emb_stencil_needs_io, emb_stencil_clears) = if has_embedded_stencil {
+                                 use native_metal_schema::attachment_flags;
+                                 let (s_load, s_store) =
+@@ -3822,6 +3844,72 @@ impl CommandPlan {
+                             };
+                             att_relocs.push((ridx, rdesc.gpu_addr.va));
+ 
++                            // iceland NM-B7 (row 14): depth-plane MSAA resolve target.
++                            // v1 formats: Depth16Unorm / Depth32Float only (combined
++                            // D32S8/D24S8 plane resolves stay honestly unsupported).
++                            if let Some(res_tok) = ds.resolve_texture {
++                                if samples <= 1 || res_tok == ds.texture {
++                                    return Err(PlanError::Emit(EmitStatus::InvalidArgument));
++                                }
++                                if rdesc.pixel_format != PixelFormat::Depth16Unorm as u16
++                                    && rdesc.pixel_format != PixelFormat::Depth32Float as u16
++                                {
++                                    return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
++                                }
++                                let res_idx =
++                                    ensure_res(res_tok, &mut resources, res_index_by_id)?;
++                                let res_desc = resources[res_idx as usize];
++                                if res_desc.pixel_format != rdesc.pixel_format
++                                    || res_desc.width < rdesc.width
++                                    || res_desc.height < rdesc.height
++                                {
++                                    return Err(PlanError::Emit(EmitStatus::InvalidArgument));
++                                }
++                                validate_ubwc_usage(&res_desc, 1)?;
++                                emit_barrier_if_needed(
++                                    hazards,
++                                    &mut commands,
++                                    0,
++                                    false,
++                                    res_tok,
++                                    stage_mask::DEPTH_STENCIL,
++                                    ACCESS_WRITE,
++                                );
++                                let res_array_pitch = if res_desc.layout
++                                    == native_metal_schema::ImageLayout::Tiled6_3 as u16
++                                {
++                                    validate_tiled63_surface(&res_desc, 1)
++                                        .map(|t| t.layer_size)
++                                        .ok_or(PlanError::Emit(EmitStatus::InvalidAlignment))?
++                                } else if res_desc.layout
++                                    == native_metal_schema::ImageLayout::Ubwc4 as u16
++                                {
++                                    crate::layout::validate_ubwc4_surface(&res_desc, 1)
++                                        .map(|u| u.pixel_layer_size)
++                                        .ok_or(PlanError::Emit(EmitStatus::InvalidAlignment))?
++                                } else {
++                                    res_desc.stride_bytes.saturating_mul(res_desc.height)
++                                };
++                                ds_resolve_att_pl = Some(NmRenderPassAttachmentDesc {
++                                    va: res_desc.gpu_addr.va,
++                                    size_bytes: res_desc.gpu_addr.size_bytes,
++                                    width: res_desc.width,
++                                    height: res_desc.height,
++                                    stride_bytes: res_desc.stride_bytes,
++                                    array_pitch_bytes: res_array_pitch,
++                                    pixel_format: res_desc.pixel_format,
++                                    layout: res_desc.layout,
++                                    load_action: LoadAction::DontCare as u16,
++                                    store_action: StoreAction::Store as u16,
++                                    clear_value: [0; 4],
++                                    sample_count: 1,
++                                    flags: 0,
++                                });
++                                att_relocs.push((res_idx, res_desc.gpu_addr.va));
++                                pl.depth_stencil.flags |=
++                                    native_metal_schema::attachment_flags::HAS_DS_RESOLVE_TARGET;
++                            }
++
+                             if let Some(st) = sep_stencil_entry {
+                                 let st_ridx = ensure_res(st.texture, &mut resources, res_index_by_id)?;
+                                 let st_rdesc = resources[st_ridx as usize];
+@@ -3898,6 +3986,76 @@ impl CommandPlan {
+                                     flags: 0,
+                                 });
+                                 att_relocs.push((st_ridx, st_rdesc.gpu_addr.va));
++                                // iceland NM-B7 (row 14): separate-stencil MSAA resolve target
++                                // (Stencil8 only in v1; store actions ride stencil_flags).
++                                if let Some(res_tok) = st.resolve_texture {
++                                    let st_wants_resolve = s_store
++                                        == StoreAction::MultisampleResolve as u32
++                                        || s_store
++                                            == StoreAction::StoreAndMultisampleResolve as u32;
++                                    if !st_wants_resolve {
++                                        return Err(PlanError::Emit(EmitStatus::InvalidArgument));
++                                    }
++                                    if samples <= 1
++                                        || res_tok == st.texture
++                                        || (self.chip_id >> 24) != 0x44
++                                        || st_rdesc.pixel_format
++                                            != PixelFormat::Stencil8 as u16
++                                    {
++                                        return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
++                                    }
++                                    let res_idx =
++                                        ensure_res(res_tok, &mut resources, res_index_by_id)?;
++                                    let res_desc = resources[res_idx as usize];
++                                    if res_desc.pixel_format
++                                        != PixelFormat::Stencil8 as u16
++                                        || res_desc.width < st_rdesc.width
++                                        || res_desc.height < st_rdesc.height
++                                    {
++                                        return Err(PlanError::Emit(EmitStatus::InvalidArgument));
++                                    }
++                                    validate_ubwc_usage(&res_desc, 1)?;
++                                    emit_barrier_if_needed(
++                                        hazards,
++                                        &mut commands,
++                                        0,
++                                        false,
++                                        res_tok,
++                                        stage_mask::DEPTH_STENCIL,
++                                        ACCESS_WRITE,
++                                    );
++                                    let res_array_pitch = if res_desc.layout
++                                        == native_metal_schema::ImageLayout::Tiled6_3 as u16
++                                    {
++                                        validate_tiled63_surface(&res_desc, 1)
++                                            .map(|t| t.layer_size)
++                                            .ok_or(PlanError::Emit(
++                                                EmitStatus::InvalidAlignment,
++                                            ))?
++                                    } else {
++                                        res_desc.stride_bytes.saturating_mul(res_desc.height)
++                                    };
++                                    stencil_resolve_att_pl =
++                                        Some(NmRenderPassAttachmentDesc {
++                                            va: res_desc.gpu_addr.va,
++                                            size_bytes: res_desc.gpu_addr.size_bytes,
++                                            width: res_desc.width,
++                                            height: res_desc.height,
++                                            stride_bytes: res_desc.stride_bytes,
++                                            array_pitch_bytes: res_array_pitch,
++                                            pixel_format: res_desc.pixel_format,
++                                            layout: res_desc.layout,
++                                            load_action: LoadAction::DontCare as u16,
++                                            store_action: StoreAction::Store as u16,
++                                            clear_value: [0; 4],
++                                            sample_count: 1,
++                                            flags: 0,
++                                        });
++                                    att_relocs.push((res_idx, res_desc.gpu_addr.va));
++                                    if let Some(sep) = sep_stencil_att_pl.as_mut() {
++                                        sep.flags |= native_metal_schema::attachment_flags::HAS_DS_RESOLVE_TARGET;
++                                    }
++                                }
+                             }
+                         }
+                         if let Some((vis_tok, vis_type)) = vis_entry {
+@@ -4319,6 +4477,27 @@ impl CommandPlan {
+                             payload.extend_from_slice(st_raw);
+                             pay_len += st_raw.len() as u32;
+                         }
++                        // iceland NM-B7 (row 14): depth-resolve, then stencil-resolve trailing descs.
++                        if let Some(ds_att) = ds_resolve_att_pl.as_ref() {
++                            let ds_raw = unsafe {
++                                core::slice::from_raw_parts(
++                                    (ds_att as *const NmRenderPassAttachmentDesc).cast::<u8>(),
++                                    core::mem::size_of::<NmRenderPassAttachmentDesc>(),
++                                )
++                            };
++                            payload.extend_from_slice(ds_raw);
++                            pay_len += ds_raw.len() as u32;
++                        }
++                        if let Some(sr_att) = stencil_resolve_att_pl.as_ref() {
++                            let sr_raw = unsafe {
++                                core::slice::from_raw_parts(
++                                    (sr_att as *const NmRenderPassAttachmentDesc).cast::<u8>(),
++                                    core::mem::size_of::<NmRenderPassAttachmentDesc>(),
++                                )
++                            };
++                            payload.extend_from_slice(sr_raw);
++                            pay_len += sr_raw.len() as u32;
++                        }
+                     }
+                     let cmd_idx = commands.len() as u32;
+                     // Only engage Adreno 750 SYSMEM FLUSH_PER_OVERLAP_AND_OVERWRITE on true COLOR
+@@ -8839,6 +9018,102 @@ mod deferred_store_action_tests {
+         assert_eq!(s_store, StoreAction::Store as u32);
+     }
+ 
++    #[test]
++    fn depth_msaa_resolve_freezes_with_trailing_target_on_gen8_only() {
++        // iceland NM-B7 (row 14): sysmem 4x Depth32Float + resolve target freezes with
++        // HAS_DS_RESOLVE_TARGET on the depth desc and a write lease on the target;
++        // the same pass on a non-A8XX chip_id is rejected at freeze.
++        let build = |chip_id: u32| {
++            let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
++            let mut cache = CacheOwnershipTracker::default();
++            let ds_tiled = compute_tiled63_layout(64, 64, PixelFormat::Depth32Float as u16, 4, 1)
++                .expect("tiled63 4x layout");
++            let ds_tok = reg
++                .register_resource(
++                    make_tex_desc(
++                        30,
++                        ADRENO740_VA_START + 0x50_0000,
++                        ds_tiled.total_bo_bytes,
++                        PixelFormat::Depth32Float,
++                        ImageLayout::Tiled6_3,
++                        64,
++                        64,
++                        ds_tiled.pixel_pitch,
++                    ),
++                    None,
++                    None,
++                )
++                .unwrap();
++            let res_tiled = compute_tiled63_layout(64, 64, PixelFormat::Depth32Float as u16, 1, 1)
++                .expect("tiled63 1x layout");
++            let res_tok = reg
++                .register_resource(
++                    make_tex_desc(
++                        31,
++                        ADRENO740_VA_START + 0x60_0000,
++                        res_tiled.total_bo_bytes,
++                        PixelFormat::Depth32Float,
++                        ImageLayout::Tiled6_3,
++                        64,
++                        64,
++                        res_tiled.pixel_pitch,
++                    ),
++                    None,
++                    None,
++                )
++                .unwrap();
++            let mut plan = CommandPlan::new(
++                7,
++                BackendKind::XnuAdreno,
++                0,
++                batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING,
++            );
++            plan.set_chip_id(chip_id); // 0 keeps the A740 default (negative case below)
++            let rp = RenderPassDescriptor {
++                color_attachments: Vec::new(),
++                depth_stencil_attachment: Some(RenderPassAttachment {
++                    texture: ds_tok,
++                    resolve_texture: Some(res_tok),
++                    load_action: LoadAction::Load,
++                    store_action: StoreAction::MultisampleResolve,
++                    clear_value: [0x3F80_0000, 0, 0, 0],
++                }),
++                render_width: 64,
++                render_height: 64,
++                sample_count: 4,
++                render_mode: RenderMode::Sysmem,
++                stencil_clear_value: 0,
++                stencil_flags: 0,
++            };
++            plan.begin_render_pass_with_desc(rp, true).unwrap();
++            plan.end_render_pass().unwrap();
++            plan.freeze_to_batch(&reg, &mut cache, 1)
++                .map(|frozen| (frozen, res_tok))
++        };
++        let (frozen, res_tok) = build(0x4405_0a31).expect("gen8 DS resolve freezes");
++        let pl = extract_begin_pass_payload(&frozen.batch_bytes);
++        assert_eq!(pl.depth_stencil.store_action, StoreAction::MultisampleResolve as u16);
++        assert_ne!(
++            pl.depth_stencil.flags & attachment_flags::HAS_DS_RESOLVE_TARGET,
++            0,
++            "depth desc must flag the trailing resolve target"
++        );
++        assert!(frozen
++            .leases
++            .iter()
++            .any(|(tok, mask)| tok == res_tok && (mask & ACCESS_WRITE) != 0));
++        // Trailing resolve desc carries the 1x target VA right after the begin payload.
++        let res_va = ADRENO740_VA_START + 0x60_0000;
++        assert!(
++            frozen
++                .batch_bytes
++                .windows(8)
++                .any(|w| u64::from_le_bytes(w.try_into().unwrap()) == res_va),
++            "resolve target VA must appear in the frozen batch"
++        );
++        assert!(build(0).is_err(), "non-gen8 DS resolve must be rejected");
++    }
++
+     #[test]
+     fn nm03_layered_fb_fetch_rejected_and_msaa_demoted() {
+         use native_metal_schema::{BlendFactor, BlendOp, CullMode};
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 4bd3fd1..5b71029 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -4024,8 +4024,8 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_with_visibility(
+     )
+ }
+ 
+-#[unsafe(no_mangle)]
+-pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_full(
++#[allow(clippy::too_many_arguments)]
++fn begin_render_pass_mrt_full_impl(
+     batch: *mut NmV2CommandBatch,
+     desc: *const NmV2RenderPassDesc,
+     resolves_8: *const NmV2RenderAttachmentDesc,
+@@ -4033,6 +4033,8 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_full(
+     separate_stencil: *const NmV2RenderAttachmentDesc,
+     render_array_length: u32,
+     visibility: *const NmV2VisibilityPassDesc,
++    ds_resolve: *const NmV2RenderAttachmentDesc,
++    stencil_resolve: *const NmV2RenderAttachmentDesc,
+ ) -> i32 {
+     guard_ffi(|| {
+         if batch.is_null() || desc.is_null() {
+@@ -4140,15 +4142,32 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_full(
+             let Some(store_action) = map_store_action_strict(ds.store_action) else {
+                 return NM_V2_ERR_UNSUPPORTED;
+             };
+-            if matches!(
++            // iceland NM-B7 (row 14): depth MSAA resolve via the dsresolve entry point.
++            let ds_res_tex = if matches!(
+                 store_action,
+                 StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve
+             ) {
+-                return NM_V2_ERR_UNSUPPORTED;
+-            }
++                if samples <= 1 || ds_resolve.is_null() {
++                    return NM_V2_ERR_UNSUPPORTED;
++                }
++                let r = unsafe { &*ds_resolve };
++                if r.token_id == 0 || r.token_id == ds.token_id {
++                    return NM_V2_ERR_INVALID_ARG;
++                }
++                Some(token_from_raw(
++                    r.token_id,
++                    r.token_generation,
++                    r.token_kind,
++                    r.token_flags,
++                ))
++            } else if !ds_resolve.is_null() {
++                return NM_V2_ERR_INVALID_ARG;
++            } else {
++                None
++            };
+             Some(RenderPassAttachment {
+                 texture: token_from_raw(ds.token_id, ds.token_generation, ds.token_kind, ds.token_flags),
+-                resolve_texture: None,
++                resolve_texture: ds_res_tex,
+                 load_action: map_load_action(ds.load_action),
+                 store_action,
+                 clear_value: ds.clear_value,
+@@ -4167,15 +4186,32 @@ pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_full(
+             let Some(store_action) = map_store_action_strict(st.store_action) else {
+                 return NM_V2_ERR_UNSUPPORTED;
+             };
+-            if matches!(
++            // iceland NM-B7 (row 14): separate-stencil MSAA resolve (Stencil8, via dsresolve).
++            let st_res_tex = if matches!(
+                 store_action,
+                 StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve
+             ) {
+-                return NM_V2_ERR_UNSUPPORTED;
+-            }
++                if samples <= 1 || stencil_resolve.is_null() {
++                    return NM_V2_ERR_UNSUPPORTED;
++                }
++                let r = unsafe { &*stencil_resolve };
++                if r.token_id == 0 || r.token_id == st.token_id {
++                    return NM_V2_ERR_INVALID_ARG;
++                }
++                Some(token_from_raw(
++                    r.token_id,
++                    r.token_generation,
++                    r.token_kind,
++                    r.token_flags,
++                ))
++            } else if !stencil_resolve.is_null() {
++                return NM_V2_ERR_INVALID_ARG;
++            } else {
++                None
++            };
+             Some(RenderPassAttachment {
+                 texture: token_from_raw(st.token_id, st.token_generation, st.token_kind, st.token_flags),
+-                resolve_texture: None,
++                resolve_texture: st_res_tex,
+                 load_action: map_load_action(st.load_action),
+                 store_action,
+                 clear_value: st.clear_value,
+@@ -4283,6 +4319,57 @@ pub extern "C" fn nm_v2_batch_set_visibility_result(
+     })
+ }
+ 
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_full(
++    batch: *mut NmV2CommandBatch,
++    desc: *const NmV2RenderPassDesc,
++    resolves_8: *const NmV2RenderAttachmentDesc,
++    resolve_mask: u32,
++    separate_stencil: *const NmV2RenderAttachmentDesc,
++    render_array_length: u32,
++    visibility: *const NmV2VisibilityPassDesc,
++) -> i32 {
++    begin_render_pass_mrt_full_impl(
++        batch,
++        desc,
++        resolves_8,
++        resolve_mask,
++        separate_stencil,
++        render_array_length,
++        visibility,
++        core::ptr::null(),
++        core::ptr::null(),
++    )
++}
++
++/// iceland NM-B7 (row 14): `nm_v2_batch_begin_render_pass_mrt_full` plus depth/stencil MSAA
++/// resolve targets (nullable). Gen8-only in planner+emitter (`NM_A840_DSRESOLVE`).
++#[unsafe(no_mangle)]
++#[allow(clippy::too_many_arguments)]
++pub extern "C" fn nm_v2_batch_begin_render_pass_mrt_full_dsresolve(
++    batch: *mut NmV2CommandBatch,
++    desc: *const NmV2RenderPassDesc,
++    resolves_8: *const NmV2RenderAttachmentDesc,
++    resolve_mask: u32,
++    separate_stencil: *const NmV2RenderAttachmentDesc,
++    ds_resolve: *const NmV2RenderAttachmentDesc,
++    stencil_resolve: *const NmV2RenderAttachmentDesc,
++    render_array_length: u32,
++    visibility: *const NmV2VisibilityPassDesc,
++) -> i32 {
++    begin_render_pass_mrt_full_impl(
++        batch,
++        desc,
++        resolves_8,
++        resolve_mask,
++        separate_stencil,
++        render_array_length,
++        visibility,
++        ds_resolve,
++        stencil_resolve,
++    )
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_batch_end_render_pass(batch: *mut NmV2CommandBatch) -> i32 {
+     guard_ffi(|| {
+@@ -9596,6 +9683,117 @@ mod tests {
+         nm_v2_device_destroy(dev);
+     }
+ 
++    #[test]
++    fn ffi_dsresolve_entry_validates_resolve_store_pairing() {
++        // iceland NM-B7 (row 14): the dsresolve entry rejects a MultisampleResolve depth
++        // store without a target (UNSUPPORTED, as mrt_full did for every DS resolve), a
++        // target without the resolve store (INVALID_ARG), and target == source
++        // (INVALID_ARG) before any planning. Acceptance is covered by the metal-plan
++        // freeze test and the C++ emitter test.
++        let mut dev: *mut NmV2Device = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++        let mut ds = NmV2ResourceInfo::default();
++        assert_eq!(
++            nm_v2_resource_alloc(
++                dev,
++                ResourceKind::Texture2D as u16,
++                1 << 20,
++                4096,
++                PixelFormat::Depth32Float as u16,
++                64,
++                64,
++                256,
++                0,
++                &mut ds,
++            ),
++            NM_V2_OK
++        );
++        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
++        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
++        let mk_rp = |store: u32| {
++            let mut rp = NmV2RenderPassDesc::default();
++            rp.has_depth_stencil = 1;
++            rp.render_width = 64;
++            rp.render_height = 64;
++            rp.sample_count = 4;
++            rp.render_mode = RenderMode::Sysmem as u32;
++            rp.depth_stencil = NmV2RenderAttachmentDesc {
++                token_id: ds.token_id,
++                token_generation: ds.token_generation,
++                token_kind: ds.token_kind,
++                token_flags: ds.token_flags,
++                load_action: LoadAction::Load as u32,
++                store_action: store,
++                clear_value: [0x3F80_0000, 0, 0, 0],
++            };
++            rp
++        };
++        let mut res = NmV2RenderAttachmentDesc {
++            token_id: ds.token_id + 1,
++            token_generation: ds.token_generation,
++            token_kind: ds.token_kind,
++            token_flags: ds.token_flags,
++            load_action: LoadAction::DontCare as u32,
++            store_action: StoreAction::Store as u32,
++            clear_value: [0; 4],
++        };
++        let rp_resolve = mk_rp(StoreAction::MultisampleResolve as u32);
++        // Resolve store without a target: unsupported (the pre-NM-B7 mrt_full answer).
++        assert_eq!(
++            nm_v2_batch_begin_render_pass_mrt_full_dsresolve(
++                batch,
++                &rp_resolve,
++                core::ptr::null(),
++                0,
++                core::ptr::null(),
++                core::ptr::null(),
++                core::ptr::null(),
++                1,
++                core::ptr::null(),
++            ),
++            NM_V2_ERR_UNSUPPORTED
++        );
++        // Target == source: invalid.
++        res.token_id = ds.token_id;
++        assert_eq!(
++            nm_v2_batch_begin_render_pass_mrt_full_dsresolve(
++                batch,
++                &rp_resolve,
++                core::ptr::null(),
++                0,
++                core::ptr::null(),
++                &res,
++                core::ptr::null(),
++                1,
++                core::ptr::null(),
++            ),
++            NM_V2_ERR_INVALID_ARG
++        );
++        // Target without resolve store: invalid.
++        res.token_id = ds.token_id + 1;
++        let rp_store = mk_rp(StoreAction::Store as u32);
++        assert_eq!(
++            nm_v2_batch_begin_render_pass_mrt_full_dsresolve(
++                batch,
++                &rp_store,
++                core::ptr::null(),
++                0,
++                core::ptr::null(),
++                &res,
++                core::ptr::null(),
++                1,
++                core::ptr::null(),
++            ),
++            NM_V2_ERR_INVALID_ARG
++        );
++        nm_v2_batch_destroy(batch);
++        assert_eq!(
++            nm_v2_resource_destroy(dev, ds.token_id, ds.token_generation, ds.token_kind, ds.token_flags),
++            NM_V2_OK
++        );
++        nm_v2_device_destroy(dev);
++    }
++
+     #[test]
+     fn nm0b_iceland_a840_mock_device_info_flags_and_cache_key() {
+         let backend = XnuAdrenoBackend::new(backend_xnu_adreno::transport::MockXnuTransport::iceland_a840(), 1)
+diff --git a/schema/include/native_metal/command_batch.h b/schema/include/native_metal/command_batch.h
+index 1218a52..b01d045 100644
+--- a/schema/include/native_metal/command_batch.h
++++ b/schema/include/native_metal/command_batch.h
+@@ -245,6 +245,10 @@ enum NmIbSegmentFlags {
+ #define NM_ATT_FLAG_HAS_STENCIL_ACTIONS  (1u << 4)
+ #define NM_ATT_FLAG_HAS_RESOLVE_TARGET   (1u << 5)
+ #define NM_ATT_FLAG_HAS_SEPARATE_STENCIL (1u << 6)
++/* iceland NM-B7 (row 14): trailing depth-resolve target desc follows the separate-stencil
++ * desc in the BEGIN_PASS payload (and a stencil-resolve desc follows it when the separate
++ * stencil desc also carries this flag). */
++#define NM_ATT_FLAG_HAS_DS_RESOLVE_TARGET (1u << 7)
+ 
+ /* Inline flag bits for NM_CMD_SET_DEPTH_BIAS (inline_args[2]). */
+ #define NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN  (1u << 0)
+diff --git a/schema/rust/src/command_batch.rs b/schema/rust/src/command_batch.rs
+index 9e9f0ed..a298275 100644
+--- a/schema/rust/src/command_batch.rs
++++ b/schema/rust/src/command_batch.rs
+@@ -248,6 +248,8 @@ pub mod attachment_flags {
+     pub const HAS_STENCIL_ACTIONS: u32 = 1 << 4;
+     pub const HAS_RESOLVE_TARGET: u32 = 1 << 5;
+     pub const HAS_SEPARATE_STENCIL: u32 = 1 << 6;
++    /// iceland NM-B7 (row 14): trailing depth-resolve target desc (then stencil-resolve).
++    pub const HAS_DS_RESOLVE_TARGET: u32 = 1 << 7;
+ }
+ 
+ /// Inline flag bits for `CommandOpcode::SetDepthBias` (`inline_args[2]`).
+-- 
+2.43.0
+
