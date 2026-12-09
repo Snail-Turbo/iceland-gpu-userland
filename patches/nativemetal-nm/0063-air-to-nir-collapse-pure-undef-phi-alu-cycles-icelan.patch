@@ -1,7 +1,7 @@
 From 049ee82138a2ffaf67bc67f4868fffa21f4a51ea Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 22:42:37 +0200
-Subject: [PATCH 4/8] air-to-nir: collapse pure-undef phi/alu cycles (iceland
+Subject: [PATCH 4/9] air-to-nir: collapse pure-undef phi/alu cycles (iceland
  NM-A, PR #71 119cfa7)
 
 Carry UniXNU/NativeMetal PR #71 commit 119cfa7 (MIT) into

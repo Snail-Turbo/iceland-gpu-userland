@@ -1,0 +1,52 @@
+From ed2aa708182586537064ab6b8393e48571778fb8 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:26:29 +0200
+Subject: [PATCH 9/9] objc/test: declare the MSAA depth/stencil-resolve
+ selectors in the host runtime test (NM-CIFIX, CI 48420786398)
+
+---
+ .../tests/nmv2_objc_runtime_test.mm           | 21 +++++++++++++++----
+ 1 file changed, 17 insertions(+), 4 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 91dea2d..60e076f 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -92,6 +92,17 @@ static bool nmv2_dsresolve_expected(void) {
+     if (e != nullptr && e[0] == '0') return false;
+     return nmv2_mock_is_a840();
+ }
++// iceland NM-CIFIX (CI 48420786398): the macOS 26.5 SDK MTLDevice protocol does not declare the
++// NM-B7 depth/stencil-resolve selectors (NativeAdrenoMetalV2.mm defines them on the device
++// class), so messaging an id<MTLDevice> with them is a compile error in this TU. MTLDevice is a
++// protocol, not a class, so `@interface MTLDevice (...)` is not admitted; declare the four
++// selectors on NSObject instead and message through (id) below. Names match the implementations.
++@interface NSObject (NMV2DSResolveAnswers)
++- (BOOL)supportsMSAADepthResolve;
++- (BOOL)supportsMSAADepthResolveFilter;
++- (BOOL)supportsMSAAStencilResolve;
++- (BOOL)supportsMSAAStencilResolveFilter;
++@end
+ // iceland NMF3: the raised gen8 working-set cap (NM_A840_WORKINGSET, built in; =0 keeps 2 GiB).
+ static bool nmv2_workingset_raised(void) {
+     const char *e = getenv("NM_A840_WORKINGSET");
+@@ -3087,10 +3098,12 @@ static void test_r7_single_sample_and_staging_pool(id<MTLDevice> dev) {
+     // iceland NMF2: 8x on gen8 with NM_A840_MSAA8 (built in); A7XX (and gen8 with =0) says no.
+     assert([dev supportsTextureSampleCount:8] == nmv2_msaa8_expected());
+     // iceland NM-B7 (row 14): depth resolve YES on gen8+NM_A840_DSRESOLVE; filters/stencil stay NO.
+-    assert([dev supportsMSAADepthResolve] == nmv2_dsresolve_expected());
+-    assert(![dev supportsMSAADepthResolveFilter]);
+-    assert(![dev supportsMSAAStencilResolve]);
+-    assert(![dev supportsMSAAStencilResolveFilter]);
++    // (id) receiver: the selectors are declared on NSObject above (NMV2DSResolveAnswers), not in
++    // the SDK MTLDevice protocol -- see there (NM-CIFIX, CI 48420786398).
++    assert([(id)dev supportsMSAADepthResolve] == nmv2_dsresolve_expected());
++    assert(![(id)dev supportsMSAADepthResolveFilter]);
++    assert(![(id)dev supportsMSAAStencilResolve]);
++    assert(![(id)dev supportsMSAAStencilResolveFilter]);
+ 
+     MTLTextureDescriptor *msDesc = [[MTLTextureDescriptor alloc] init];
+     msDesc.textureType = MTLTextureType2DMultisample;
+-- 
+2.43.0
+

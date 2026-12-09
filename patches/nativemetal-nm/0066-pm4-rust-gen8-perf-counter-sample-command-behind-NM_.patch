@@ -1,7 +1,7 @@
 From c0db24438c51028421d9c5b175a518bb1b91ec22 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 22:42:25 +0200
-Subject: [PATCH 7/8] pm4/rust: gen8 perf-counter sample command behind
+Subject: [PATCH 7/9] pm4/rust: gen8 perf-counter sample command behind
  NM_A840_PERFCTR (NM-B7 row 33)
 
 New NM_CMD_SAMPLE_PERF_COUNTERS (34) end to end: schema (json/C/Rust),

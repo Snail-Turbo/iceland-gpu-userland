@@ -1,7 +1,7 @@
 From e942526e3d11247e4a0e2d448481de16f1d9ea75 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 22:55:10 +0200
-Subject: [PATCH 8/8] pm4/rust/objc: MSAA depth/stencil resolve on gen8, behind
+Subject: [PATCH 8/9] pm4/rust/objc: MSAA depth/stencil resolve on gen8, behind
  NM_A840_DSRESOLVE (NM-B7 row 14)
 
 Plumbing end to end: HAS_DS_RESOLVE_TARGET trailing descs in the BEGIN_PASS
