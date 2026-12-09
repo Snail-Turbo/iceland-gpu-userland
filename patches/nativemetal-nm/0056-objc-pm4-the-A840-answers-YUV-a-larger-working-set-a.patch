@@ -1,0 +1,1114 @@
+From 95a61eb241bd079247242786c97cb417c1e08834 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 12:05:49 +0200
+Subject: [PATCH] objc/pm4: the A840 answers YUV, a larger working set and
+ custom border colours, each behind a switch (iceland NMF3)
+
+Gen8 only (A830/A840); A7XX behaves as before. Each switch is read once, on by default on gen8, =0 off:
+- NM_A840_YUV: supportsYCBCRFormats and supportsExtendedYUVFormats answer YES on gen8. The mapped set is the live IOSurface biplanar path (420F/420V/P010; the 10-bit formats ride the P010 R16/RG16 planes). Owned multi-plane allocation stays fail-closed.
+- NM_A840_WORKINGSET: gen8 recommendedMaxWorkingSetSize rises from phys/4 (<=2 GiB) to phys/2 capped at 4 GiB, the kernel's per-connection VA window; the WindowServer lean cap is unchanged.
+- NM_A840_BORDER: a custom RGBA border colour (read dynamically from the sampler descriptor) takes a slot in a device TPL1 border-colour table (Rust device BO, 6 builtin + 256 custom 128-byte entries packed like Turnip's tu6_pack_border_color); the gen8 sampler packer writes BCOLOR = slot + 6 with the fast path off, and the emitter points TPL1_GFX/CS_BORDER_COLOR_BASE at the table. supportsCustomBorderColor answers YES on gen8; clamp-to-half-border stays NO (no such a6xx_tex_clamp value). The deferred (parallel) encoder's LOD-clamp setters route through nm_v2_sampler_with_lod instead of dropping the clamps.
+
+Methods from Mesa Turnip (MIT) in the pinned mesa-iceland-nm tree (tu_sampler.cc, tu_util.h, tu_cmd_buffer.cc) and the kernel VA window (AGXAccelerator.cpp). Host tests 103/103; all 16 example streams byte-identical (both chips); cffdump 0 unknowns on the new descriptor/BASE streams; protect-check 0 findings. Cargo ffi 37 passed (4 upstream skips), plan/schema/backend pass.
+---
+ .../include/pm4_a740/descriptors_a740.h       |   8 +
+ cpp/pm4-a740/include/pm4_a740/ib_writer.hpp   |   3 +
+ cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h |   6 +
+ cpp/pm4-a740/src/emitter.cpp                  |   2 +
+ cpp/pm4-a740/src/ib_writer.cpp                |  12 ++
+ .../include/pm4_a830/descriptors_a830.h       |  10 +
+ cpp/pm4-a830/src/descriptors_a830.cpp         | 109 +++++++++-
+ .../include/pm4_a8xx/descriptors_a8xx.h       |   2 +
+ cpp/pm4-a8xx/src/descriptors_a8xx.cpp         |   7 +
+ cpp/pm4-a8xx/tests/a8xx_desc_route_test.cpp   |  68 ++++++
+ cpp/pm4-a8xx/tests/a8xx_live_route_test.cpp   |  36 ++++
+ .../NativeAdrenoMetalV2.mm                    | 195 ++++++++++++++++--
+ objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h   |   3 +
+ .../tests/nmv2_objc_runtime_test.mm           |  38 +++-
+ rust/harness-host/src/smoke_3d.rs             |  14 +-
+ rust/native-metal-v2-ffi/src/lib.rs           | 176 +++++++++++++++-
+ 16 files changed, 660 insertions(+), 29 deletions(-)
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h b/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
+index 1f8acad..bef6cb7 100644
+--- a/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
++++ b/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
+@@ -139,6 +139,14 @@ typedef struct NmA740SamplerDescParams {
+     float    lod_min_clamp;
+     float    lod_max_clamp;
+     float    lod_bias;
++    /* iceland NMF3 (NM_A840_BORDER): custom border colour, gen8 packer only. The A740 packer
++     * ignores these fields (every A7XX descriptor is unchanged); the A830 packer writes
++     * A8XX_TEX_SAMP_2_BCOLOR(border_index + 6) with the fast path off when border_custom is set.
++     * 6 is Turnip's TU_BORDER_COLOR_BUILTIN (tu_device.h:40): slots 0..5 are the builtin table
++     * entries, custom slots follow. border_rgba carries the colour the slot was filled with. */
++    uint32_t border_custom;        /* 0 or 1 */
++    uint32_t border_index;         /* TPL1 table slot */
++    float    border_rgba[4];
+ } NmA740SamplerDescParams;
+ 
+ /* Pack a 64B A740 SSBO buffer descriptor (FMT6_16_UINT + A7XX SSBO emulation words 7/8/11/12
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index 8feccf1..5b31389 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -35,6 +35,9 @@ struct IbLimits {
+     uint64_t oq_scratch_va = 0ULL;
+     uint32_t oq_scratch_bytes = 0u;
+     NmResourceToken oq_scratch_token{};
++    /* iceland NMF3 (NM_A840_BORDER): gen8 TPL1 border-colour table (0 = no BASE registers). */
++    uint64_t border_table_va = 0ULL;
++    uint32_t border_table_bytes = 0u;
+ };
+ 
+ // Optional 64-byte POD compute shader reflection payload passed via
+diff --git a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+index 11161c7..a41836c 100644
+--- a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
++++ b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+@@ -59,6 +59,12 @@ typedef struct NmPm4EmitConfig {
+     uint64_t vsc_bo_va;         /* optional 4 KiB-aligned GPU VA for HW VSC binning streams (0 disables HW VSC) */
+     uint32_t vsc_bo_bytes;      /* byte capacity of vsc_bo_va (>= 4 MiB for 32-pipe A750 VSC) */
+     uint32_t reserved_vsc;
++    /* iceland NMF3 (NM_A840_BORDER): optional 128-byte-aligned GPU VA of the TPL1 border-colour
++     * table (gen8 only; 0 disables: no BASE registers are emitted and samplers keep the fast
++     * border colours). Appended after reserved_vsc so existing initialisers are unaffected. */
++    uint64_t border_table_va;
++    uint32_t border_table_bytes;
++    uint32_t reserved_border;
+ } NmPm4EmitConfig;
+ 
+ /* Optional occlusion query scratch configuration passed to `*_with_oq` emit entry points
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 8548b7a..3aa6db8 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -7338,6 +7338,8 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
+             limits.lrz_tracker = config->lrz_tracker;
+             limits.vsc_bo_va = config->vsc_bo_va;
+             limits.vsc_bo_bytes = config->vsc_bo_bytes;
++            limits.border_table_va = config->border_table_va;
++            limits.border_table_bytes = config->border_table_bytes;
+         }
+         if (oq_config) {
+             limits.oq_scratch_va = oq_config->scratch_va;
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index e7fe5df..9c542eb 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -1783,6 +1783,18 @@ NmEmitStatus IbWriter::emit_a8xx_static_regs() {
+             st = emit_reg32(A6XX_VFD_VERTEX_BUFFER_SIZE(i, .dword = 0u));
+             if (st != NM_EMIT_OK) return st;
+         }
++        // iceland NMF3 (NM_A840_BORDER): point TPL1 at the border-colour table (Turnip
++        // tu_cmd_buffer.cc emits both BASE registers with the static state). Gen8 only, and
++        // only when the device carries a table; otherwise the stream is unchanged.
++        if (limits_.border_table_va != 0ULL) {
++            const uint32_t base_lo = static_cast<uint32_t>(limits_.border_table_va & 0xFFFFFFFFu);
++            const uint32_t base_hi = static_cast<uint32_t>(limits_.border_table_va >> 32u);
++            const uint32_t base_words[2] = {base_lo, base_hi};
++            st = emit_pkt4(REG_A6XX_TPL1_GFX_BORDER_COLOR_BASE, base_words, 2u);
++            if (st != NM_EMIT_OK) return st;
++            st = emit_pkt4(REG_A6XX_TPL1_CS_BORDER_COLOR_BASE, base_words, 2u);
++            if (st != NM_EMIT_OK) return st;
++        }
+         return NM_EMIT_OK;
+     }
+ }
+diff --git a/cpp/pm4-a830/include/pm4_a830/descriptors_a830.h b/cpp/pm4-a830/include/pm4_a830/descriptors_a830.h
+index 2ab2af0..489a285 100644
+--- a/cpp/pm4-a830/include/pm4_a830/descriptors_a830.h
++++ b/cpp/pm4-a830/include/pm4_a830/descriptors_a830.h
+@@ -144,8 +144,18 @@ typedef struct NmA830SamplerDescParams {
+     float    lod_min_clamp;
+     float    lod_max_clamp;
+     float    lod_bias;
++    /* iceland NMF3 (NM_A840_BORDER): custom border colour (see NmA740SamplerDescParams). */
++    uint32_t border_custom;        /* 0 or 1 */
++    uint32_t border_index;         /* TPL1 table slot */
++    float    border_rgba[4];
+ } NmA830SamplerDescParams;
+ 
++/* iceland NMF3 (NM_A840_BORDER): pack one 128-byte TPL1 border-colour table entry from a float
++ * RGBA colour, the Turnip tu6_pack_border_color layout (tu_util.h:400-471 in the pinned Mesa):
++ * fp32[4], then the ui16/si16/fp16/rgb565/rgb5a1/rgba4/ui8/si8/rgb10a2/z24/srgb variants the
++ * texture unit reads per format. Returns NM_EMIT_OK, or NM_EMIT_ERR_INVALID_ARGUMENT. */
++NmEmitStatus nm_a830_pack_border_color_entry(const float rgba[4], uint32_t out_dwords[32]);
++
+ /* Compute exact Adreno 830 UBWC 5.0 macrotile + flag metadata layout (Mesa 85fda3b36405 fd6_layout.c). */
+ NmEmitStatus nm_a830_compute_ubwc5_layout(uint32_t width,
+                                           uint32_t height,
+diff --git a/cpp/pm4-a830/src/descriptors_a830.cpp b/cpp/pm4-a830/src/descriptors_a830.cpp
+index 1b45edc..4657078 100644
+--- a/cpp/pm4-a830/src/descriptors_a830.cpp
++++ b/cpp/pm4-a830/src/descriptors_a830.cpp
+@@ -7,6 +7,7 @@
+ #include "pm4_a830/mesa_a830_regs.hpp"
+ 
+ #include <algorithm>
++#include <bit>
+ #include <cstring>
+ 
+ namespace {
+@@ -736,11 +737,113 @@ NmEmitStatus nm_a830_pack_sampler_descriptor(const NmA830SamplerDescParams *para
+         (params->compare_enable ? A8XX_TEX_SAMP_1_COMPARE_FUNC(map_sampler_compare(params->compare_func)) : 0u) |
+         (params->chroma_linear ? A8XX_TEX_SAMP_1_CHROMA_LINEAR : 0u) |
+         (params->unnormalized_coords ? A8XX_TEX_SAMP_1_UNNORM_COORDS : 0u);
+-    out_dwords[2] =
+-        A8XX_TEX_SAMP_2_FASTBORDERCOLOREN |
+-        A8XX_TEX_SAMP_2_FASTBORDERCOLOR(fast_bc);
++    // iceland NMF3 (NM_A840_BORDER): a custom colour selects its TPL1 table slot
++    // (BCOLOR = slot + TU_BORDER_COLOR_BUILTIN, tu_sampler.cc:85) with the fast path off,
++    // exactly as Turnip packs VK custom border colours. Without it the word is unchanged.
++    if (params->border_custom != 0u) {
++        out_dwords[2] = A8XX_TEX_SAMP_2_BCOLOR(params->border_index + 6u);
++    } else {
++        out_dwords[2] =
++            A8XX_TEX_SAMP_2_FASTBORDERCOLOREN |
++            A8XX_TEX_SAMP_2_FASTBORDERCOLOR(fast_bc);
++    }
+     out_dwords[3] = 0u;
+     return NM_EMIT_OK;
+ }
+ 
++namespace {
++
++uint16_t pack_unorm16(float v) {
++    const float c = std::clamp(v, 0.0f, 1.0f);
++    return static_cast<uint16_t>(c * 65535.0f + 0.5f);
++}
++
++uint16_t pack_snorm16(float v) {
++    const float c = std::clamp(v, -1.0f, 1.0f);
++    const int32_t s = static_cast<int32_t>(c * 32767.0f + (c >= 0.0f ? 0.5f : -0.5f));
++    return static_cast<uint16_t>(static_cast<int16_t>(s));
++}
++
++uint16_t pack_fp16(float v) {
++    // IEEE binary16, round to nearest even (Mesa util_format_r16g16b16a16_float pack).
++    const uint32_t x = std::bit_cast<uint32_t>(v);
++    const uint32_t sign = (x >> 16u) & 0x8000u;
++    int exp = static_cast<int>((x >> 23u) & 0xFFu) - 127 + 15;
++    uint32_t mant = x & 0x7FFFFFu;
++    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
++    if (exp <= 0) {
++        if (exp < -10) return static_cast<uint16_t>(sign);
++        mant |= 0x800000u;
++        const uint32_t shift = static_cast<uint32_t>(14 - exp);
++        uint32_t half = mant >> shift;
++        const uint32_t rem = mant & ((1u << shift) - 1u);
++        const uint32_t halfway = 1u << (shift - 1u);
++        if (rem > halfway || (rem == halfway && (half & 1u) != 0u)) half += 1u;
++        return static_cast<uint16_t>(sign | half);
++    }
++    uint32_t half_mant = mant >> 13u;
++    const uint32_t rem = mant & 0x1FFFu;
++    if (rem > 0x1000u || (rem == 0x1000u && (half_mant & 1u) != 0u)) {
++        half_mant += 1u;
++        if (half_mant >= 0x400u) {
++            half_mant = 0u;
++            exp += 1;
++            if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
++        }
++    }
++    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10u) | half_mant);
++}
++
++uint32_t pack_unorm_n(float v, float maxv) {
++    const float c = std::clamp(v, 0.0f, 1.0f);
++    return static_cast<uint32_t>(c * maxv + 0.5f);
++}
++
++} // namespace
++
++NmEmitStatus nm_a830_pack_border_color_entry(const float rgba[4], uint32_t out_dwords[32]) {
++    if (!rgba || !out_dwords) return NM_EMIT_ERR_INVALID_ARGUMENT;
++    std::memset(out_dwords, 0, 32u * sizeof(uint32_t));
++    // Entry layout (Mesa tu_util.h bcolor_entry): fp32[4] at 0, ui16/si16/fp16 at 16/24/32,
++    // rgb565/rgb5a1/rgba4 at 40/42/44, ui8 at 48, si8 at 52, rgb10a2 at 56, z24 at 60,
++    // srgb (r16g16b16a16_float) at 64. Offsets in bytes.
++    uint8_t *b = reinterpret_cast<uint8_t *>(out_dwords);
++    std::memcpy(b, rgba, 4u * sizeof(float));
++    const auto put16 = [&](size_t off, uint16_t v) { std::memcpy(b + off, &v, sizeof(v)); };
++    const auto put32 = [&](size_t off, uint32_t v) { std::memcpy(b + off, &v, sizeof(v)); };
++    put16(16, pack_unorm16(rgba[0])); put16(18, pack_unorm16(rgba[1]));
++    put16(20, pack_unorm16(rgba[2])); put16(22, pack_unorm16(rgba[3]));
++    put16(24, pack_snorm16(rgba[0])); put16(26, pack_snorm16(rgba[1]));
++    put16(28, pack_snorm16(rgba[2])); put16(30, pack_snorm16(rgba[3]));
++    put16(32, pack_fp16(rgba[0])); put16(34, pack_fp16(rgba[1]));
++    put16(36, pack_fp16(rgba[2])); put16(38, pack_fp16(rgba[3]));
++    put16(40, static_cast<uint16_t>((pack_unorm_n(rgba[0], 31.0f) << 11u) |
++                                    (pack_unorm_n(rgba[1], 63.0f) << 5u) |
++                                    pack_unorm_n(rgba[2], 31.0f)));
++    put16(42, static_cast<uint16_t>((pack_unorm_n(rgba[0], 31.0f) << 10u) |
++                                    (pack_unorm_n(rgba[1], 31.0f) << 5u) |
++                                    (pack_unorm_n(rgba[2], 31.0f) << 0u) |
++                                    (pack_unorm_n(rgba[3], 1.0f) << 15u)));
++    put16(44, static_cast<uint16_t>((pack_unorm_n(rgba[0], 15.0f) << 12u) |
++                                    (pack_unorm_n(rgba[1], 15.0f) << 8u) |
++                                    (pack_unorm_n(rgba[2], 15.0f) << 4u) |
++                                    pack_unorm_n(rgba[3], 15.0f)));
++    put32(48, pack_unorm_n(rgba[0], 255.0f) | (pack_unorm_n(rgba[1], 255.0f) << 8u) |
++              (pack_unorm_n(rgba[2], 255.0f) << 16u) | (pack_unorm_n(rgba[3], 255.0f) << 24u));
++    const auto sn8 = [](float v) -> uint32_t {
++        const float c = std::clamp(v, -1.0f, 1.0f);
++        const int32_t s = static_cast<int32_t>(c * 127.0f + (c >= 0.0f ? 0.5f : -0.5f));
++        return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(s)));
++    };
++    put32(52, sn8(rgba[0]) | (sn8(rgba[1]) << 8u) | (sn8(rgba[2]) << 16u) | (sn8(rgba[3]) << 24u));
++    put32(56, pack_unorm_n(rgba[0], 1023.0f) | (pack_unorm_n(rgba[1], 1023.0f) << 10u) |
++              (pack_unorm_n(rgba[2], 1023.0f) << 20u) | (pack_unorm_n(rgba[3], 1.0f) << 30u));
++    // z24: the border depth in z24x8 unorm (red channel, Mesa util pack). Clamped to 24 bits:
++    // 16777215 is not representable as a float, so the product rounds up to 2^24.
++    put32(60, std::min<uint32_t>(pack_unorm_n(rgba[0], 16777215.0f), 0xFFFFFFu));
++    put16(64, pack_fp16(rgba[0])); put16(66, pack_fp16(rgba[1]));
++    put16(68, pack_fp16(rgba[2])); put16(70, pack_fp16(rgba[3]));
++    return NM_EMIT_OK;
++}
++
+ } // extern "C"
+diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h b/cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h
+index 7211e2b..1827145 100644
+--- a/cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h
++++ b/cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h
+@@ -46,6 +46,8 @@ NmEmitStatus nm_a8xx_pack_texture_descriptor(const NmA740TextureDescParams *para
+ 
+ /* A8XX sampler / UBO / SSBO descriptors (pm4-a830 packers). */
+ NmEmitStatus nm_a8xx_pack_sampler_descriptor(const NmA740SamplerDescParams *params, uint32_t out_dwords[16]);
++/* iceland NMF3 (NM_A840_BORDER): one 128-byte TPL1 border-colour table entry (pm4-a830 packer). */
++NmEmitStatus nm_a8xx_pack_border_color_entry(const float rgba[4], uint32_t out_dwords[32]);
+ NmEmitStatus nm_a8xx_pack_ubo_descriptor(uint64_t gpu_va, uint64_t size_bytes, uint32_t out_dwords[16]);
+ NmEmitStatus nm_a8xx_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes, uint32_t out_dwords[16]);
+ 
+diff --git a/cpp/pm4-a8xx/src/descriptors_a8xx.cpp b/cpp/pm4-a8xx/src/descriptors_a8xx.cpp
+index 6326662..ff8a958 100644
+--- a/cpp/pm4-a8xx/src/descriptors_a8xx.cpp
++++ b/cpp/pm4-a8xx/src/descriptors_a8xx.cpp
+@@ -211,9 +211,16 @@ NmEmitStatus nm_a8xx_pack_sampler_descriptor(const NmA740SamplerDescParams *para
+     p.lod_min_clamp = params->lod_min_clamp;
+     p.lod_max_clamp = params->lod_max_clamp;
+     p.lod_bias = params->lod_bias;
++    p.border_custom = params->border_custom;
++    p.border_index = params->border_index;
++    for (int i = 0; i < 4; ++i) p.border_rgba[i] = params->border_rgba[i];
+     return nm_a830_pack_sampler_descriptor(&p, out_dwords);
+ }
+ 
++NmEmitStatus nm_a8xx_pack_border_color_entry(const float rgba[4], uint32_t out_dwords[32]) {
++    return nm_a830_pack_border_color_entry(rgba, out_dwords);
++}
++
+ NmEmitStatus nm_a8xx_pack_ubo_descriptor(uint64_t gpu_va, uint64_t size_bytes, uint32_t out_dwords[16]) {
+     return nm_a830_pack_ubo_descriptor(gpu_va, size_bytes, out_dwords);
+ }
+diff --git a/cpp/pm4-a8xx/tests/a8xx_desc_route_test.cpp b/cpp/pm4-a8xx/tests/a8xx_desc_route_test.cpp
+index 53b7189..f6fb9f3 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_desc_route_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_desc_route_test.cpp
+@@ -514,6 +514,74 @@ int main(int argc, char **argv) {
+         }
+     }
+ 
++    // ---- Batch 3 (iceland NMF3): P010 (extended 10-bit YUV) + custom border colour ----
++    {
++        // P010 two-plane descriptor on the gen8 route: FMT6_P010 with the plane-1 (RG16) base
++        // and pitch carried into the A8XX words (the IOSurface 'x420'/'xf20' path).
++        NmA740TextureDescParams p{};
++        p.gpu_va = 0x1'7000'0000ULL; p.plane1_gpu_va = 0x1'7100'0000ULL; p.width = 1920; p.height = 1080;
++        p.depth_or_layers = 1; p.stride_bytes = 3840; p.plane1_stride_bytes = 3840; p.mip_levels = 1;
++        p.sample_count = 1; p.pixel_format = NM_FMT_YCBCR_P010; p.layout = NM_LAYOUT_LINEAR;
++        p.chroma_midpoint_x = 1; p.chroma_midpoint_y = 1; p.tex_type = NM_A740_TEX_2D;
++        CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO840_CHIP_ID, &p, a) == NM_EMIT_OK, "P010 pack");
++        CHECK(((a[3] & A8XX_TEX_MEMOBJ_3_FMT__MASK) >> A8XX_TEX_MEMOBJ_3_FMT__SHIFT) ==
++                  static_cast<uint32_t>(FMT6_P010),
++              "P010 hw fmt");
++        CHECK((a[4] & A8XX_TEX_MEMOBJ_4_BASE_U_LO__MASK) ==
++                  static_cast<uint32_t>(p.plane1_gpu_va & 0xFFFFFFFFULL),
++              "P010 plane1 base lo");
++        CHECK(((a[9] & A8XX_TEX_MEMOBJ_9_UV_PITCH__MASK) >> A8XX_TEX_MEMOBJ_9_UV_PITCH__SHIFT) ==
++                  (p.plane1_stride_bytes >> 6u),
++              "P010 UV pitch");
++        rd_tex.insert(rd_tex.end(), a, a + 16);
++        // 420F is the same two-plane shape as 420V (full range differs only in colour semantics).
++        p.pixel_format = NM_FMT_YCBCR_420F; p.stride_bytes = 1920; p.plane1_stride_bytes = 1920;
++        CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO840_CHIP_ID, &p, a) == NM_EMIT_OK, "420F pack");
++        CHECK(((a[3] & A8XX_TEX_MEMOBJ_3_FMT__MASK) >> A8XX_TEX_MEMOBJ_3_FMT__SHIFT) ==
++                  static_cast<uint32_t>(FMT6_R8_G8B8_2PLANE_420_UNORM),
++              "420F hw fmt");
++        rd_tex.insert(rd_tex.end(), a, a + 16);
++
++        // Custom border colour: gen8 writes BCOLOR = slot + 6 with the fast path off; without
++        // border_custom the word is the fast colour exactly as before.
++        NmA740SamplerDescParams sp{};
++        sp.min_filter = sp.mag_filter = NM_A740_FILTER_LINEAR; sp.mip_filter = NM_A740_MIP_LINEAR;
++        sp.max_anisotropy = 1; sp.addr_s = NM_A740_ADDR_CLAMP_TO_BORDER;
++        sp.border_color = NM_A740_BORDER_OPAQUE_WHITE; sp.lod_max_clamp = 8.0f;
++        CHECK(nm_chip_pack_sampler_descriptor(NM_ADRENO840_CHIP_ID, &sp, a) == NM_EMIT_OK, "border builtin pack");
++        CHECK((a[2] & A8XX_TEX_SAMP_2_FASTBORDERCOLOREN) != 0u, "border builtin fast on");
++        const uint32_t builtin_word2 = a[2];
++        sp.border_custom = 1u; sp.border_index = 3u;
++        sp.border_rgba[0] = 1.0f; sp.border_rgba[1] = 0.5f; sp.border_rgba[2] = 0.25f; sp.border_rgba[3] = 1.0f;
++        CHECK(nm_chip_pack_sampler_descriptor(NM_ADRENO840_CHIP_ID, &sp, a) == NM_EMIT_OK, "border custom pack");
++        CHECK(((a[2] & A8XX_TEX_SAMP_2_BCOLOR__MASK) >> A8XX_TEX_SAMP_2_BCOLOR__SHIFT) == 9u,
++              "border BCOLOR slot+6: %u",
++              (a[2] & A8XX_TEX_SAMP_2_BCOLOR__MASK) >> A8XX_TEX_SAMP_2_BCOLOR__SHIFT);
++        CHECK((a[2] & A8XX_TEX_SAMP_2_FASTBORDERCOLOREN) == 0u, "border custom fast off");
++        rd_samp.insert(rd_samp.end(), a, a + 4);
++        // A7XX ignores the custom fields: identical words with and without them.
++        uint32_t a7a[16], a7b[16];
++        CHECK(nm_chip_pack_sampler_descriptor(NM_ADRENO740_CHIP_ID, &sp, a7a) == NM_EMIT_OK, "border a7xx pack");
++        sp.border_custom = 0u;
++        CHECK(nm_chip_pack_sampler_descriptor(NM_ADRENO740_CHIP_ID, &sp, a7b) == NM_EMIT_OK, "border a7xx pack2");
++        CHECK(!std::memcmp(a7a, a7b, 64), "border a7xx ignores custom fields");
++        (void)builtin_word2;
++        // Border entry packing (Turnip bcolor_entry): fp32 verbatim, ui8 and fp16 spot checks.
++        uint32_t entry[32];
++        const float rgba[4] = {1.0f, 0.5f, 0.25f, 1.0f};
++        CHECK(nm_a8xx_pack_border_color_entry(rgba, entry) == NM_EMIT_OK, "border entry pack");
++        CHECK(entry[0] == 0x3F800000u && entry[1] == 0x3F000000u && entry[2] == 0x3E800000u &&
++                  entry[3] == 0x3F800000u,
++              "border entry fp32");
++        CHECK(entry[12] == 0xFF4080FFu, "border entry ui8 %08x", entry[12]);
++        CHECK(entry[8] == 0x38003C00u, "border entry fp16 %08x", entry[8]);
++        CHECK(entry[14] == 0x500803FFu, "border entry rgb10a2 %08x", entry[14]);
++        CHECK(entry[15] == 0x00FFFFFFu, "border entry z24 %08x", entry[15]);
++        if (!g_fail) {
++            std::printf("PASS: batch3 P010/420F descriptors + custom border colour (gen8 route)\n");
++        }
++    }
++
+     // ---- 3. samplers / UBO / SSBO are the pm4-a830 packers ----
+     {
+         NmA740SamplerDescParams sp{};
+diff --git a/cpp/pm4-a8xx/tests/a8xx_live_route_test.cpp b/cpp/pm4-a8xx/tests/a8xx_live_route_test.cpp
+index 04a41f7..d416ab2 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_live_route_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_live_route_test.cpp
+@@ -19,6 +19,7 @@
+ #include <vector>
+ 
+ #include "native_metal/resource_contract.h"
++#include "freedreno_pm4.h" // iceland NMF3: pm4_pkt4_hdr for the border-BASE check
+ #include "pm4_a740/pm4_a740_cabi.h"
+ #include "pm4_a8xx/descriptors_a8xx.h"
+ #include "pm4_a8xx/pm4_a8xx_cabi.h"
+@@ -92,6 +93,7 @@ int main(int argc, char **argv) {
+     const bool gen8 = nm_chip_is_gen8(chip) != 0;
+     unsigned batches = 0, ib2_batches = 0;
+     unsigned long long words_total = 0;
++    bool border_done = false; // iceland NMF3: one border-BASE emit per run (below)
+ 
+     for (int ai = 3; ai < argc; ++ai) {
+         std::ifstream ifs(argv[ai], std::ios::binary);
+@@ -164,6 +166,40 @@ int main(int argc, char **argv) {
+             nm_pm4_a740_release_borrowed();
+             CHECK(st != NM_EMIT_OK, "%s: A7XX instance accepted gen8 chip 0x%08x", name.c_str(), chip);
+         }
++        // 4. iceland NMF3 (NM_A840_BORDER): with a border table VA the gen8 static regs carry
++        // TPL1_GFX/CS_BORDER_COLOR_BASE (a6xx.xml 0xb302 / 0xb180) as PKT4 qwords; without one
++        // (the streams above) they do not appear. Written to a840-borderbase.rd for cffdump /
++        // the protect check.
++        if (gen8 && !border_done) {
++            border_done = true;
++            NmPm4EmitConfig cfg = live_cfg(chip, true);
++            cfg.border_table_va = 0x0000000120000000ULL;
++            cfg.border_table_bytes = 36864u;
++            NmPm4SegmentedResult r{};
++            const NmEmitStatus st =
++                nm_pm4_a8xx_emit_batch_inprocess(bytes.data(), bytes.size(), as_gen, &cfg, &r);
++            CHECK(st == NM_EMIT_OK, "border-base emit rc=%d [%s]", static_cast<int>(st),
++                  nm_pm4_a8xx_last_error_detail());
++            if (st == NM_EMIT_OK) {
++                const Copy bc = copy_of(r);
++                const uint32_t hdr_gfx = pm4_pkt4_hdr(0xb302u, 2u);
++                const uint32_t hdr_cs = pm4_pkt4_hdr(0xb180u, 2u);
++                bool saw_gfx = false, saw_cs = false;
++                for (size_t i = 0; i + 2 < bc.words.size(); ++i) {
++                    if (bc.words[i] == hdr_gfx && bc.words[i + 1] == 0x20000000u && bc.words[i + 2] == 0x1u)
++                        saw_gfx = true;
++                    if (bc.words[i] == hdr_cs && bc.words[i + 1] == 0x20000000u && bc.words[i + 2] == 0x1u)
++                        saw_cs = true;
++                }
++                CHECK(saw_gfx && saw_cs, "border BASE PKT4 qwords (gfx=%d cs=%d)", saw_gfx ? 1 : 0,
++                      saw_cs ? 1 : 0);
++                const std::string rd = out_dir + "/a840-borderbase.rd";
++                CHECK(nm_pm4_a8xx_write_rd(&r, 0x0000000105000000ULL, rd.c_str()) == NM_EMIT_OK,
++                      "borderbase write_rd");
++                std::printf("border-base emit words=%u -> %s\n", static_cast<unsigned>(bc.words.size()), rd.c_str());
++            }
++            nm_pm4_a8xx_result_free(&r);
++        }
+     }
+ 
+     if (g_fail) {
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 4b90da6..cc27834 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1005,6 +1005,11 @@ NM_V2_A840_FEATURE_ENV(ubwc_depth, "NM_A840_UBWC_DEPTH")
+ NM_V2_A840_FEATURE_ENV(ubwc_tex, "NM_A840_UBWC_TEX")
+ // iceland NMF2 (Batch 2): same read-once pattern; the pm4 emitter reads NM_A840_MSAA8 too.
+ NM_V2_A840_FEATURE_ENV(msaa8, "NM_A840_MSAA8")
++// iceland NMF3 (Batch 3): YUV answers, the working-set cap and the custom border colour, same
++// read-once pattern (on by default on gen8, =0 restores the answers/behaviour at 24f03b2).
++NM_V2_A840_FEATURE_ENV(yuv, "NM_A840_YUV")
++NM_V2_A840_FEATURE_ENV(workingset, "NM_A840_WORKINGSET")
++NM_V2_A840_FEATURE_ENV(border, "NM_A840_BORDER")
+ #undef NM_V2_A840_FEATURE_ENV
+ 
+ // iceland NMF2 (NM_A840_MSAA8): 1/2/4 always; 8 only on gen8 with the switch on and only for
+@@ -2402,6 +2407,12 @@ struct NMV2CmdPhysAccess {
+     NmV2Device *_dev;
+     NmV2DeviceInfo _devInfo;
+     uint64_t _registryID;
++    // iceland NMF3 (NM_A840_BORDER): gen8 border-colour table (device-lifetime BO owned by the
++    // Rust device; guarded by _tier2HeapLock). Slots are handed out monotonically and never
++    // freed (256 cap), so LOD clones sharing a slot stay valid.
++    NmV2ResourceInfo _borderTableInfo;
++    BOOL _borderTableReady;
++    uint32_t _borderNextSlot;
+     dispatch_queue_t _completionQueue;
+     // Runs the `_completionQueue` work instead when nm_v2_use_realtime_executors() (WindowServer).
+     std::shared_ptr<nm_v2_rt_sync::RealtimeExecutor> _rtCompletionExecutor;
+@@ -2571,6 +2582,7 @@ struct NMV2CmdPhysAccess {
+ - (void)_freeTier2TexSlot:(uint32_t)slot;
+ - (uint32_t)_allocTier2SmpSlotWithDwords:(const uint32_t[16])dwords;
+ - (void)_freeTier2SmpSlot:(uint32_t)slot;
++- (BOOL)_borderAllocSlotWithRGBA:(const float[4])rgba outSlot:(uint32_t *)outSlot;
+ - (BOOL)_getTier2HeapTokensTex:(NmV2ResourceInfo *)outTex smp:(NmV2ResourceInfo *)outSmp;
+ - (NMV2TransientBO *)_popTransientBOForKind:(uint16_t)kind alignedBytes:(uint64_t)alignedBytes;
+ - (void)_recycleTransientBO:(NMV2TransientBO *)bo;
+@@ -8227,6 +8239,51 @@ nmv2_ios_root_unlocked:
+         }
+     }
+ }
++// iceland NMF3 (NM_A840_BORDER): hand out one custom border-colour slot (index >= 0 maps to
++// TPL1 table entry 6 + slot). The table BO is device-lifetime (owned by the Rust device; the
++// emitter points TPL1_GFX/CS_BORDER_COLOR_BASE at it on gen8). Slots are never freed.
++- (BOOL)_borderAllocSlotWithRGBA:(const float[4])rgba outSlot:(uint32_t *)outSlot {
++    if (!rgba || !outSlot || !_dev) return NO;
++    BOOL ok = NO;
++    NMV2_LOCK_RAW(_tier2HeapLock) {
++        if (!_borderTableReady) {
++            NmV2ResourceInfo info{};
++            if (nm_v2_device_border_table(_dev, &info) != NM_V2_OK || !info.cpu_ptr || info.gpu_va == 0ULL ||
++                info.size_bytes < (6u + 256u) * 128u) {
++                return NO;
++            }
++            // Builtin entries 0..5 (Turnip TU_BORDER_COLOR_BUILTIN order): float transparent
++            // black, int transparent black, float opaque black, int opaque black, float opaque
++            // white, int opaque white. Filled with the float packer; the int variants differ
++            // only in the ui16/si16 fields and are dormant (the packer never selects 0..5).
++            static const float kBuiltins[6][4] = {
++                {0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 1.0f},
++                {0.0f, 0.0f, 0.0f, 1.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {1.0f, 1.0f, 1.0f, 1.0f},
++            };
++            for (uint32_t i = 0; i < 6u; ++i) {
++                uint32_t entry[32];
++                if (nm_a8xx_pack_border_color_entry(kBuiltins[i], entry) == NM_EMIT_OK) {
++                    memcpy((uint8_t *)info.cpu_ptr + (size_t)i * 128u, entry, 128u);
++                }
++            }
++            nm_v2_resource_mark_cpu_written(_dev, info.token_id, info.token_generation, info.token_kind,
++                                            info.token_flags);
++            _borderTableInfo = info;
++            _borderTableReady = YES;
++            _borderNextSlot = 0u;
++        }
++        if (_borderNextSlot >= 256u) return NO;
++        const uint32_t slot = _borderNextSlot++;
++        uint32_t entry[32];
++        if (nm_a8xx_pack_border_color_entry(rgba, entry) != NM_EMIT_OK) return NO;
++        memcpy((uint8_t *)_borderTableInfo.cpu_ptr + (size_t)(6u + slot) * 128u, entry, 128u);
++        nm_v2_resource_mark_cpu_written(_dev, _borderTableInfo.token_id, _borderTableInfo.token_generation,
++                                        _borderTableInfo.token_kind, _borderTableInfo.token_flags);
++        *outSlot = slot;
++        ok = YES;
++    }
++    return ok;
++}
+ - (BOOL)_getTier2HeapTokensTex:(NmV2ResourceInfo *)outTex smp:(NmV2ResourceInfo *)outSmp {
+     if (!_tier2HeapsReady.load(std::memory_order_acquire)) {
+         return NO;
+@@ -30559,13 +30616,24 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+ - (void)setVertexSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
+     [self _push:^(NMV2RenderCommandEncoder *e) { [e setVertexSamplerState:sampler atIndex:index]; }];
+ }
++// iceland NMF3 (NM_A840_BORDER): on gen8 with the switch on the deferred (parallel) encoder
++// routes LOD clamps through nm_v2_sampler_with_lod like the main encoder, instead of dropping
++// them; =0 and A7XX keep the dropping behaviour at HEAD.
+ - (void)setVertexSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index {
+-    (void)lodMinClamp; (void)lodMaxClamp;
+-    [self setVertexSamplerState:sampler atIndex:index];
++    if (nm_v2_a840_border_enabled(nm_v2_device_chip_id(_device))) {
++        [self setVertexSamplerState:nm_v2_sampler_with_lod(sampler, lodMinClamp, lodMaxClamp, nullptr) atIndex:index];
++    } else {
++        (void)lodMinClamp; (void)lodMaxClamp;
++        [self setVertexSamplerState:sampler atIndex:index];
++    }
+ }
+ - (void)setVertexSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp lodBias:(float)lodBias atIndex:(NSUInteger)index {
+-    (void)lodMinClamp; (void)lodMaxClamp; (void)lodBias;
+-    [self setVertexSamplerState:sampler atIndex:index];
++    if (nm_v2_a840_border_enabled(nm_v2_device_chip_id(_device))) {
++        [self setVertexSamplerState:nm_v2_sampler_with_lod(sampler, lodMinClamp, lodMaxClamp, &lodBias) atIndex:index];
++    } else {
++        (void)lodMinClamp; (void)lodMaxClamp; (void)lodBias;
++        [self setVertexSamplerState:sampler atIndex:index];
++    }
+ }
+ - (void)setVertexSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range {
+     if (!samplers || range.length == 0) return;
+@@ -30582,8 +30650,23 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+                   lodMinClamps:(const float [__nonnull])lodMinClamps
+                   lodMaxClamps:(const float [__nonnull])lodMaxClamps
+                      withRange:(NSRange)range {
+-    (void)lodMinClamps; (void)lodMaxClamps;
+-    [self setVertexSamplerStates:samplers withRange:range];
++    if (nm_v2_a840_border_enabled(nm_v2_device_chip_id(_device)) && samplers && lodMinClamps && lodMaxClamps &&
++        range.length > 0) {
++        NSMutableArray *applied = [NSMutableArray arrayWithCapacity:range.length];
++        for (NSUInteger i = 0; i < range.length; ++i) {
++            id s = nm_v2_sampler_with_lod(samplers[i], lodMinClamps[i], lodMaxClamps[i], nullptr);
++            [applied addObject:(s ? s : [NSNull null])];
++        }
++        [self _push:^(NMV2RenderCommandEncoder *e) {
++            for (NSUInteger i = 0; i < range.length; ++i) {
++                id obj = applied[i];
++                [e setVertexSamplerState:(obj == [NSNull null] ? nil : (id<MTLSamplerState>)obj) atIndex:range.location + i];
++            }
++        }];
++    } else {
++        (void)lodMinClamps; (void)lodMaxClamps;
++        [self setVertexSamplerStates:samplers withRange:range];
++    }
+ }
+ - (void)setVertexVisibleFunctionTable:(id<MTLVisibleFunctionTable>)functionTable atBufferIndex:(NSUInteger)bufferIndex {
+     [self _push:^(NMV2RenderCommandEncoder *e) { [e setVertexVisibleFunctionTable:functionTable atBufferIndex:bufferIndex]; }];
+@@ -30649,12 +30732,20 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+     [self _push:^(NMV2RenderCommandEncoder *e) { [e setFragmentSamplerState:sampler atIndex:index]; }];
+ }
+ - (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp atIndex:(NSUInteger)index {
+-    (void)lodMinClamp; (void)lodMaxClamp;
+-    [self setFragmentSamplerState:sampler atIndex:index];
++    if (nm_v2_a840_border_enabled(nm_v2_device_chip_id(_device))) {
++        [self setFragmentSamplerState:nm_v2_sampler_with_lod(sampler, lodMinClamp, lodMaxClamp, nullptr) atIndex:index];
++    } else {
++        (void)lodMinClamp; (void)lodMaxClamp;
++        [self setFragmentSamplerState:sampler atIndex:index];
++    }
+ }
+ - (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMinClamp lodMaxClamp:(float)lodMaxClamp lodBias:(float)lodBias atIndex:(NSUInteger)index {
+-    (void)lodMinClamp; (void)lodMaxClamp; (void)lodBias;
+-    [self setFragmentSamplerState:sampler atIndex:index];
++    if (nm_v2_a840_border_enabled(nm_v2_device_chip_id(_device))) {
++        [self setFragmentSamplerState:nm_v2_sampler_with_lod(sampler, lodMinClamp, lodMaxClamp, &lodBias) atIndex:index];
++    } else {
++        (void)lodMinClamp; (void)lodMaxClamp; (void)lodBias;
++        [self setFragmentSamplerState:sampler atIndex:index];
++    }
+ }
+ - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range {
+     if (!samplers || range.length == 0) return;
+@@ -30671,8 +30762,23 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+                     lodMinClamps:(const float [__nonnull])lodMinClamps
+                     lodMaxClamps:(const float [__nonnull])lodMaxClamps
+                        withRange:(NSRange)range {
+-    (void)lodMinClamps; (void)lodMaxClamps;
+-    [self setFragmentSamplerStates:samplers withRange:range];
++    if (nm_v2_a840_border_enabled(nm_v2_device_chip_id(_device)) && samplers && lodMinClamps && lodMaxClamps &&
++        range.length > 0) {
++        NSMutableArray *applied = [NSMutableArray arrayWithCapacity:range.length];
++        for (NSUInteger i = 0; i < range.length; ++i) {
++            id s = nm_v2_sampler_with_lod(samplers[i], lodMinClamps[i], lodMaxClamps[i], nullptr);
++            [applied addObject:(s ? s : [NSNull null])];
++        }
++        [self _push:^(NMV2RenderCommandEncoder *e) {
++            for (NSUInteger i = 0; i < range.length; ++i) {
++                id obj = applied[i];
++                [e setFragmentSamplerState:(obj == [NSNull null] ? nil : (id<MTLSamplerState>)obj) atIndex:range.location + i];
++            }
++        }];
++    } else {
++        (void)lodMinClamps; (void)lodMaxClamps;
++        [self setFragmentSamplerStates:samplers withRange:range];
++    }
+ }
+ - (void)setFragmentVisibleFunctionTable:(id<MTLVisibleFunctionTable>)functionTable atBufferIndex:(NSUInteger)bufferIndex {
+     [self _push:^(NMV2RenderCommandEncoder *e) { [e setFragmentVisibleFunctionTable:functionTable atBufferIndex:bufferIndex]; }];
+@@ -31238,8 +31344,17 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
+ - (BOOL)supportsExtendedXR10Formats {
+     return nm_v2_device_is_gen8(self) ? nm_v2_device_superclass_bool(self, _cmd) : YES;
+ }
++// iceland NMF3 (NM_A840_YUV): the biplanar path is live on every chip (IOSurface fourccs
++// '420v'/'420f' -> NM_FMT_YCBCR_420V/420F, 'x420'/'xf20' -> NM_FMT_YCBCR_P010 with R16/RG16
++// plane views; newTextureWithDescriptor:iosurface:plane:). On gen8 with the switch on the
++// extended answer follows exactly that mapped set (the 10-bit formats ride the P010 planes);
++// =0 (and A7XX) keep the answers at 24f03b2. Owned (non-IOSurface) multi-plane allocation
++// stays unsupported and fail-closed, as at HEAD.
+ - (BOOL)supportsExtendedYUVFormats {
+-    return nm_v2_device_is_gen8(self) ? nm_v2_device_superclass_bool(self, _cmd) : YES;
++    if (!nm_v2_device_is_gen8(self)) return YES;
++    NMV2DeviceState *st = nm_v2_state(self);
++    if (nm_v2_a840_yuv_enabled(st ? st->_devInfo.chip_id : 0u)) return YES;
++    return nm_v2_device_superclass_bool(self, _cmd);
+ }
+ - (BOOL)supportsNonUniformThreadgroupSize { return YES; }
+ - (BOOL)supportsBaseVertexInstanceDrawing { return YES; }
+@@ -31268,7 +31383,12 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
+ - (BOOL)supportsQuadShufflesAndBroadcast { return YES; }
+ - (BOOL)supportsQuadReduction { return YES; }
+ - (BOOL)supportsInt64 { return YES; }
+-- (BOOL)supportsYCBCRFormats { return NO; }
++// iceland NMF3 (NM_A840_YUV): YES on gen8 with the switch on (the 420F/420V/P010 biplanar
++// IOSurface path above); NO everywhere else, as at HEAD.
++- (BOOL)supportsYCBCRFormats {
++    NMV2DeviceState *st = nm_v2_state(self);
++    return nm_v2_a840_yuv_enabled(st ? st->_devInfo.chip_id : 0u);
++}
+ - (BOOL)supportsBufferWithIOSurface { return YES; }
+ - (BOOL)supportsBinaryArchives { return NO; }
+ - (BOOL)supportsPipelineLibraries { return NO; }
+@@ -31303,7 +31423,15 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
+ - (BOOL)supportsMirrorClampToEdgeSamplerMode { return YES; }
+ - (BOOL)supports32bpcMSAATextures { return YES; }
+ - (BOOL)supportsTexture2DMultisampleArray { return NO; }
+-- (BOOL)supportsCustomBorderColor { return NO; }
++// iceland NMF3 (NM_A840_BORDER): custom RGBA border colours on gen8 (TPL1 table slot through
++// the sampler descriptor; see newSamplerStateWithDescriptor:). NO elsewhere, as at HEAD.
++- (BOOL)supportsCustomBorderColor {
++    NMV2DeviceState *st = nm_v2_state(self);
++    return nm_v2_a840_border_enabled(st ? st->_devInfo.chip_id : 0u);
++}
++// Half-border clamp stays NO on every chip: the pinned a6xx_tex_clamp enum (REPEAT /
++// CLAMP_TO_EDGE / MIRROR_REPEAT / CLAMP_TO_BORDER / MIRROR_CLAMP) has no half-border value and
++// Turnip's tu6_tex_wrap maps none, so the descriptor path does not carry it distinctly.
+ - (BOOL)supportsSamplerAddressModeClampToHalfBorder { return NO; }
+ - (BOOL)supportsForceSeamsOnCubemaps { return NO; }
+ - (BOOL)supportsUnalignedVertexFetch { return YES; }
+@@ -31360,10 +31488,22 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
+             const uint64_t appCap = 1536ULL * 1024ULL * 1024ULL;
+             if (defCap > appCap) defCap = appCap;
+         } else if (nm_v2_device_is_gen8(self)) {
+-            // iceland NMUP7 (0051): gen8 keeps f884d7e's answer, phys / 4 up to 2 GiB.
+-            defCap = phys / 4ULL;
+-            const uint64_t appCap = 2048ULL * 1024ULL * 1024ULL;
+-            if (defCap > appCap) defCap = appCap;
++            // iceland NMUP7 (0051): gen8 kept f884d7e's answer, phys / 4 up to 2 GiB.
++            // iceland NMF3 (NM_A840_WORKINGSET): raise toward phys / 2, capped at the kernel's
++            // 4 GiB per-connection VA window ([4 GB, 8 GB) in AGXAccelerator.cpp) instead of
++            // upstream's 5.5 GiB: a per-process recommendation past the window would over-promise
++            // VA the connection cannot map. =0 restores the 0051 answer. The WindowServer lean
++            // cap above is unchanged on every chip.
++            NMV2DeviceState *st = nm_v2_state(self);
++            if (nm_v2_a840_workingset_enabled(st ? st->_devInfo.chip_id : 0u)) {
++                defCap = phys / 2ULL;
++                const uint64_t appCap = 4096ULL * 1024ULL * 1024ULL;
++                if (defCap > appCap) defCap = appCap;
++            } else {
++                defCap = phys / 4ULL;
++                const uint64_t appCap = 2048ULL * 1024ULL * 1024ULL;
++                if (defCap > appCap) defCap = appCap;
++            }
+         } else {
+             // OPD2404 / 16 GB tablet: match verified 5.5 GiB safe wired VRAM ceiling so AAA titles
+             // (e.g. CP2077) do not thrash texture streaming or evict active assets prematurely.
+@@ -37046,6 +37186,23 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+         }
+         sp.unnormalized_coords = descriptor.normalizedCoordinates ? 0u : 1u;
+         sp.border_color = nm_v2_map_sampler_border(descriptor.borderColor);
++        // iceland NMF3 (NM_A840_BORDER): a custom RGBA border colour (read dynamically, so this
++        // compiles against any SDK) takes a TPL1 table slot on gen8; the gen8 packer writes
++        // BCOLOR = slot + 6 with the fast path off. Any failure keeps the builtin fast colour.
++        if (nm_v2_a840_border_enabled(nm_v2_device_chip_id(self)) &&
++            [descriptor respondsToSelector:@selector(customBorderColor)]) {
++            const MTLClearColor cc =
++                ((MTLClearColor (*)(id, SEL))objc_msgSend)(descriptor, @selector(customBorderColor));
++            const float rgba[4] = {(float)cc.red, (float)cc.green, (float)cc.blue, (float)cc.alpha};
++            if (NMV2DeviceState *st = nm_v2_state(self)) {
++                uint32_t slot = 0u;
++                if ([st _borderAllocSlotWithRGBA:rgba outSlot:&slot]) {
++                    sp.border_custom = 1u;
++                    sp.border_index = slot;
++                    for (int i = 0; i < 4; ++i) sp.border_rgba[i] = rgba[i];
++                }
++            }
++        }
+         sp.lod_min_clamp = descriptor.lodMinClamp;
+         sp.lod_max_clamp = descriptor.lodMaxClamp;
+         s->_label = [descriptor.label copy];
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index d4ba513..dc065e1 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -91,6 +91,9 @@ int32_t nm_v2_device_create(uint32_t accelerator_port, NmV2Device **out_dev);
+ void nm_v2_device_destroy(NmV2Device *dev);
+ uint32_t nm_v2_device_copy_last_error(NmV2Device *dev, char *buf, uint32_t buf_len);
+ int32_t nm_v2_device_get_info(NmV2Device *dev, NmV2DeviceInfo *out_info);
++/* iceland NMF3 (NM_A840_BORDER): the gen8 TPL1 border-colour table (NM_V2_ERR_UNSUPPORTED when
++ * there is none: not gen8 or NM_A840_BORDER=0). Entries are 128 bytes: slots 0..5 builtin. */
++int32_t nm_v2_device_border_table(NmV2Device *dev, NmV2ResourceInfo *out_res);
+ int32_t nm_v2_device_memory_stats(NmV2Device *dev, NmV2MemoryStats *out_stats);
+ int32_t nm_v2_device_get_telemetry(NmV2Device *dev, NmV2TelemetrySnapshot *out_snap);
+ int32_t nm_v2_device_reset_telemetry(NmV2Device *dev);
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 76ee2aa..3f67e80 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -73,6 +73,25 @@ static bool nmv2_msaa8_expected(void) {
+     if (e != nullptr && e[0] == '0') return false;
+     return nmv2_mock_is_a840();
+ }
++// iceland NMF3: gen8 answers YCbCr / extended YUV (NM_A840_YUV, built in; =0 off); A7XX keeps
++// the 24f03b2 answers (YCBCR NO, extended YES from upstream bd92010).
++static bool nmv2_yuv_expected(void) {
++    const char *e = getenv("NM_A840_YUV");
++    if (e != nullptr && e[0] == '0') return false;
++    return nmv2_mock_is_a840();
++}
++// iceland NMF3: gen8 answers custom border colour (NM_A840_BORDER, built in; =0 off); A7XX NO.
++static bool nmv2_border_expected(void) {
++    const char *e = getenv("NM_A840_BORDER");
++    if (e != nullptr && e[0] == '0') return false;
++    return nmv2_mock_is_a840();
++}
++// iceland NMF3: the raised gen8 working-set cap (NM_A840_WORKINGSET, built in; =0 keeps 2 GiB).
++static bool nmv2_workingset_raised(void) {
++    const char *e = getenv("NM_A840_WORKINGSET");
++    if (e != nullptr && e[0] == '0') return false;
++    return nmv2_mock_is_a840();
++}
+ static const char *nmv2_expected_product_name(void) {
+     return nmv2_mock_is_a840() ? "Qualcomm Adreno 840" : "Qualcomm Adreno 740";
+ }
+@@ -362,6 +381,14 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
+         }
+     }
+ 
++    // iceland NMF3: YUV answers. Gen8 (A840 mock) with NM_A840_YUV built in answers YES to both
++    // (biplanar 420F/420V/P010 live); =0 keeps the gen8 superclass answer (NO in this mock).
++    // A7XX keeps 24f03b2 exactly: YCBCR NO, extended YES (upstream bd92010).
++    NMV2_CAP_CHECK(getBool("supportsYCBCRFormats") == (gen8 ? (nmv2_yuv_expected() ? YES : NO) : NO));
++    NMV2_CAP_CHECK(getBool("supportsExtendedYUVFormats") == (gen8 ? (nmv2_yuv_expected() ? YES : NO) : YES));
++    NMV2_CAP_CHECK(getBool("supportsCustomBorderColor") == (nmv2_border_expected() ? YES : NO));
++    NMV2_CAP_CHECK(!getBool("supportsSamplerAddressModeClampToHalfBorder"));
++
+     NMV2_CAP_CHECK([dev queryTimestampFrequency] == 1000000000ULL);
+     NMV2_CAP_CHECK([dev maxArgumentBufferSamplerCount] == (gen8 ? 0u : 2048u));
+     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceReadOnlyTextureAlignmentBytes")) == 16);
+@@ -2439,12 +2466,15 @@ static void test_r4_purgeable_memory_chrome_and_gl_apis(id<MTLDevice> dev) {
+     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supports32bpcMSAATextures")));
+     assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsUnalignedVertexFetch")));
+     assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsTexture2DMultisampleArray")));
+-    assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsCustomBorderColor")));
++    // iceland NMF3 (NM_A840_BORDER): gen8 answers custom border colour; A7XX and =0 still NO.
++    assert(((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsCustomBorderColor")) ==
++           (nmv2_border_expected() ? YES : NO));
++    assert(!((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("supportsSamplerAddressModeClampToHalfBorder")));
+ 
+-    // 2. Working set cap is bounded <= 2 GiB (<= phys/4).
+-    // iceland NMUP7 (0051): upstream bd92010 allows up to 5.5 GiB on >9 GiB hosts; gen8 keeps the 2 GiB bound.
++    // 2. Working set cap. iceland NMUP7 (0051): gen8 kept 2 GiB. iceland NMF3
++    // (NM_A840_WORKINGSET): gen8 raises toward phys/2 capped at the 4 GiB VA window; =0 keeps 2 GiB.
+     const uint64_t ws = [dev recommendedMaxWorkingSetSize];
+-    assert(ws > 0ULL && ws <= (nmv2_mock_is_a840() ? 2048ULL : 5632ULL) * 1024ULL * 1024ULL);
++    assert(ws > 0ULL && ws <= (nmv2_mock_is_a840() ? (nmv2_workingset_raised() ? 4096ULL : 2048ULL) : 5632ULL) * 1024ULL * 1024ULL);
+ 
+     // 3. In-process MSL compiler argument formatting (macOS Metal 2.4 + Metal 3.1 + sorted macros).
+     MTLCompileOptions *opt24 = [[MTLCompileOptions alloc] init];
+diff --git a/rust/harness-host/src/smoke_3d.rs b/rust/harness-host/src/smoke_3d.rs
+index a23eeb9..7eee506 100644
+--- a/rust/harness-host/src/smoke_3d.rs
++++ b/rust/harness-host/src/smoke_3d.rs
+@@ -115,8 +115,14 @@ struct NmPm4EmitConfig {
+     lrz_scratch_bytes: u32,
+     reserved_lrz: u32,
+     lrz_tracker: *mut std::ffi::c_void,
++    vsc_bo_va: u64,
++    vsc_bo_bytes: u32,
++    reserved_vsc: u32,
++    border_table_va: u64,
++    border_table_bytes: u32,
++    reserved_border: u32,
+ }
+-const _: [(); 48] = [(); std::mem::size_of::<NmPm4EmitConfig>()];
++const _: [(); 64] = [(); std::mem::size_of::<NmPm4EmitConfig>()];
+ 
+ #[repr(C)]
+ struct NmPm4Ib2Patch {
+@@ -189,6 +195,12 @@ pub fn emit_batch_to_ibs(
+         lrz_scratch_bytes: 0,
+         reserved_lrz: 0,
+         lrz_tracker: std::ptr::null_mut(),
++        vsc_bo_va: 0,
++        vsc_bo_bytes: 0,
++        reserved_vsc: 0,
++        border_table_va: 0,
++        border_table_bytes: 0,
++        reserved_border: 0,
+     };
+     let mut res = NmPm4SegmentedResult {
+         words: std::ptr::null_mut(),
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index ddaecac..12886db 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -152,6 +152,10 @@ struct NmPm4EmitConfig {
+     vsc_bo_va: u64,
+     vsc_bo_bytes: u32,
+     reserved_vsc: u32,
++    // iceland NMF3 (NM_A840_BORDER): gen8 TPL1 border-colour table (0 = no BASE registers).
++    border_table_va: u64,
++    border_table_bytes: u32,
++    reserved_border: u32,
+ }
+ 
+ #[repr(C)]
+@@ -311,6 +315,124 @@ fn lrz_scratch_bytes_for_chip(chip_id: u32) -> u64 {
+     }
+ }
+ 
++/// iceland NMF3 (NM_A840_BORDER): TPL1 border-colour table size: 6 builtin 128-byte entries
++/// (Turnip TU_BORDER_COLOR_BUILTIN) plus 256 custom slots, 128 bytes each.
++pub const NM_BORDER_TABLE_BYTES: u64 = (6 + 256) * 128;
++
++/// iceland NMF3: the border table exists only on gen8 with NM_A840_BORDER unset or non-"0"
++/// (read once, like the LRZ/VSC disables in batch_commit).
++fn border_table_enabled(chip_id: u32) -> bool {
++    if !native_metal_schema::is_gen8_adreno_chip(chip_id) {
++        return false;
++    }
++    static BORDER_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    !*BORDER_DISABLED.get_or_init(|| {
++        matches!(std::env::var("NM_A840_BORDER").as_deref(), Ok(v) if v == "0")
++    })
++}
++
++/// iceland NMF3: lazily allocate (or reuse) the device-lifetime border-colour table BO.
++/// Returns `(gpu_va, size_bytes)`. Caller holds the DeviceInner lock.
++fn ensure_border_table(
++    g: &mut DeviceInner,
++    chip_id: u32,
++    as_gen: u64,
++) -> Option<(u64, u32)> {
++    if !border_table_enabled(chip_id) {
++        return None;
++    }
++    if let Some((saved_gen, _, va, sz)) = g.border_table_bo {
++        if saved_gen == as_gen && va != 0 && sz > 0 {
++            return Some((va, sz));
++        }
++    }
++    if let Some((_, old_tok, _, _)) = g.border_table_bo.take() {
++        if g.backend.free_bo(old_tok).is_err() {
++            g.queue_failed_bo_free(old_tok);
++        }
++    }
++    let req = ResourceAllocRequest {
++        kind: ResourceKind::Buffer as u16,
++        size_bytes: NM_BORDER_TABLE_BYTES,
++        align_bytes: 4096,
++        layout: ImageLayout::Linear as u16,
++        pixel_format: 0,
++        width: NM_BORDER_TABLE_BYTES as u32,
++        height: 1,
++        stride_bytes: NM_BORDER_TABLE_BYTES as u32,
++        visibility: NmVisibilityContract {
++            coherency_mode: CoherencyMode::OwnedCoherent as u32,
++            cpu_access_mask: 3,
++            gpu_access_mask: 3,
++            capability_flags: 0,
++        },
++        external_handle: None,
++    };
++    let desc = g.backend.allocate_or_import(&req).ok()?;
++    if let Some((ptr, len)) = g.backend.bo_cpu_ptr(desc.token) {
++        let zero_n = len.min(NM_BORDER_TABLE_BYTES as usize);
++        if !ptr.is_null() && zero_n > 0 {
++            unsafe {
++                core::ptr::write_bytes(ptr, 0, zero_n);
++            }
++        }
++    }
++    let _ = g.backend.make_gpu_visible(desc.token);
++    let va = desc.gpu_addr.va;
++    let sz = NM_BORDER_TABLE_BYTES as u32;
++    g.border_table_bo = Some((as_gen, desc.token, va, sz));
++    Some((va, sz))
++}
++
++/// iceland NMF3: the device border-colour table resource for the front end (slot 0..5 builtin,
++/// then custom slots the front end fills through `cpu_ptr` and publishes with
++/// `nm_v2_resource_mark_cpu_written`). `NM_V2_ERR_UNSUPPORTED` when there is no table (not gen8,
++/// NM_A840_BORDER=0, or no live allocation).
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_device_border_table(
++    dev: *mut NmV2Device,
++    out_res: *mut NmV2ResourceInfo,
++) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() || out_res.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let d = unsafe { &*dev };
++        let Ok(mut g) = d.inner.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        let as_gen = g.backend.address_space_generation();
++        let Some((va, sz)) = ensure_border_table(&mut g, d.chip_id, as_gen) else {
++            unsafe {
++                *out_res = NmV2ResourceInfo::default();
++            }
++            return NM_V2_ERR_UNSUPPORTED;
++        };
++        let Some((_, tok, _, _)) = g.border_table_bo else {
++            return NM_V2_ERR_UNSUPPORTED;
++        };
++        let cpu_ptr = g
++            .backend
++            .bo_cpu_ptr(tok)
++            .map(|(p, _)| p.cast::<c_void>())
++            .unwrap_or(core::ptr::null_mut());
++        unsafe {
++            *out_res = NmV2ResourceInfo {
++                token_id: tok.id,
++                token_generation: tok.generation,
++                token_kind: tok.kind,
++                token_flags: tok.flags,
++                gpu_va: va,
++                size_bytes: u64::from(sz),
++                cpu_ptr,
++                coherency_mode: CoherencyMode::OwnedCoherent as u32,
++                stride_bytes: sz,
++            };
++        }
++        NM_V2_OK
++    })
++}
++
+ #[must_use]
+ pub fn pm4_route_for_chip(chip_id: u32) -> Pm4Route {
+     use backend_xnu_adreno::chip::{lookup_chip_profile, AdrenoGeneration};
+@@ -506,6 +628,10 @@ struct DeviceInner {
+     /// Lazily allocated persistent 8 MiB zeroed BO for Adreno 740/750 Hardware VSC Binning:
+     /// `(as_generation, token, gpu_va, size_bytes)`.
+     vsc_bo: Option<(u64, NmResourceToken, u64, u32)>,
++    /// iceland NMF3: lazily allocated persistent TPL1 border-colour table BO (gen8 only):
++    /// `(as_generation, token, gpu_va, size_bytes)`. 6 builtin 128-byte entries followed by
++    /// custom slots; device-lifetime, never freed while the device lives.
++    border_table_bo: Option<(u64, NmResourceToken, u64, u32)>,
+     /// Freed BO `(va, size_bytes)` ranges pending cross-pass LRZ slot invalidation in Phase 2.
+     pending_lrz_invalidations: Vec<(u64, u64)>,
+     /// Bounded diagnostic detail string for the most recent failed FFI call on this device.
+@@ -636,6 +762,9 @@ impl Drop for DeviceInner {
+         if let Some((_, tok, _, _)) = self.vsc_bo.take() {
+             let _ = self.backend.free_bo(tok);
+         }
++        if let Some((_, tok, _, _)) = self.border_table_bo.take() {
++            let _ = self.backend.free_bo(tok);
++        }
+     }
+ }
+ 
+@@ -1025,6 +1154,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+             lrz_commit_pins: 0,
+             pending_lrz_bo_frees: Vec::new(),
+             vsc_bo: None,
++            border_table_bo: None,
+             pending_lrz_invalidations: Vec::new(),
+             last_error: String::new(),
+             plan_pool: Vec::new(),
+@@ -7869,7 +7999,7 @@ fn batch_commit_impl(
+         // (deferring wire `Vec<u8>` serialization copies to unlocked Phase 2!), return the warm
+         // plan to the pool, drain freed-BO LRZ invalidations, and lazily allocate the LRZ & VSC BOs.
+         let oq_scratch = taken_plan.oq_scratch();
+-        let (as_gen, prepared, wire_buf, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes) = {
++        let (as_gen, prepared, wire_buf, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes, border_table_va, border_table_bytes) = {
+             let Ok(mut g) = d.inner.lock() else {
+                 return NM_V2_ERR_FAULT;
+             };
+@@ -7919,6 +8049,8 @@ fn batch_commit_impl(
+             let mut lrz_reset = false;
+             let mut vsc_va = 0u64;
+             let mut vsc_bytes = 0u32;
++            let mut border_va = 0u64;
++            let mut border_bytes = 0u32;
+             let lrz_invals = if g.pending_lrz_invalidations.is_empty() {
+                 Vec::new()
+             } else {
+@@ -8056,12 +8188,18 @@ fn batch_commit_impl(
+                         }
+                     }
+                 }
++                // iceland NMF3: the gen8 border-colour table (33 KiB, device-lifetime). The
++                // emitter points TPL1_GFX/CS_BORDER_COLOR_BASE at it when present.
++                if let Some((va, sz)) = ensure_border_table(&mut g, d.chip_id, as_gen) {
++                    border_va = va;
++                    border_bytes = sz;
++                }
+             }
+             if lrz_va != 0 {
+                 g.lrz_commit_pins = g.lrz_commit_pins.saturating_add(1);
+             }
+             let wire_buf = g.checkout_wire_buf();
+-            (as_gen, prepared, wire_buf, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes)
++            (as_gen, prepared, wire_buf, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, border_va, border_bytes)
+         };
+         struct LrzCommitPin<'a> {
+             inner: &'a std::sync::Mutex<DeviceInner>,
+@@ -8091,6 +8229,8 @@ fn batch_commit_impl(
+             lrz_invals,
+             vsc_bo_va,
+             vsc_bo_bytes,
++            border_table_va,
++            border_table_bytes,
+             build_nm_pm4_oq_config(oq_scratch),
+         );
+ 
+@@ -8187,6 +8327,9 @@ fn batch_commit_impl(
+                 vsc_bo_va,
+                 vsc_bo_bytes,
+                 reserved_vsc: 0,
++                border_table_va,
++                border_table_bytes,
++                reserved_border: 0,
+             };
+             let mut seg_res = NmPm4SegmentedResult {
+                 words: core::ptr::null_mut(),
+@@ -16488,4 +16631,33 @@ mod tests {
+         }
+         nm_v2_device_destroy(dev);
+     }
++
++    #[test]
++    fn nmf3_border_table_accessor_gen8_only() {
++        // iceland NMF3: the border table accessor allocates on the A840 mock and refuses on A740.
++        use backend_xnu_adreno::transport::MockXnuTransport;
++        for (mock, expect_ok) in [(Some("a840"), true), (None, false)] {
++            let backend =
++                XnuAdrenoBackend::new(MockXnuTransport::for_mock_device(mock), 1).expect("mock opens");
++            let dev = device_create_with_backend(backend);
++            let mut info = NmV2ResourceInfo::default();
++            let rc = nm_v2_device_border_table(dev, &mut info);
++            if expect_ok {
++                assert_eq!(rc, NM_V2_OK, "A840 border table");
++                assert_ne!(info.gpu_va, 0);
++                assert_eq!(info.size_bytes, NM_BORDER_TABLE_BYTES);
++                assert!(!info.cpu_ptr.is_null());
++                // Second call reuses the same BO.
++                let mut info2 = NmV2ResourceInfo::default();
++                assert_eq!(nm_v2_device_border_table(dev, &mut info2), NM_V2_OK);
++                assert_eq!(info2.gpu_va, info.gpu_va);
++                assert_eq!(info2.token_id, info.token_id);
++            } else {
++                assert_eq!(rc, NM_V2_ERR_UNSUPPORTED, "A740 has no border table");
++                assert_eq!(info.gpu_va, 0);
++            }
++            nm_v2_device_destroy(dev);
++        }
++        assert_eq!(nm_v2_device_border_table(core::ptr::null_mut(), &mut NmV2ResourceInfo::default()), NM_V2_ERR_INVALID_ARG);
++    }
+ }
+-- 
+2.43.0
+

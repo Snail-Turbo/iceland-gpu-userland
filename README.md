@@ -125,7 +125,8 @@ One macOS job, `nm`, separate from the workflows above: UniXNU/NativeMetal at a 
 `staging/26.3` at a fixed public commit plus `patches/mesa-iceland-nm` (`pins/inputs.json` `mesa_nm`; the series is
 checked by SHA-256 and the patched tree by its Git tree id; cached by tree, patches, options and Xcode; the other
 workflows keep their own Mesa pin), and the arm64e `NMAdrenoMetal.bundle` for
-macOS 27.0. Checks: UniXNU's PAC rewrite leaves 0 x30, the image has no Vulkan / Turnip / LLVM library or symbol,
+macOS 27.0. Patch 0056 adds the gen8 YUV answers, the raised working-set cap and custom border colours, each behind
+its own `NM_A840_*` switch (on by default on gen8, `=0` off; A7XX unchanged). Checks: UniXNU's PAC rewrite leaves 0 x30, the image has no Vulkan / Turnip / LLVM library or symbol,
 NativeMetal's cargo tests and its ObjC++ host runtime test (default mock and `NM_V2_MOCK_DEVICE=a840`). Artifact:
 the bundle (tar), the link map and the records. Licence basis: `NOTICE`, `LICENSE-BASIS.md`.
 

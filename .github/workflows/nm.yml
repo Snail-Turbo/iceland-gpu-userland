@@ -8,7 +8,7 @@ name: NativeMetal A8XX (nm, macOS 27, arm64e)
 # shader-check workflows are not touched and do not run with it. Nothing here runs the bundle on a GPU; no Apple
 # material is fetched or stored. Licence basis of the NativeMetal-derived material: NOTICE and LICENSE-BASIS.md.
 # NMUP7 (8 Dec): NativeMetal f884d7e -> e6fc480 (upstream's merges of its pull requests 69 and 70). Patches 0013
-# and 0023 are upstream now and leave the series; the other numbers are kept, 0047-0055 are new (LICENSE-BASIS.md).
+# and 0023 are upstream now and leave the series; the other numbers are kept, 0047-0056 are new (LICENSE-BASIS.md).
 #
 # NMBF (6 Dec): the bundle's C++ and ObjC++ are compiled the way sheng's and caihong's builds compile them (-O3, no
 # C++ / ObjC exceptions, no RTTI, direct objc_msgSend calls, -dead_strip at the link); the Rust archive, its PAC import
@@ -95,7 +95,7 @@ jobs:
           set -euo pipefail
           git init -q nm && git -C nm fetch -q --depth 1 "$NM_REPO" "$NM_COMMIT" && git -C nm checkout -q FETCH_HEAD
           git -C nm -c user.name=ci -c user.email=ci@invalid am -q "$GITHUB_WORKSPACE"/patches/nativemetal-nm/*.patch
-          git -C nm log --oneline -51
+          git -C nm log --oneline -54
           ux=$(python3 -c "import json;print(json.load(open('pins/inputs.json'))['unixnu']['commit'])")
           git init -q ux && git -C ux fetch -q --depth 1 https://github.com/UniXNU/UniXNU "$ux" \
             && git -C ux checkout -q FETCH_HEAD -- scripts/rust-pac-rewrite.py
@@ -560,6 +560,31 @@ jobs:
           NATIVE_METAL_DISABLE_SIGNAL_FIFO: 1
           NMV2_OBJC_TEST_FILTER: test_a7w_mid_cb_signal_fifo
         run: bash scripts/nm-objc-tests.sh run signal-fifo-off
+
+      - name: ObjC host runtime tests, A840, the YUV and border answers switched off
+        # Patch 0056: with NM_A840_YUV=0 / NM_A840_BORDER=0 the gen8 device answers fall back to
+        # the 24f03b2 values (YCBCR NO, extended YUV superclass, custom border NO). Only the
+        # capability test runs.
+        if: ${{ !cancelled() && steps.objc-build.outcome == 'success' }}
+        timeout-minutes: 5
+        env:
+          NM_V2_MOCK_DEVICE: a840
+          NM_A840_YUV: 0
+          NM_A840_BORDER: 0
+          NMV2_OBJC_TEST_FILTER: test_device_capability_answers
+        run: bash scripts/nm-objc-tests.sh run yuv-border-off
+
+      - name: ObjC host runtime tests, A840, the working set and border switched off
+        # Patch 0056: with NM_A840_WORKINGSET=0 the gen8 working-set bound is 2 GiB again and
+        # with NM_A840_BORDER=0 supportsCustomBorderColor is NO. Only test_r4 runs (it asserts both).
+        if: ${{ !cancelled() && steps.objc-build.outcome == 'success' }}
+        timeout-minutes: 5
+        env:
+          NM_V2_MOCK_DEVICE: a840
+          NM_A840_WORKINGSET: 0
+          NM_A840_BORDER: 0
+          NMV2_OBJC_TEST_FILTER: test_r4_purgeable
+        run: bash scripts/nm-objc-tests.sh run workingset-border-off
 
       - name: Upload the bundle and the link record
         if: always()

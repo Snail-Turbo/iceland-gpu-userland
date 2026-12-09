@@ -205,11 +205,11 @@ LICENSE-BASIS.md.
     objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm, SPDX MIT), which bd92010 dropped while upstream's
     ObjC++ runtime test still calls them. Patch 0051 (gen8 keeps f884d7e's value for every device answer
     bd92010 changed) patch 0052 (gen8 keeps f884d7e's built-in purge of Volatile / Empty backing, which
-    bd92010 made opt-in), patch 0055 (gen8 8x MSAA behind NM_A840_MSAA8; Turnip methods, MIT), patch 0054 (gen8 A840 features behind switches: D24S8, ASTC, ETC2, BGR10_XR, A2D buffer copies, UBWC depth and sampled textures; Turnip methods, MIT) and patch 0053 (gen8 keeps f884d7e's single-sample default; test fixes for bd92010's
+    bd92010 made opt-in), patch 0056 (gen8 YUV answers behind NM_A840_YUV, the raised working set behind NM_A840_WORKINGSET and custom border colours behind NM_A840_BORDER, with the deferred encoder's LOD clamps routed through the sampler LOD helper; Turnip methods, MIT), patch 0055 (gen8 8x MSAA behind NM_A840_MSAA8; Turnip methods, MIT), patch 0054 (gen8 A840 features behind switches: D24S8, ASTC, ETC2, BGR10_XR, A2D buffer copies, UBWC depth and sampled textures; Turnip methods, MIT) and patch 0053 (gen8 keeps f884d7e's single-sample default; test fixes for bd92010's
     slab textures) carry no third-party text.
     Copyright (c) their authors and the NativeMetal contributors. MIT licence (text below).
 
-Changes in patches/nativemetal-nm/0001-0055 (no 0013 and 0023 since 8 Dec 2026) are by the iceland project,
+Changes in patches/nativemetal-nm/0001-0056 (no 0013 and 0023 since 8 Dec 2026) are by the iceland project,
 except patch 0036, which is the commit of item 14 by its own author (patch 0001 imports item 2; patch 0025
 ports item 6; patches 0048-0050 restore item 20's code of item 1), and are offered
 under the same MIT terms.
