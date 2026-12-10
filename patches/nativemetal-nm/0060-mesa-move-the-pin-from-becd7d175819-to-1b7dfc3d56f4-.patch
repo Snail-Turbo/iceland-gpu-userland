@@ -1,7 +1,7 @@
 From 5756b8a1dc8af14dabac8b916ca24aea8cf46c86 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 22:59:30 +0200
-Subject: [PATCH 1/9] mesa: move the pin from becd7d175819 to 1b7dfc3d56f4
+Subject: [PATCH 01/11] mesa: move the pin from becd7d175819 to 1b7dfc3d56f4
  (mesa/mesa main, contains !47215)
 
 Frozen pin is the mesa/mesa main tip at 2026-12-09T20:24:30Z: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (2026-12-09T19:50:39Z, tree b7eb8787f9d499670539a56cf22f57748a579eae, VERSION 27.0.0-devel). Containment of !47215 is direct: its two commits ae269c127315 and 4a8bf17d0347 (head) sit in main history 7-8 back from the tip (GitLab commits list; git merge-base --is-ancestor in a depth-300 blobless fetch of main says YES for the head and for the old becd pin); becd..main is 56 commits and contains the !47215 head. merge_commit_sha is null for marge-bot merges in this API, so ancestry is proven against the MR head sha instead. Of those 56 commits only the two !47215 commits touch freedreno registers/tu_shader/devices/ir3.

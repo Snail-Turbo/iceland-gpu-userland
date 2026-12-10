@@ -1,7 +1,7 @@
 From 6f304f69af91533bb131086ba55d0b307b2a4270 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 22:59:30 +0200
-Subject: [PATCH 2/9] air-to-nir: follow the 1b7dfc3d56f4 pin (Mesa patches,
+Subject: [PATCH 02/11] air-to-nir: follow the 1b7dfc3d56f4 pin (Mesa patches,
  revision strings)
 
 patches/0003 (load_global preamble promote), 0004 (Darwin host build) and 0005 (imm_consts_via_preamble) all forward-apply cleanly to 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 and reverse-check against the patched tree; no hunk refresh is needed at this pin (!47215 does not touch any file those patches modify), only the Pinned-Mesa-commit header lines move becd7d175819 -> 1b7dfc3d56f4.

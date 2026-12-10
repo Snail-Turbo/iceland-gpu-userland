@@ -1,7 +1,7 @@
 From 266f7053b3ed74618056cb32fde2e4c75c2b058c Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 22:41:02 +0200
-Subject: [PATCH 3/9] pm4: narrow A840 sysmem-first behind HW VSC binning
+Subject: [PATCH 03/11] pm4: narrow A840 sysmem-first behind HW VSC binning
  (iceland NM-A)
 
 Unscissored A840 passes the GMEM stage will actually bin under HW VSC

@@ -1,7 +1,7 @@
 From 9d8f8d954ed3b61a85f9463818209fc90b1114e8 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 22:33:49 +0200
-Subject: [PATCH 6/9] pm4: LRZ tiling-end flush on A840 sysmem, behind
+Subject: [PATCH 06/11] pm4: LRZ tiling-end flush on A840 sysmem, behind
  NM_A840_LRZ_DIR (default off, NM-B7 row 9)
 
 Valid gen8 sysmem LRZ passes now end with Turnips tu_lrz_tiling_end shape

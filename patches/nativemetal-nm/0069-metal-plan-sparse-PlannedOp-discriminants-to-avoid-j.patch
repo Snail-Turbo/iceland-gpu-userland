@@ -1,0 +1,320 @@
+From 7d520b8d9712a9af540c5f0b46a8f40031f5e13e Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 05:02:04 +0200
+Subject: [PATCH 10/11] metal-plan: sparse PlannedOp discriminants to avoid
+ jump-table PAC trampoline
+
+Dense discriminants (0..39) make LLVM lower the prepare main-loop match to a jump table (br x10). The bundle CI post-link PAC rewrite replaces those br sites with branches to nmb_pac_call_x10, whose trampoline (mov x16,x10; xpaci x16; br x16) clobbers x16. In the release bundle the allocator places live op fields in x16 across dispatch (e.g. BlitFillBuffer.size_bytes loaded by ldp x16,x17,[op+0x20] at loop head), so the arm reads the trampoline target address as the field: device submits fail Emit(BoundsOverflow) with pointer-shaped sizes while host debug tests (spilled fields, no rewrite) pass. Use sparse irregular discriminants (repr(u16)) so dispatch stays on direct branches and the rewrite has no br site to trampoline in this loop; a power-of-two step would be folded back to a dense index. Wire output is unchanged (CommandOpcode untouched); adds a discriminant-spacing regression test. Verified on arm64 release: prepare_batch_impl now contains zero indirect branches.
+---
+ rust/metal-plan/src/batch_builder.rs | 108 +++++++++++++++++----------
+ 1 file changed, 68 insertions(+), 40 deletions(-)
+
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index dbc0046..b0433b8 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -289,7 +289,14 @@ impl PlanArenas {
+ 
+ /// One recorded encoder command. `Copy` and small: variable-length or large payloads live in the
+ /// owning plan's `PlanArenas` and are referenced by index / `ArenaRange`.
++///
++/// Discriminants are deliberately sparse and irregular: dense values make LLVM lower `match` on
++/// this enum to a jump table (`br x10`), which the bundle's post-link PAC rewrite turns into a
++/// branch through an x16-clobbering trampoline (`nmb_pac_call_x10`), corrupting any op field
++/// allocated to x16 across dispatch. Sparse irregular values keep dispatch on direct branches
++/// (a power-of-two step would be folded back to a dense index and still jump-table).
+ #[derive(Debug, Clone, Copy)]
++#[repr(u16)]
+ enum PlannedOp {
+     BeginPass {
+         pass_id: u32,
+@@ -297,89 +304,89 @@ enum PlannedOp {
+         /// Index into `PlanArenas::pass_descs`.
+         desc: Option<u32>,
+         array_len: u32,
+-    },
++    } = 0,
+     EndPass {
+         pass_id: u32,
+-    },
++    } = 1128,
+     BindRenderPipeline {
+         /// Index into `PlanArenas::render_pipelines`.
+         pipeline: u32,
+-    },
++    } = 2006,
+     SetViewportScissor {
+         viewport: ViewportRect,
+         scissor: ScissorRect,
+         viewport_index: u32,
+         flags: u32,
+-    },
++    } = 3146,
+     SetViewportsScissors {
+         entries: ArenaRange,
+-    },
++    } = 4036,
+     SetVertexBuffers {
+         bindings: ArenaRange,
+         /// Empty when the caller gave no binding sizes.
+         binding_sizes: ArenaRange,
+         attrs: ArenaRange,
+-    },
++    } = 5188,
+     SetDepthStencilState {
+         ds: DepthStencilState,
+-    },
++    } = 6090,
+     SetDepthBias {
+         depth_bias: f32,
+         slope_scale: f32,
+         clamp: f32,
+         depth_clip_clamp: bool,
+         flags: u32,
+-    },
++    } = 6998,
+     SetVisibilityResult {
+         mode: VisibilityResultMode,
+         offset: u64,
+-    },
++    } = 8168,
+     SetBlendColor {
+         rgba: [f32; 4],
+-    },
++    } = 9088,
+     SetGraphicsConstants {
+         stage: u32,
+         dst_off_vec4s: u32,
+         bytes: ArenaRange,
+-    },
++    } = 10014,
+     SetGraphicsConstantsIndirect {
+         stage: u32,
+         dst_off_vec4s: u32,
+         buffer: NmResourceToken,
+         offset: u64,
+         num_vec4s: u32,
+-    },
++    } = 11202,
+     SetGraphicsBindless {
+         slot: u32,
+         pool: NmResourceToken,
+         offset: u64,
+         slice_bytes: u64,
+         referenced_resources: ArenaRange,
+-    },
++    } = 12140,
+     SetComputeBindless {
+         slot: u32,
+         pool: NmResourceToken,
+         offset: u64,
+         slice_bytes: u64,
+         referenced_resources: ArenaRange,
+-    },
++    } = 13084,
+     SetShaderUbo {
+         stage: u32,
+         ubo_idx: u32,
+         buffer: NmResourceToken,
+         offset: u64,
+         size_bytes: u64,
+-    },
++    } = 14034,
+     SetFsPrefetch {
+         payload: NmFsPrefetchPayload,
+-    },
++    } = 14990,
+     DrawPrimitives {
+         prim_type: PrimitiveType,
+         vertex_start: u32,
+         vertex_count: u32,
+         instance_count: u32,
+         base_instance: u32,
+-    },
++    } = 15952,
+     DrawIndexedPrimitives {
+         prim_type: PrimitiveType,
+         index_buffer: NmResourceToken,
+@@ -391,14 +398,14 @@ enum PlannedOp {
+         base_instance: u32,
+         prim_restart_flags: u32,
+         prim_restart_index: u32,
+-    },
++    } = 17176,
+     DrawPrimitivesIndirect {
+         prim_type: PrimitiveType,
+         indirect_buffer: NmResourceToken,
+         indirect_offset: u64,
+         draw_count: u32,
+         stride: u32,
+-    },
++    } = 18150,
+     DrawIndexedPrimitivesIndirect {
+         prim_type: PrimitiveType,
+         index_buffer: NmResourceToken,
+@@ -410,11 +417,11 @@ enum PlannedOp {
+         stride: u32,
+         prim_restart_flags: u32,
+         prim_restart_index: u32,
+-    },
++    } = 19130,
+     BindComputePipeline {
+         /// Index into `PlanArenas::compute_pipelines`.
+         pipeline: u32,
+-    },
++    } = 20116,
+     DispatchCompute {
+         groups: [u32; 3],
+         local_size: [u32; 3],
+@@ -422,7 +429,7 @@ enum PlannedOp {
+         bindless_pool: Option<NmResourceToken>,
+         bound_resources: ArenaRange,
+         push_constants: ArenaRange,
+-    },
++    } = 21108,
+     DispatchComputeIndirect {
+         indirect_buffer: NmResourceToken,
+         indirect_offset: u64,
+@@ -432,30 +439,30 @@ enum PlannedOp {
+         bound_resources: ArenaRange,
+         push_constants: ArenaRange,
+         scratch_buffer: Option<(NmResourceToken, u64)>,
+-    },
++    } = 22106,
+     BlitFillBuffer {
+         dst: NmResourceToken,
+         dst_offset: u64,
+         size_bytes: u64,
+         fill_dword: u32,
+-    },
++    } = 23110,
+     BlitCopyBuffer {
+         src: NmResourceToken,
+         src_offset: u64,
+         dst: NmResourceToken,
+         dst_offset: u64,
+         size_bytes: u64,
+-    },
++    } = 24120,
+     BlitClearTexture {
+         dst: NmResourceToken,
+         clear_rgba_u32: [u32; 4],
+-    },
++    } = 25136,
+     BlitCopyTexture {
+         src: NmResourceToken,
+         dst: NmResourceToken,
+         width: u32,
+         height: u32,
+-    },
++    } = 26158,
+     BlitCopyBufferToTexture {
+         src_buf: NmResourceToken,
+         src_offset: u64,
+@@ -469,7 +476,7 @@ enum PlannedOp {
+         origin_y: u32,
+         copy_width: u32,
+         copy_height: u32,
+-    },
++    } = 26930,
+     BlitCopyTextureToBuffer {
+         src_tex: NmResourceToken,
+         src_tex_byte_offset: u64,
+@@ -483,54 +490,54 @@ enum PlannedOp {
+         dst_buf: NmResourceToken,
+         dst_offset: u64,
+         dst_bytes_per_row: u32,
+-    },
++    } = 27964,
+     BlitGenerateMipmaps {
+         texture: NmResourceToken,
+         mip_levels: u32,
+         array_layers: u32,
+-    },
++    } = 29004,
+     SignalEvent {
+         event_buffer: Option<NmResourceToken>,
+         event_offset: u64,
+         value: u64,
+-    },
++    } = 30050,
+     WaitEvent {
+         event_buffer: Option<NmResourceToken>,
+         event_offset: u64,
+         value: u64,
+         gpu_poll: bool,
+-    },
++    } = 31102,
+     FenceSync {
+         is_signal: bool,
+-    },
++    } = 31904,
+     ExplicitBarrier {
+         flush_cache: bool,
+         invalidate_cache: bool,
+         fb_fetch_only: bool,
+         cs_buf_only: bool,
+-    },
++    } = 32968,
+     WriteTimestamp {
+         dst: NmResourceToken,
+         dst_offset: u64,
+-    },
++    } = 34038,
+     // iceland NM-B7 (row 33): gen8 perf-counter sample. The emitter programs a fixed
+     // 10-counter catalogue (a8xx_perfcntrs.json groups) and reads one 88-byte entry:
+     // [0]=CP_ALWAYS_ON_COUNTER timestamp, [1..]=catalogue values in emitter order.
+     SamplePerfCounters {
+         dst: NmResourceToken,
+         dst_offset: u64,
+-    },
+-    FenceDep(NmFenceDependency),
++    } = 35114,
++    FenceDep(NmFenceDependency) = 35940,
+     PresentScanout {
+         target: NmResourceToken,
+-    },
++    } = 37028,
+     PresentDrawable {
+         target: NmResourceToken,
+-    },
++    } = 38122,
+     UseResource {
+         token: NmResourceToken,
+         access_mask: u32,
+-    },
++    } = 38966,
+ }
+ 
+ /// Per-command-buffer arena plan built on the encoding thread with ZERO per-draw FFI (Contract 4).
+@@ -9487,6 +9494,27 @@ mod plan_arena_tests {
+         assert!(core::mem::size_of::<PlannedOp>() <= 128, "{}", core::mem::size_of::<PlannedOp>());
+     }
+ 
++    #[test]
++    fn planned_op_discriminants_are_sparse_pac_safe() {
++        // Guard the sparse irregular spacing documented on the enum: dense discriminants let LLVM
++        // emit jump-table dispatch, which the bundle PAC rewrite routes through an
++        // x16-clobbering trampoline (see enum docs). repr(u16) puts the discriminant at 0.
++        fn disc(op: PlannedOp) -> u16 {
++            // SAFETY (test only): reads the repr(u16) discriminant word at offset 0.
++            unsafe { core::mem::transmute_copy::<PlannedOp, u16>(&op) }
++        }
++        let tok = NmResourceToken { id: 1, generation: 1, kind: 1, flags: 0 };
++        let begin = PlannedOp::BeginPass { pass_id: 0, unsplittable: false, desc: None, array_len: 0 };
++        let end = PlannedOp::EndPass { pass_id: 0 };
++        let fill = PlannedOp::BlitFillBuffer { dst: tok, dst_offset: 0, size_bytes: 0, fill_dword: 0 };
++        let fence = PlannedOp::FenceSync { is_signal: true };
++        assert_eq!(disc(begin), 0);
++        assert_eq!(disc(end), 1128);
++        assert_eq!(disc(fill), 23110);
++        assert_eq!(disc(fence), 31904);
++        assert!(disc(end) - disc(begin) >= 512 && disc(fill) - disc(end) >= 512);
++    }
++
+     #[test]
+     fn pooled_plan_records_without_allocating_and_freezes_like_a_fresh_plan() {
+         let (reg, t) = setup();
+-- 
+2.43.0
+
