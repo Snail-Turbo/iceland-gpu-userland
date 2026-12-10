@@ -1,0 +1,26 @@
+From 64d8985dad3f68ed296d99743c8702cd3cac4c24 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 15:44:44 +0200
+Subject: [PATCH] objc: generateMipmaps UBWC-mip gate reads chip from the
+ texture's device (CI 48557543282 fix)
+
+---
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index e03de2c..cf358a6 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -26329,7 +26329,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+     // the same A2D chain (emitter walks the fdl6 per-mip tables). Tiled/MSAA/depth/BC and
+     // non-gen8 UBWC stay honestly rejected; the Linear path is unchanged.
+     const BOOL ubwcMipgenOk = tex->_layout == NM_LAYOUT_UBWC_4 &&
+-        nm_v2_a840_ubwc_mip_enabled(nm_v2_device_chip_id(_device)) &&
++        nm_v2_a840_ubwc_mip_enabled(nm_v2_device_chip_id(tex->_device)) &&
+         !(tex->_desc && tex->_desc.sampleCount > 1) &&
+         !(tex->_desc && tex->_desc.textureType == MTLTextureType3D);
+     if (tex->_res.token_id == 0 || isDepth || isBc || (tex->_desc && tex->_desc.sampleCount > 1) ||
+-- 
+2.43.0
+
