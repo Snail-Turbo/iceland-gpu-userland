@@ -1,0 +1,1253 @@
+From a4674a5acfc5e7900b51f18acf02284d3ff6899e Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 14:27:11 +0200
+Subject: [PATCH 1/8] mesa: carry !47224 (mad32.u16/addh.u32/cat.u32) as patch
+ 0006 on pin 1b7dfc3d
+
+Cherry-pick of Mesa MR !47224 (MIT, open), 11 commits tip
+e82df2b6e7e6053517880b3bf1e96fa2a99ce36a, base 5734e2284c92, applied
+with git apply zero fuzz/conflicts on pin 1b7dfc3d56f4 + patches
+0003-0005 (host tree nmup11/mesa-host2, new NIR op umad_16x16_ir3,
+addh.u32/cat.u32 emit, has_mad32_u16_addh/has_cat_u32 on a7xx_gen3).
+Pin stays 1b7dfc3d56f4 (no vendored register XML changes; verify_mesa_pin
+PASS); the MR is carried as patches/0006-* and listed in
+manifests/mesa_pin.json carried_mesa_patches. Compiler revision strings
+gain +47224 (cache invalidation by design).
+---
+ .../include/air_to_nir/compiler_revision.h    |    2 +-
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp        |    6 +-
+ cpp/air-to-nir/tests/test_air_v6_unit.cpp     |    4 +-
+ cpp/compiler-shim/src/compiler_shim.cpp       |    2 +-
+ manifests/mesa_pin.json                       |   40 +-
+ ...6-ir3-mad32-u16-addh-cat-u32-mr47224.patch | 1058 +++++++++++++++++
+ rust/metal-plan/src/lib.rs                    |    2 +-
+ rust/native-metal-v2-ffi/src/lib.rs           |    2 +-
+ tools/verify_mesa_pin.py                      |    5 +
+ 9 files changed, 1111 insertions(+), 10 deletions(-)
+ create mode 100644 patches/0006-ir3-mad32-u16-addh-cat-u32-mr47224.patch
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/compiler_revision.h b/cpp/air-to-nir/include/air_to_nir/compiler_revision.h
+index 542f1c6..9a00ab2 100644
+--- a/cpp/air-to-nir/include/air_to_nir/compiler_revision.h
++++ b/cpp/air-to-nir/include/air_to_nir/compiler_revision.h
+@@ -17,7 +17,7 @@
+ // NM_AIR_DISABLE_PREAMBLE_CONSTS; each ends with the suffix below. NM_AIR_COMPILER_REVISION is the default one (both
+ // switches unset).
+ #define NM_AIR_ICELAND_REVISION_SUFFIX "+iceland-" NM_ICELAND_BUILD_TAG
+-#define NM_AIR_COMPILER_REVISION_BASE "air-to-nir-v34-a750r3-up67-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49"
++#define NM_AIR_COMPILER_REVISION_BASE "air-to-nir-v34-a750r3-up67-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224"
+ #define NM_AIR_COMPILER_REVISION NM_AIR_COMPILER_REVISION_BASE NM_AIR_ICELAND_REVISION_SUFFIX
+ 
+ #ifdef __cplusplus
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 9bf34b0..4d2e9c1 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -42,11 +42,11 @@ bool preamble_consts_disabled() {
+ // iceland CACHEKEY (patch 0032): each revision ends "+iceland-<build tag>", see air_to_nir/compiler_revision.h
+ constexpr const char *kRevisionAliasRtPre = NM_AIR_COMPILER_REVISION;
+ constexpr const char *kRevisionNoAliasRtPre =
+-    "air-to-nir-v34-a750r3-up67-noaliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49" NM_AIR_ICELAND_REVISION_SUFFIX;
++    "air-to-nir-v34-a750r3-up67-noaliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224" NM_AIR_ICELAND_REVISION_SUFFIX;
+ constexpr const char *kRevisionAliasRtNoPre =
+-    "air-to-nir-v34-a750r3-up67-aliasrt-nopreimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49" NM_AIR_ICELAND_REVISION_SUFFIX;
++    "air-to-nir-v34-a750r3-up67-aliasrt-nopreimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224" NM_AIR_ICELAND_REVISION_SUFFIX;
+ constexpr const char *kRevisionNoAliasRtNoPre =
+-    "air-to-nir-v34-a750r3-up67-noaliasrt-nopreimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49" NM_AIR_ICELAND_REVISION_SUFFIX;
++    "air-to-nir-v34-a750r3-up67-noaliasrt-nopreimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224" NM_AIR_ICELAND_REVISION_SUFFIX;
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+diff --git a/cpp/air-to-nir/tests/test_air_v6_unit.cpp b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+index c5f89c5..d8304fc 100644
+--- a/cpp/air-to-nir/tests/test_air_v6_unit.cpp
++++ b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+@@ -1641,8 +1641,8 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
+ 
+     // iceland CACHEKEY: the revision now ends "+iceland-<build tag>" (air_to_nir/compiler_revision.h)
+     if (std::strcmp(nm_air_compiler_revision(), NM_AIR_COMPILER_REVISION) != 0 ||
+-        std::strncmp(nm_air_compiler_revision(), "air-to-nir-v34-a750r3-up67-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+iceland-",
+-                     sizeof("air-to-nir-v34-a750r3-up67-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+iceland-") - 1) != 0) {
++        std::strncmp(nm_air_compiler_revision(), "air-to-nir-v34-a750r3-up67-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+iceland-",
++                     sizeof("air-to-nir-v34-a750r3-up67-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+iceland-") - 1) != 0) {
+         std::fprintf(stderr, "[FAIL] v10 const-buf expected v34-a750r3-up67 compiler revision for cache invalidation, got '%s'\n",
+                      nm_air_compiler_revision());
+         return false;
+diff --git a/cpp/compiler-shim/src/compiler_shim.cpp b/cpp/compiler-shim/src/compiler_shim.cpp
+index 438f37b..a96863f 100644
+--- a/cpp/compiler-shim/src/compiler_shim.cpp
++++ b/cpp/compiler-shim/src/compiler_shim.cpp
+@@ -70,7 +70,7 @@ static_assert(sizeof(nir_instr_type) == 1,
+ 
+ namespace {
+ 
+-constexpr const char *kCompilerRev = "mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49";
++constexpr const char *kCompilerRev = "mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224";
+ 
+ // Self-contained FIPS 180-4 SHA-256 (zero external dependencies).
+ void sha256_compute(const uint8_t *data, size_t len, uint8_t out[32]) {
+diff --git a/manifests/mesa_pin.json b/manifests/mesa_pin.json
+index 64a569f..72cc843 100644
+--- a/manifests/mesa_pin.json
++++ b/manifests/mesa_pin.json
+@@ -165,5 +165,43 @@
+       "bytes": 3739,
+       "sha256": "ac682801b7309f9ef0c7ab8a1a52719f236e171a5a85716c2f4552a326148779"
+     }
+-  }
++  },
++  "carried_mesa_patches": [
++    {
++      "patch": "patches/0003-ir3-nir-opt-preamble-promote-load-global.patch",
++      "kind": "nm-native",
++      "merge_request": null
++    },
++    {
++      "patch": "patches/0004-darwin-host-freedreno-tools-build.patch",
++      "kind": "nm-native",
++      "merge_request": null
++    },
++    {
++      "patch": "patches/0005-ir3-immediates-stored-by-the-preamble-option.patch",
++      "kind": "nm-native",
++      "merge_request": null
++    },
++    {
++      "patch": "patches/0006-ir3-mad32-u16-addh-cat-u32-mr47224.patch",
++      "kind": "upstream-mr-cherry-pick",
++      "merge_request": 47224,
++      "state_at_carry": "open",
++      "tip_commit": "e82df2b6e7e6053517880b3bf1e96fa2a99ce36a",
++      "base_commit": "5734e2284c924eb0f15fbf29d38d753f5f87905a",
++      "commits": [
++        "691fa890160506d71116bbefa94e795a6b374a19",
++        "88c7136d575c5543e98e343922cbd6694022c9be",
++        "fea4ed808ef30ede18874e5195b2e2d74e07e672",
++        "6fb26a874c7af97fa62468744696ef79bc064cb3",
++        "91eadf390325a102e5dfca8d43b0237cd2e012a8",
++        "a3210200728d610e294a0b7fad27841771a17453",
++        "be98d1daa522e8e7e07fad7161b3f30863198ca1",
++        "b1f3875793d10dd050a150b2cbb988cf5c6e6dd1",
++        "c7688778d3a2c0252c96280a10927b4971b3284c",
++        "064e7c13dff11fa4596ecdb11de374f39333ba2b",
++        "e82df2b6e7e6053517880b3bf1e96fa2a99ce36a"
++      ]
++    }
++  ]
+ }
+diff --git a/patches/0006-ir3-mad32-u16-addh-cat-u32-mr47224.patch b/patches/0006-ir3-mad32-u16-addh-cat-u32-mr47224.patch
+new file mode 100644
+index 0000000..863c300
+--- /dev/null
++++ b/patches/0006-ir3-mad32-u16-addh-cat-u32-mr47224.patch
+@@ -0,0 +1,1058 @@
++From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
++Subject: [PATCH] ir3: mad'er than ever - mad32.u16, addh.u32, cat.u32 (Mesa !47224)
++
++
++Cherry-pick of Mesa merge request !47224 (MIT, open at carry time),
++11 commits, tip e82df2b6e7e6053517880b3bf1e96fa2a99ce36a:
++  691fa8901605 nir: Drop redundant iands of imul/imad args.
++  88c7136d575c ir3: Move ir3_nir_lower_imul() into position in ir3_nir_lower_variant().
++  fea4ed808ef3 ir3: Improve the encoding/decoding of mad.u16 and mad.s16.
++  6fb26a874c7a ir3: Add a note about testing of mull.u modifiers.
++  91eadf390325 nir: Add a umad_16x16_ir3 opcode.
++  a3210200728d ir3: Fold umul_16x16s into umad_16x16_ir3s, and enable them.
++  be98d1daa522 ir3: Emit mad32.u16 opcodes when they would save shifting/masking.
++  b1f3875793d1 ir3: Add support for a7xx's addh opcode.
++  c7688778d3a2 ir3: Emit addh opcode when available to reduce shifting/masking.
++  064e7c13dff1 ir3: Add encode/decode for a7xx's cat.u32 opcode.
++  e82df2b6e7e6 ir3: Use cat.u32 with half sources for NIR's pack_*_2x16_split.
++MR base 5734e2284c92. Applied with git apply, zero fuzz/conflicts, on top
++of pin 1b7dfc3d56f4 + patches 0003-0005 (NM-P2 lane, host proof in
++nmup11/nmp2/STATUS.md). New dev_info props has_mad32_u16_addh/has_cat_u32
++are set on a7xx_gen3 (A750 and all A8XX incl. A840), not A740.
++Pinned Mesa commit: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (mesa/mesa main)
++---
++
++diff --git a/src/compiler/nir/nir_algebraic.py b/src/compiler/nir/nir_algebraic.py
++index 3a97eb6..e66c6e4 100644
++--- a/src/compiler/nir/nir_algebraic.py
+++++ b/src/compiler/nir/nir_algebraic.py
++@@ -1820,6 +1820,13 @@ class AlgebraicPass(object):
++                     xform_defs.append(
++                         f"  nir_def *replace_{bits} = nir_u2u{bits}(b, {replace_def});")
++                     replace_def = f"replace_{bits}"
+++            if xform.search.cond == "only_lower_24_bits_used":
+++                xform_defs.append(
+++                    f"  nir_def *search_24 = nir_iand_imm(b, {search_def}, 0xffffff);")
+++                search_def = "search_24"
+++                xform_defs.append(
+++                    f"  nir_def *replace_24 = nir_iand_imm(b, {replace_def}, 0xffffff);")
+++                replace_def = "replace_24"
++             if xform.search.cond == "is_only_used_as_float" or xform.search.cond == "is_only_used_as_float_nsz":
++                 zero = "-0.0"
++                 if xform.search.cond == "is_only_used_as_float_nsz":
++diff --git a/src/compiler/nir/nir_opcodes.py b/src/compiler/nir/nir_opcodes.py
++index 237629b..4d8a88d 100644
++--- a/src/compiler/nir/nir_opcodes.py
+++++ b/src/compiler/nir/nir_opcodes.py
++@@ -1487,6 +1487,15 @@ dst = (((int32_t)(((uint32_t)src0 & 0x0000ffff) << 16) * (src1 & 0xffff0000)) >>
++ triop("imad24_ir3", tint32, _2src_commutative,
++       "util_mask_sign_extend(src0, 24) * util_mask_sign_extend(src1, 24) + src2")
++ 
+++# ir3-specific instruction that maps directly to full-register ir3 mad.u16 (or
+++# a7xx mad32.u16, which can also take the high 16 bits of each source).
+++triop("umad_16x16_ir3", tuint32, _2src_commutative,
+++      "(uint32_t)(uint16_t)src0 * (uint32_t)(uint16_t)src1 + src2",
+++      description = """
+++Multiply low 16-bits of the first two sources, with zero extension, and add
+++the 32-bit third source
+++      """)
+++
++ def triop_shift_ir3(name, shift_op, bit_op):
++     opcode(name, 0, tuint, [0, 0, 0], [tuint, tuint32, tuint], False, "",
++            f"(src0 {shift_op} (src1 & (sizeof(src0) * 8 - 1))) {bit_op} src2")
++diff --git a/src/compiler/nir/nir_opt_algebraic.py b/src/compiler/nir/nir_opt_algebraic.py
++index f6ad703..aea3d5b 100644
++--- a/src/compiler/nir/nir_opt_algebraic.py
+++++ b/src/compiler/nir/nir_opt_algebraic.py
++@@ -814,6 +814,11 @@ optimizations.extend([
++    (('iadd', ('iadd(is_used_once)', d, ('ineg(is_used_once)', ('imul(is_used_once)', a, b))), ('imul(is_used_once)', a, c)),
++     ('iadd', d, ('imul', a, ('iadd', c, ('ineg', b))))),
++ 
+++   # Drop masks of bits that are never read anyway, like those of 16x16 or
+++   # 24x24 multiply arguments.
+++   (('iand(only_lower_16_bits_used)', 'a@32', 0xffff), a),
+++   (('iand(only_lower_24_bits_used)', 'a@32', 0xffffff), a),
+++
++    # Comparison simplifications
++    (('inot', ('flt(is_used_once)', 'a(is_a_number)', 'b(is_a_number)')), ('fge', a, b)),
++    (('inot', ('fge(is_used_once)', 'a(is_a_number)', 'b(is_a_number)')), ('flt', a, b)),
++diff --git a/src/compiler/nir/nir_range_analysis.c b/src/compiler/nir/nir_range_analysis.c
++index 651844e..b7371ca 100644
++--- a/src/compiler/nir/nir_range_analysis.c
+++++ b/src/compiler/nir/nir_range_analysis.c
++@@ -2553,11 +2553,36 @@ ssa_def_bits_used(const nir_def *def, unsigned comp, int recur)
++             }
++          }
++ 
+++         case nir_op_umul_16x16:
+++            bits_used |= all_bits & 0xffff;
+++            break;
+++
+++         case nir_op_umad_16x16_ir3:
+++            if (src_idx == 2)
+++               return all_bits;
+++            else
+++               bits_used |= all_bits & 0xffff;
+++            break;
+++
+++         case nir_op_umul_32x16:
+++         case nir_op_imul_32x16:
+++            if (src_idx == 0)
+++               return all_bits;
+++            bits_used |= all_bits & 0xffff;
+++            break;
+++
++          case nir_op_imul24:
++          case nir_op_umul24:
++             bits_used |= all_bits & 0xffffff;
++             break;
++ 
+++         case nir_op_umad24:
+++         case nir_op_imad24_ir3:
+++            if (src_idx == 2)
+++               return all_bits;
+++            bits_used |= all_bits & 0xffffff;
+++            break;
+++
++          case nir_op_mov:
++             bits_used |= ssa_def_bits_used(&use_alu->def, comp, recur);
++             break;
++diff --git a/src/compiler/nir/nir_search_helpers.h b/src/compiler/nir/nir_search_helpers.h
++index 08df237..dc8edf8 100644
++--- a/src/compiler/nir/nir_search_helpers.h
+++++ b/src/compiler/nir/nir_search_helpers.h
++@@ -674,6 +674,16 @@ only_lower_16_bits_used(const nir_alu_instr *instr)
++            ~0xffffull) == 0;
++ }
++ 
+++static inline bool
+++only_lower_24_bits_used(const nir_alu_instr *instr)
+++{
+++   if (instr->def.num_components > 1)
+++      return false;
+++
+++   return (nir_def_bits_used(nir_get_scalar((nir_def*)&instr->def, 0)) &
+++           ~0xffffffull) == 0;
+++}
+++
++ /**
++  * Returns true if a NIR ALU src represents a constant integer
++  * of either 32 or 64 bits, and the higher word (bit-size / 2)
++diff --git a/src/freedreno/common/freedreno_dev_info.h b/src/freedreno/common/freedreno_dev_info.h
++index 5672d5a..5343307 100644
++--- a/src/freedreno/common/freedreno_dev_info.h
+++++ b/src/freedreno/common/freedreno_dev_info.h
++@@ -466,6 +466,20 @@ struct fd_dev_info {
++ 
++       bool has_compliant_dp4acc;
++ 
+++      /* Whether the 16-bit half-selecting integer ALU ops are supported:
+++       * mad32.u16 (a multiply-add whose three sources each select their low
+++       * or (high) 16 bits, zero-extended) and addh.u32 (src1 plus the low or
+++       * (high) 16 bits of src2).  Seen in the a750 blob's output, but not
+++       * a730/a740's.
+++       */
+++      bool has_mad32_u16_addh;
+++
+++      /* Whether cat.u32 is supported: (src1 << 16) | src2 of the low or
+++       * (high) 16 bits of each src, or with half srcs (cat.u16) of the
+++       * whole srcs.  Only checked on a750.
+++       */
+++      bool has_cat_u32;
+++
++       /* Whether a single clear blit could be used for both sysmem and gmem.*/
++       bool has_generic_clear;
++ 
++diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
++index 105bbea..61399d2 100644
++--- a/src/freedreno/common/freedreno_devices.py
+++++ b/src/freedreno/common/freedreno_devices.py
++@@ -879,6 +879,8 @@ a7xx_gen3 = GPUProps(
++         gs_vpc_adjacency_quirk = True,
++         ubwc_all_formats_compatible = True,
++         has_compliant_dp4acc = True,
+++        has_mad32_u16_addh = True,
+++        has_cat_u32 = True,
++         ubwc_coherency_quirk = True,
++         has_persistent_counter = True,
++         has_64b_ssbo_atomics = True,
++diff --git a/src/freedreno/ir3/disasm-a3xx.c b/src/freedreno/ir3/disasm-a3xx.c
++index ac4b8d6..0022fc8 100644
++--- a/src/freedreno/ir3/disasm-a3xx.c
+++++ b/src/freedreno/ir3/disasm-a3xx.c
++@@ -257,6 +257,8 @@ static const struct opc_info {
++    OPC(2, OPC_SHB,          shb),
++    OPC(2, OPC_MSAD,         msad),
++    OPC(2, OPC_FLAT_B,       flat.b),
+++   OPC(2, OPC_ADDH_U32,     addh.u32),
+++   OPC(2, OPC_CAT_U32,      cat.u32),
++ 
++    /* category 3: */
++    OPC(3, OPC_MAD_U16,      mad.u16),
++diff --git a/src/freedreno/ir3/instr-a3xx.h b/src/freedreno/ir3/instr-a3xx.h
++index 115f397..c294ef8 100644
++--- a/src/freedreno/ir3/instr-a3xx.h
+++++ b/src/freedreno/ir3/instr-a3xx.h
++@@ -173,6 +173,8 @@ typedef enum {
++    OPC_SHB             = _OPC(2, 62),
++    OPC_MSAD            = _OPC(2, 63),
++    OPC_FLAT_B          = _OPC(2, 64),
+++   OPC_ADDH_U32        = _OPC(2, 65),
+++   OPC_CAT_U32         = _OPC(2, 66),
++ 
++    /* category 3: */
++    OPC_MAD_U16         = _OPC(3, 0),
++diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
++index 95a4658..f529fa0 100644
++--- a/src/freedreno/ir3/ir3.c
+++++ b/src/freedreno/ir3/ir3.c
++@@ -2220,6 +2220,12 @@ ir3_cat2_absneg(struct ir3_compiler *compiler, opc_t opc, unsigned src_n)
++    case OPC_ABSNEG_S:
++       return IR3_REG_SABS | IR3_REG_SNEG;
++ 
+++   case OPC_ADDH_U32:
+++      return src_n == 1 ? IR3_REG_HI : 0;
+++
+++   case OPC_CAT_U32:
+++      return IR3_REG_HI;
+++
++    case OPC_AND_B:
++    case OPC_OR_B:
++    case OPC_XOR_B:
++diff --git a/src/freedreno/ir3/ir3.h b/src/freedreno/ir3/ir3.h
++index 7ebf42f..0d2f58c 100644
++--- a/src/freedreno/ir3/ir3.h
+++++ b/src/freedreno/ir3/ir3.h
++@@ -1886,6 +1886,8 @@ ir3_cat2_int(opc_t opc)
++    case OPC_MUL_U24:
++    case OPC_MUL_S24:
++    case OPC_MULL_U:
+++   case OPC_ADDH_U32:
+++   case OPC_CAT_U32:
++    case OPC_CLZ_S:
++    case OPC_ABSNEG_S:
++    case OPC_AND_B:
++@@ -3045,6 +3047,8 @@ INSTR2S(GETBIT_B)
++ INSTR1(SETRM)
++ INSTR1S(CBITS_B)
++ INSTR2S(SHB)
+++INSTR2S(ADDH_U32)
+++INSTR2S(CAT_U32)
++ INSTR2S(MSAD)
++ 
++ /* cat3 instructions: */
++@@ -3054,6 +3058,7 @@ INSTR3(MAD_S16)
++ INSTR3(MADSH_M16)
++ INSTR3(MAD_U24)
++ INSTR3(MAD_S24)
+++INSTR3(MAD32_U16)
++ INSTR3(MAD_F16)
++ INSTR3(MAD_F32)
++ INSTR3(DP2ACC)
++diff --git a/src/freedreno/ir3/ir3_compiler.c b/src/freedreno/ir3/ir3_compiler.c
++index a75b5fd..88cad27 100644
++--- a/src/freedreno/ir3/ir3_compiler.c
+++++ b/src/freedreno/ir3/ir3_compiler.c
++@@ -162,12 +162,7 @@ static const nir_shader_compiler_options ir3_base_options = {
++    .has_imul24 = true,
++    .has_umul24 = true,
++    .has_umad24 = true,
++-
++-    /* umul24 can be fused to umad24, there is no known umad version
++-     * that does 16bit * 16bit + 32bit.
++-     */
++-   .has_umul_16x16 = false,
++-
+++   .has_umul_16x16 = true,
++    .has_umul_32x16 = true,
++    .has_icsel_eqz32 = true,
++    .has_icsel_eqz16 = true,
++@@ -408,6 +403,13 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
++    compiler->nir_options.has_iadd3 = dev_info->props.has_sad;
++    /* MGEN.B doesn't seem to produce useful results on FD307 */
++    compiler->nir_options.has_bfm = compiler->gen >= 4;
+++   if (dev_info->props.has_cat_u32) {
+++      /* Keep pack_32_2x16_split and pack_half_2x16_split for cat.u16, but
+++       * still lower the unpacks.
+++       */
+++      compiler->nir_options.lower_pack_split = false;
+++      compiler->nir_options.lower_unpack_32_2x16_split = true;
+++   }
++ 
++    if (compiler->gen >= 6) {
++       compiler->nir_options.force_indirect_unrolling = nir_var_all,
++diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
++index c07f0f7..8323168 100644
++--- a/src/freedreno/ir3/ir3_compiler_nir.c
+++++ b/src/freedreno/ir3/ir3_compiler_nir.c
++@@ -566,6 +566,114 @@ is_unique_use(nir_src *src)
++    return true;
++ }
++ 
+++/* Which 16 bits of a register a mad32.u16 or addh.u32 source reads. */
+++enum mad32_u16_sel {
+++   MAD32_U16_SEL_NONE, /* not a 16-bit selection we can fold */
+++   MAD32_U16_SEL_LO,
+++   MAD32_U16_SEL_HI,
+++};
+++
+++/* Matches a umad_16x16_ir3 source that is a ushr by 16 or an iand with
+++ * 0xffff, which mad32.u16 can do with its per-source 16-bit selection, and
+++ * returns the unshifted/unmasked value in *src.
+++ */
+++static enum mad32_u16_sel
+++get_mad32_u16_src(struct ir3_context *ctx, nir_alu_instr *alu, unsigned n,
+++                  unsigned dst_sz, struct ir3_instruction_rpt *src)
+++{
+++   nir_alu_src *asrc = &alu->src[n];
+++   nir_alu_instr *parent = nir_src_as_alu(asrc->src);
+++   if (!parent)
+++      return MAD32_U16_SEL_NONE;
+++
+++   enum mad32_u16_sel sel;
+++   unsigned val_idx;
+++   switch (parent->op) {
+++   case nir_op_ushr:
+++      sel = MAD32_U16_SEL_HI;
+++      val_idx = 0;
+++      break;
+++   case nir_op_iand:
+++      sel = MAD32_U16_SEL_LO;
+++      val_idx = nir_src_is_const(parent->src[1].src) ? 0 : 1;
+++      break;
+++   default:
+++      return MAD32_U16_SEL_NONE;
+++   }
+++
+++   /* The selection is in the instruction, so it has to be the same for
+++    * every repeat.
+++    */
+++   nir_alu_src *csrc = &parent->src[1 - val_idx];
+++   if (!nir_src_is_const(csrc->src))
+++      return MAD32_U16_SEL_NONE;
+++   for (unsigned rpt = 0; rpt < dst_sz; rpt++) {
+++      uint64_t c =
+++         nir_src_comp_as_uint(csrc->src, csrc->swizzle[asrc->swizzle[rpt]]);
+++      if (sel == MAD32_U16_SEL_HI ? (c & 31) != 16 : c != 0xffff)
+++         return MAD32_U16_SEL_NONE;
+++   }
+++
+++   nir_alu_src *vsrc = &parent->src[val_idx];
+++   struct ir3_instruction *const *input =
+++      ir3_get_src_shared(ctx, &vsrc->src, false);
+++   for (unsigned rpt = 0; rpt < dst_sz; rpt++) {
+++      src->rpts[rpt] = input[vsrc->swizzle[asrc->swizzle[rpt]]];
+++      compile_assert(ctx, src->rpts[rpt]);
+++   }
+++
+++   return sel;
+++}
+++
+++static bool
+++alu_src_is_const_u16(nir_alu_instr *alu, unsigned n, unsigned dst_sz)
+++{
+++   nir_alu_src *asrc = &alu->src[n];
+++   if (!nir_src_is_const(asrc->src))
+++      return false;
+++   for (unsigned rpt = 0; rpt < dst_sz; rpt++) {
+++      if (nir_src_comp_as_uint(asrc->src, asrc->swizzle[rpt]) > 0xffff)
+++         return false;
+++   }
+++   return true;
+++}
+++
+++/* Emits umad_16x16_ir3 as mad32.u16 if that lets us fold away the ushr by 16
+++ * or iand by 0xffff of some source.  Unlike the full-register mad.u16,
+++ * mad32.u16 only adds 16 bits of src3, so that has to be such a 16-bit
+++ * selection (or a small constant), too.
+++ */
+++static bool
+++emit_umad_16x16_as_mad32_u16(struct ir3_context *ctx, nir_alu_instr *alu,
+++                             unsigned dst_sz,
+++                             const struct ir3_instruction_rpt *src,
+++                             struct ir3_instruction_rpt *dst)
+++{
+++   struct ir3_instruction_rpt msrc[3];
+++   unsigned flags[3];
+++   bool folded = false;
+++
+++   for (unsigned i = 0; i < 3; i++) {
+++      enum mad32_u16_sel sel =
+++         get_mad32_u16_src(ctx, alu, i, dst_sz, &msrc[i]);
+++      if (sel == MAD32_U16_SEL_NONE) {
+++         if (i == 2 && !alu_src_is_const_u16(alu, i, dst_sz))
+++            return false;
+++         msrc[i] = src[i];
+++      } else {
+++         folded = true;
+++      }
+++      flags[i] = sel == MAD32_U16_SEL_HI ? IR3_REG_HI : 0;
+++   }
+++
+++   if (!folded)
+++      return false;
+++
+++   *dst = ir3_MAD32_U16_rpt(&ctx->build, dst_sz, msrc[0], flags[0], msrc[1],
+++                            flags[1], msrc[2], flags[2]);
+++   return true;
+++}
+++
++ static void
++ emit_alu(struct ir3_context *ctx, nir_alu_instr *alu)
++ {
++@@ -806,9 +914,31 @@ emit_alu(struct ir3_context *ctx, nir_alu_instr *alu)
++    case nir_op_iabs:
++       dst = ir3_ABSNEG_S_rpt(b, dst_sz, src[0], IR3_REG_SABS);
++       break;
++-   case nir_op_iadd:
++-      dst = ir3_ADD_U_rpt(b, dst_sz, src[0], 0, src[1], 0);
+++   case nir_op_iadd: {
+++      bool emitted = false;
+++
+++      if (ctx->compiler->info->props.has_mad32_u16_addh && !use_shared &&
+++          alu->def.bit_size == 32) {
+++         /* addh.u32 adds the low or (high) 16 bits of src2, so fold in a
+++          * ushr by 16 or an iand with 0xffff of either source.
+++          */
+++         for (unsigned i = 0; i < 2 && !emitted; i++) {
+++            struct ir3_instruction_rpt half_src;
+++            enum mad32_u16_sel sel =
+++               get_mad32_u16_src(ctx, alu, i, dst_sz, &half_src);
+++            if (sel != MAD32_U16_SEL_NONE) {
+++               dst = ir3_ADDH_U32_rpt(
+++                  b, dst_sz, src[1 - i], 0, half_src,
+++                  sel == MAD32_U16_SEL_HI ? IR3_REG_HI : 0);
+++               emitted = true;
+++            }
+++         }
+++      }
+++
+++      if (!emitted)
+++         dst = ir3_ADD_U_rpt(b, dst_sz, src[0], 0, src[1], 0);
++       break;
+++   }
++    case nir_op_iadd3:
++       if (use_shared) {
++          /* sad doesn't support the scalar ALU so expand to two adds so that we
++@@ -893,6 +1023,17 @@ emit_alu(struct ir3_context *ctx, nir_alu_instr *alu)
++          dst = ir3_MAD_U16_rpt(b, dst_sz, src[0], 0, src[1], 0, src[2], 0);
++       }
++       break;
+++   case nir_op_umad_16x16_ir3:
+++      if (use_shared) {
+++         dst = ir3_ADD_U_rpt(b, dst_sz,
+++                             ir3_MULL_U_rpt(b, dst_sz, src[0], 0, src[1], 0),
+++                             0, src[2], 0);
+++      } else if (!ctx->compiler->info->props.has_mad32_u16_addh ||
+++                 !emit_umad_16x16_as_mad32_u16(ctx, alu, dst_sz, src, &dst)) {
+++         /* The full-register form: lo16 * lo16 + 32b src3. */
+++         dst = ir3_MAD_U16_rpt(b, dst_sz, src[0], 0, src[1], 0, src[2], 0);
+++      }
+++      break;
++    case nir_op_imul:
++       compile_assert(ctx, alu->def.bit_size == 8 || alu->def.bit_size == 16);
++       dst = ir3_MUL_S24_rpt(b, dst_sz, src[0], 0, src[1], 0);
++@@ -1117,6 +1258,20 @@ emit_alu(struct ir3_context *ctx, nir_alu_instr *alu)
++       dst = ir3_SUB_S_rpt(b, dst_sz, src[0], 0, src[1], 0);
++       set_instr_flags(dst.rpts, dst_sz, IR3_INSTR_SAT);
++       break;
+++   /* cat.u32 with half srcs, which the blob calls cat.u16, packs them
+++    * into a full dst as (src1 << 16) | src2, on the scalar ALU too.
+++    */
+++   case nir_op_pack_32_2x16_split:
+++      dst = ir3_CAT_U32_rpt(b, dst_sz, src[1], 0, src[0], 0);
+++      break;
+++   case nir_op_pack_half_2x16_split: {
+++      struct ir3_instruction_rpt lo =
+++         create_cov(ctx, dst_sz, src[0], 32, nir_op_f2f16);
+++      struct ir3_instruction_rpt hi =
+++         create_cov(ctx, dst_sz, src[1], 32, nir_op_f2f16);
+++      dst = ir3_CAT_U32_rpt(b, dst_sz, hi, 0, lo, 0);
+++      break;
+++   }
++    case nir_op_pack_64_2x32_split: {
++       dst.rpts[0] = ir3_64b(b, src[0].rpts[0], src[1].rpts[0]);
++       break;
++diff --git a/src/freedreno/ir3/ir3_context.c b/src/freedreno/ir3/ir3_context.c
++index d1c5fad..c292ce4 100644
++--- a/src/freedreno/ir3/ir3_context.c
+++++ b/src/freedreno/ir3/ir3_context.c
++@@ -74,37 +74,6 @@ ir3_context_init(struct ir3_compiler *compiler, struct ir3_shader *shader,
++    ctx->s = nir_shader_clone(ctx, shader->nir);
++    ir3_nir_lower_variant(so, &shader->options.nir_options, ctx->s);
++ 
++-   bool progress = false;
++-   bool needs_late_alg = false;
++-
++-   /* We want to lower nir_op_imul as late as possible, to catch also
++-    * those generated by earlier passes (e.g,
++-    * nir_lower_locals_to_regs).  However, we want a final swing of a
++-    * few passes to have a chance at optimizing the result.
++-    */
++-   NIR_PASS(progress, ctx->s, ir3_nir_lower_imul);
++-   while (progress) {
++-      progress = false;
++-      NIR_PASS(progress, ctx->s, nir_opt_algebraic);
++-      NIR_PASS(progress, ctx->s, nir_opt_copy_prop_vars);
++-      NIR_PASS(progress, ctx->s, nir_opt_dead_write_vars);
++-      NIR_PASS(progress, ctx->s, nir_opt_dce);
++-      NIR_PASS(progress, ctx->s, nir_opt_constant_folding);
++-      needs_late_alg = true;
++-   }
++-
++-   /* nir_opt_algebraic() above would have unfused our fmads, re-fuse them.
++-    * Loop, since it may also have re-formed fmulz that late fuses into fmadz.
++-    */
++-   if (needs_late_alg) {
++-      bool late_progress;
++-      do {
++-         late_progress = false;
++-         NIR_PASS(late_progress, ctx->s, nir_opt_algebraic_late);
++-      } while (late_progress);
++-      NIR_PASS(progress, ctx->s, nir_opt_dce);
++-   }
++-
++    /* This must run after the last nir_opt_algebraic or it gets undone. */
++    if (compiler->has_branch_and_or)
++       NIR_PASS(_, ctx->s, ir3_nir_opt_branch_and_or_not);
++@@ -155,7 +124,7 @@ ir3_context_init(struct ir3_compiler *compiler, struct ir3_shader *shader,
++       NIR_PASS(_, ctx->s, nir_opt_if, 0);
++    }
++ 
++-   NIR_PASS(progress, ctx->s, nir_convert_to_lcssa, true, true);
+++   NIR_PASS(_, ctx->s, nir_convert_to_lcssa, true, true);
++ 
++    /* This has to go at the absolute end to make sure that all SSA defs are
++     * correctly marked.
++diff --git a/src/freedreno/ir3/ir3_lexer.l b/src/freedreno/ir3/ir3_lexer.l
++index 3f89f51..cfb8a92 100644
++--- a/src/freedreno/ir3/ir3_lexer.l
+++++ b/src/freedreno/ir3/ir3_lexer.l
++@@ -291,6 +291,9 @@ static int parse_reg(const char *str)
++ "setrm"                           return TOKEN(T_OP_SETRM);
++ "cbits.b"                         return TOKEN(T_OP_CBITS_B);
++ "shb"                             return TOKEN(T_OP_SHB);
+++"addh.u32"                        return TOKEN(T_OP_ADDH_U32);
+++"cat.u32"                         return TOKEN(T_OP_CAT_U32);
+++"cat.u16"                         return TOKEN(T_OP_CAT_U32); /* the half-src form */
++ "msad"                            return TOKEN(T_OP_MSAD);
++ 
++                                   /* category 3: */
++diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
++index 89bff48..ed05c8f 100644
++--- a/src/freedreno/ir3/ir3_nir.c
+++++ b/src/freedreno/ir3/ir3_nir.c
++@@ -842,7 +842,7 @@ ir3_finalize_nir(struct ir3_compiler *compiler,
++    nir_lower_idiv_options idiv_options = {
++       .allow_fp16 = true,
++       /* a8xx umul_high is 5 instructions (mull.u + 3x mad32.u16 +
++-       * shb).  rcp was +1 ulp on a690, x2-90 and a830.
+++       * addh.u32).  rcp was +1 ulp on a690, x2-90 and a830.
++        */
++       .fp32_udiv_correction = true,
++    };
++@@ -1759,6 +1759,13 @@ ir3_nir_lower_variant(struct ir3_shader_variant *so,
++    if (OPT(s, ir3_nir_fixup_load_const_ir3))
++       ir3_optimize_loop(so->compiler, &optimize_options, s);
++ 
+++   /* We want to lower nir_op_imul as late as possible, to catch also
+++    * those generated by earlier passes (e.g,
+++    * nir_lower_locals_to_regs).  However, we want a final swing of a
+++    * few passes to have a chance at optimizing the result.
+++    */
+++   OPT(s, ir3_nir_lower_imul);
+++
++    /* Do late algebraic optimization to turn add(a, neg(b)) back into
++     * subs, then the mandatory cleanup after algebraic.  Note that it may
++     * produce fnegs, and if so then we need to keep running to squash
++diff --git a/src/freedreno/ir3/ir3_nir_imul.py b/src/freedreno/ir3/ir3_nir_imul.py
++index 3e88ae7..802aa49 100644
++--- a/src/freedreno/ir3/ir3_nir_imul.py
+++++ b/src/freedreno/ir3/ir3_nir_imul.py
++@@ -13,6 +13,7 @@ imul_lowering = [
++         # with constant folding the (imul24, a, b).  Since this pass is
++         # run late, and this is kinda imul related, this seems like a
++         # good place for it:
+++        (('iadd', ('umul_16x16(is_only_used_by_iadd)', 'a', 'b'), 'c'), ('umad_16x16_ir3', 'a', 'b', 'c')),
++         (('iadd', ('imul24(is_only_used_by_iadd)', 'a', 'b'), 'c'), ('imad24_ir3', 'a', 'b', 'c')),
++         (('iadd', ('umul24(is_only_used_by_iadd)', 'a', 'b'), 'c'), ('umad24', 'a', 'b', 'c')),
++ ]
++diff --git a/src/freedreno/ir3/ir3_parser.y b/src/freedreno/ir3/ir3_parser.y
++index 429ceed..9782323 100644
++--- a/src/freedreno/ir3/ir3_parser.y
+++++ b/src/freedreno/ir3/ir3_parser.y
++@@ -233,6 +233,8 @@ static void print_token(FILE *file, int type, YYSTYPE value)
++ %token <tok> T_OP_SETRM
++ %token <tok> T_OP_CBITS_B
++ %token <tok> T_OP_SHB
+++%token <tok> T_OP_ADDH_U32
+++%token <tok> T_OP_CAT_U32
++ %token <tok> T_OP_MSAD
++ 
++ /* category 3: */
++@@ -839,6 +841,8 @@ cat2_opc_2src:     T_OP_ADD_F     { new_instr(OPC_ADD_F); }
++ |                  T_OP_MGEN_B    { new_instr(OPC_MGEN_B); }
++ |                  T_OP_GETBIT_B  { new_instr(OPC_GETBIT_B); }
++ |                  T_OP_SHB       { new_instr(OPC_SHB); }
+++|                  T_OP_ADDH_U32  { new_instr(OPC_ADDH_U32); }
+++|                  T_OP_CAT_U32   { new_instr(OPC_CAT_U32); }
++ |                  T_OP_MSAD      { new_instr(OPC_MSAD); }
++ 
++ cond:              T_LT           { instr->cat2.condition = IR3_COND_LT; }
++diff --git a/src/freedreno/ir3/ir3_validate.c b/src/freedreno/ir3/ir3_validate.c
++index 3a62280..ffa8b36 100644
++--- a/src/freedreno/ir3/ir3_validate.c
+++++ b/src/freedreno/ir3/ir3_validate.c
++@@ -441,6 +441,20 @@ validate_instr(struct ir3_validate_ctx *ctx, struct ir3_instruction *instr)
++       if (instr->opc != OPC_MOV && instr->opc != OPC_MOVS)
++          validate_assert(ctx, !instr->address);
++ 
+++      break;
+++   case 2:
+++      switch (instr->opc) {
+++      case OPC_CAT_U32:
+++         /* The srcs are both full or (cat.u16) both half, but the dst is
+++          * always full.
+++          */
+++         validate_assert(ctx, !(instr->dsts[0]->flags & IR3_REG_HALF));
+++         validate_assert(ctx, (instr->srcs[0]->flags & IR3_REG_HALF) ==
+++                              (instr->srcs[1]->flags & IR3_REG_HALF));
+++         break;
+++      default:
+++         break;
+++      }
++       break;
++    case 3:
++       switch (instr->opc) {
++@@ -449,6 +463,14 @@ validate_instr(struct ir3_validate_ctx *ctx, struct ir3_instruction *instr)
++          validate_assert(ctx, !(instr->dsts[0]->flags & IR3_REG_HALF));
++          validate_assert(ctx, !(instr->srcs[0]->flags & IR3_REG_HALF));
++          break;
+++      case OPC_MAD_U16:
+++      case OPC_MAD_S16:
+++         /* The full/half bit covers both srcs and dst, there's no dst
+++          * conversion.
+++          */
+++         validate_assert(ctx, (instr->dsts[0]->flags & IR3_REG_HALF) ==
+++                              (instr->srcs[0]->flags & IR3_REG_HALF));
+++         break;
++       default:
++          break;
++       }
++diff --git a/src/freedreno/ir3/tests/disasm.c b/src/freedreno/ir3/tests/disasm.c
++index 7292cba..6142df2 100644
++--- a/src/freedreno/ir3/tests/disasm.c
+++++ b/src/freedreno/ir3/tests/disasm.c
++@@ -149,6 +149,15 @@ static const struct test {
++    INSTR_7XX(42930000_04000406, "cmps.u.ge r0.x, (last)r1.z, (last)r0.x"),
++ 
++    INSTR_7XX(429000f5_100600c1, "cmps.u.lt up0.y, r48.y, c1.z"),
+++   INSTR_7XX(47d00007_4408040a, "addh.u32 r1.w, (last)r2.z, (last)(high)r2.x"),
+++   INSTR_7XX(47d00007_0408040a, "addh.u32 r1.w, (last)r2.z, (last)(low)r2.x"),
+++   /* From the a750 computerator tests of cat.u32. */
+++   INSTR_7XX(47f00008_00050004, "cat.u32 r2.x, (low)r1.x, (low)r1.y"),
+++   INSTR_7XX(47f0000b_40054004, "cat.u32 r2.w, (high)r1.x, (high)r1.y"),
+++   /* From the a750 computerator tests of cat.u16. */
+++   INSTR_7XX(47e00008_000a0008, "cat.u16 r2.x, hr2.x, hr2.z"),
+++   INSTR_7XX(47e0000b_000b0009, "cat.u16 r2.w, hr2.y, hr2.w"),
+++   INSTR_7XX(47e00808_000a0008, "(nop1) cat.u16 r2.x, hr2.x, hr2.z"), /* not seen in blob */
++    INSTR_7XX(4490000c_10534007, "add.f.mul2.lt r3.x, (neg)r1.w, c20.w"),
++ 
++    /* cat3 */
++@@ -159,6 +168,22 @@ static const struct test {
++    INSTR_6XX(63820005_10315030, "mad.f32 r1.y, (neg)c12.x, r1.x, c12.y"),
++    INSTR_6XX(62050009_00091000, "mad.u24 r2.y, c0.x, r2.z, r2.y"),
++    INSTR_6XX(61828008_00081033, "madsh.m16 r2.x, c12.w, r1.y, r2.x"),
+++   /* full-reg mad.u16, from the a530 and a618 VK blobs' umulExtended(): */
+++   INSTR_5XX(60044008_0010000c, "mad.u16 r2.x, r3.x, r2.x, r4.x"),
+++   INSTR_6XX(6004c00d_000b0000, "mad.u16 r3.y, r0.x, r2.y, r2.w"),
+++   /* Not seen in blob output, which uses mad.s16 for 16b and a separate
+++    * sub.s for subtraction.  These are the blob disassembler's decodes
+++    * (mad.u16.lo for the half form), and the (neg) was confirmed on a530 by
+++    * computerator's examples/test-mad-u16-full.sh:
+++    */
+++   INSTR_6XX(6004c00d_800b0000, "mad.u16 r3.y, r0.x, r2.y, (neg)r2.w"),
+++   INSTR_6XX(6004800d_000b0000, "mad.u16 hr3.y, hr0.x, hr2.y, hr2.w"),
+++   /* Full-reg mad.s16, not seen in blob output but confirmed on a530 and
+++    * a750 with computerator to be the sign-extending version of mad.u16:
+++    */
+++   INSTR_5XX(6102c009_00060004, "mad.s16 r2.y, r1.x, r1.y, r1.z"),
+++   INSTR_6XX(6102c009_00060004, "mad.s16 r2.y, r1.x, r1.y, r1.z"),
+++   INSTR_6XX(61028009_00060004, "mad.s16 hr2.y, hr1.x, hr1.y, hr1.z"),
++    INSTR_6XX(65900820_100cb008, "(nop3) shlg hr8.x, 8, hr8.x, 12"), /* (nop3) shlg.b16 hr8.x, (r)8, (r)hr8.x, 12; */
++    INSTR_6XX(65ae085c_0002a001, "(nop3) shlg hr23.x, hr0.y, hr23.x, hr0.z"), /* not seen in blob */
++    INSTR_6XX(65900820_0c0aac05, "(nop3) shlg hr8.x, hc<a0.x + 5>, hr8.x, hc<a0.x + 10>"), /* not seen in blob */
++diff --git a/src/freedreno/isa/ir3-cat2.xml b/src/freedreno/isa/ir3-cat2.xml
++index fd92916..aa81183 100644
++--- a/src/freedreno/isa/ir3-cat2.xml
+++++ b/src/freedreno/isa/ir3-cat2.xml
++@@ -88,7 +88,9 @@ SOFTWARE.
++ 	<field name="SRC2_R" pos="51" type="bool" display="(r)"/>
++ 	<derived name="ZERO" expr="#zero" type="bool" display=""/>
++ 	<derived name="SRC1_BNOT" expr="#false" type="bool"/>
+++	<derived name="SRC1_HI" expr="#false" type="bool"/>
++ 	<derived name="SRC2_BNOT" expr="#false" type="bool"/>
+++	<derived name="SRC2_HI" expr="#false" type="bool"/>
++ 	<encode>
++ 		<map name="SAT">!!(src->flags &amp; IR3_INSTR_SAT)</map>
++ 		<map name="DST_CONV">
++@@ -112,6 +114,7 @@ SOFTWARE.
++ 			<param name="ZERO" as="SRC_R"/>
++ 			<param name="FULL"/>
++ 			<param name="SRC1_BNOT" as="MOD_IS_BNOT"/>
+++			<param name="SRC1_HI" as="MOD_IS_HI"/>
++ 		</field>
++ 	</override>
++ 	<display>
++@@ -123,6 +126,7 @@ SOFTWARE.
++ 		<param name="SRC1_R" as="SRC_R"/>
++ 		<param name="FULL"/>
++ 		<param name="SRC1_BNOT" as="MOD_IS_BNOT"/>
+++		<param name="SRC1_HI" as="MOD_IS_HI"/>
++ 	</field>
++ </bitset>
++ 
++@@ -138,11 +142,13 @@ SOFTWARE.
++ 			<param name="ZERO" as="SRC_R"/>
++ 			<param name="FULL"/>
++ 			<param name="SRC1_BNOT" as="MOD_IS_BNOT"/>
+++			<param name="SRC1_HI" as="MOD_IS_HI"/>
++ 		</field>
++ 		<field name="SRC2" low="16" high="31" type="#multisrc">
++ 			<param name="ZERO" as="SRC_R"/>
++ 			<param name="FULL"/>
++ 			<param name="SRC2_BNOT" as="MOD_IS_BNOT"/>
+++			<param name="SRC2_HI" as="MOD_IS_HI"/>
++ 		</field>
++ 	</override>
++ 	<display>
++@@ -152,11 +158,13 @@ SOFTWARE.
++ 		<param name="SRC1_R" as="SRC_R"/>
++ 		<param name="FULL"/>
++ 		<param name="SRC1_BNOT" as="MOD_IS_BNOT"/>
+++		<param name="SRC1_HI" as="MOD_IS_HI"/>
++ 	</field>
++ 	<field name="SRC2" low="16" high="31" type="#multisrc">
++ 		<param name="SRC2_R" as="SRC_R"/>
++ 		<param name="FULL"/>
++ 		<param name="SRC2_BNOT" as="MOD_IS_BNOT"/>
+++		<param name="SRC2_HI" as="MOD_IS_HI"/>
++ 	</field>
++ 	<pattern low="48" high="50">xxx</pattern>  <!-- COND -->
++ </bitset>
++@@ -172,11 +180,13 @@ SOFTWARE.
++ 			<param name="ZERO" as="SRC_R"/>
++ 			<param name="FULL"/>
++ 			<param name="SRC1_BNOT" as="MOD_IS_BNOT"/>
+++			<param name="SRC1_HI" as="MOD_IS_HI"/>
++ 		</field>
++ 		<field name="SRC2" low="16" high="31" type="#multisrc">
++ 			<param name="ZERO" as="SRC_R"/>
++ 			<param name="FULL"/>
++ 			<param name="SRC2_BNOT" as="MOD_IS_BNOT"/>
+++			<param name="SRC2_HI" as="MOD_IS_HI"/>
++ 		</field>
++ 	</override>
++ 	<display>
++@@ -186,11 +196,13 @@ SOFTWARE.
++ 		<param name="SRC1_R" as="SRC_R"/>
++ 		<param name="FULL"/>
++ 		<param name="SRC1_BNOT" as="MOD_IS_BNOT"/>
+++		<param name="SRC1_HI" as="MOD_IS_HI"/>
++ 	</field>
++ 	<field name="SRC2" low="16" high="31" type="#multisrc">
++ 		<param name="SRC2_R" as="SRC_R"/>
++ 		<param name="FULL"/>
++ 		<param name="SRC2_BNOT" as="MOD_IS_BNOT"/>
+++		<param name="SRC2_HI" as="MOD_IS_HI"/>
++ 	</field>
++ 	<field name="COND" low="48" high="50" type="#cond"/>
++ 	<encode>
++@@ -209,11 +221,13 @@ SOFTWARE.
++ 			<param name="ZERO" as="SRC_R"/>
++ 			<param name="FULL"/>
++ 			<param name="SRC1_BNOT" as="MOD_IS_BNOT"/>
+++			<param name="SRC1_HI" as="MOD_IS_HI"/>
++ 		</field>
++ 		<field name="SRC2" low="16" high="31" type="#multisrc">
++ 			<param name="ZERO" as="SRC_R"/>
++ 			<param name="FULL"/>
++ 			<param name="SRC2_BNOT" as="MOD_IS_BNOT"/>
+++			<param name="SRC2_HI" as="MOD_IS_HI"/>
++ 		</field>
++ 	</override>
++ 	<display>
++@@ -224,11 +238,13 @@ SOFTWARE.
++ 		<param name="SRC1_R" as="SRC_R"/>
++ 		<param name="FULL"/>
++ 		<param name="SRC1_BNOT" as="MOD_IS_BNOT"/>
+++		<param name="SRC1_HI" as="MOD_IS_HI"/>
++ 	</field>
++ 	<field name="SRC2" low="16" high="31" type="#multisrc">
++ 		<param name="SRC2_R" as="SRC_R"/>
++ 		<param name="FULL"/>
++ 		<param name="SRC2_BNOT" as="MOD_IS_BNOT"/>
+++		<param name="SRC2_HI" as="MOD_IS_HI"/>
++ 	</field>
++ 	<pattern low="48" high="49">xx</pattern>  <!-- COND -->
++ 	<pattern low="53" high="58">111001</pattern>
++@@ -402,6 +418,7 @@ SOFTWARE.
++ </bitset>
++ 
++ <bitset name="mull.u" extends="#instruction-cat2-2src">
+++	<!-- modifier bits do nothing on a750. -->
++ 	<pattern low="53" high="58">110010</pattern>
++ </bitset>
++ 
++@@ -474,11 +491,73 @@ SOFTWARE.
++ </bitset>
++ 
++ <bitset name="shb" extends="#instruction-cat2-2src">
+++	<gen max="699"/>
++ 	<pattern low="53" high="58">111110</pattern>
++ </bitset>
++ 
+++<bitset name="addh.u32" extends="#instruction-cat2-2src">
+++	<doc>
+++		src1 + the low or, with (high), the high 16b of src2.  The a750 blob
+++		uses it to accumulate the partial products of mad32.u16 for the
+++		high half of a 32x32 multiply.
+++	</doc>
+++	<gen min="700"/>  <!-- the a618/a650 blob disassemblers know it too -->
+++	<pattern low="53" high="58">111110</pattern>
+++	<derived name="SRC2_HI" expr="#true" type="bool"/>
+++</bitset>
+++
++ <bitset name="msad" extends="#instruction-cat2-2src">
+++	<gen max="699"/>
++ 	<pattern low="53" high="58">111111</pattern>
++ </bitset>
++ 
+++<bitset name="cat.u32" extends="#instruction-cat2-2src">
+++	<doc>
+++		Concatenates the low or, with (high), the high 16b of src1 and
+++		src2 into (src1 &lt;&lt; 16) | src2.  With FULL clear, the srcs are
+++		half regs (and the (high) bits have no effect), but the dst is still
+++		full without DST_CONV, which the blob calls cat.u16.  Both forms
+++		were checked on a750 with computerator.
+++	</doc>
+++	<gen min="700"/>  <!-- the a650 blob disassembler knows it too -->
+++	<override>
+++		<expr>
+++			!{FULL} &amp;&amp; (({SRC1_R} != 0) || ({SRC2_R} != 0)) &amp;&amp; ({REPEAT} == 0)
+++		</expr>
+++		<display>
+++			{SY}{SS}{JP}(nop{NOP}) {UL}cat.u16 {SAT}{EI}{DST}, {SRC1}, {SRC2}
+++		</display>
+++		<derived name="NOP" expr="#cat2-cat3-nop-value" type="uint"/>
+++		<derived name="SRC1_HI" expr="#false" type="bool"/>
+++		<derived name="SRC2_HI" expr="#false" type="bool"/>
+++		<field name="SRC1" low="0" high="15" type="#multisrc">
+++			<param name="ZERO" as="SRC_R"/>
+++			<param name="FULL"/>
+++			<param name="SRC1_BNOT" as="MOD_IS_BNOT"/>
+++			<param name="SRC1_HI" as="MOD_IS_HI"/>
+++		</field>
+++		<field name="SRC2" low="16" high="31" type="#multisrc">
+++			<param name="ZERO" as="SRC_R"/>
+++			<param name="FULL"/>
+++			<param name="SRC2_BNOT" as="MOD_IS_BNOT"/>
+++			<param name="SRC2_HI" as="MOD_IS_HI"/>
+++		</field>
+++	</override>
+++	<override>
+++		<expr>!{FULL}</expr>
+++		<display>
+++			{SY}{SS}{JP}{REPEAT}{UL}cat.u16 {SAT}{EI}{DST}, {SRC1}, {SRC2}
+++		</display>
+++		<derived name="SRC1_HI" expr="#false" type="bool"/>
+++		<derived name="SRC2_HI" expr="#false" type="bool"/>
+++	</override>
+++	<pattern low="53" high="58">111111</pattern>
+++	<derived name="SRC1_HI" expr="#true" type="bool"/>
+++	<derived name="SRC2_HI" expr="#true" type="bool"/>
+++	<encode>
+++		<!-- The dst is full for both forms. -->
+++		<map name="DST_CONV">0</map>
+++	</encode>
+++</bitset>
+++
++ </isa>
++diff --git a/src/freedreno/isa/ir3-cat3.xml b/src/freedreno/isa/ir3-cat3.xml
++index c11af9e..7324427 100644
++--- a/src/freedreno/isa/ir3-cat3.xml
+++++ b/src/freedreno/isa/ir3-cat3.xml
++@@ -242,10 +242,33 @@ SOFTWARE.
++ 	</encode>
++ </bitset>
++ 
++-<bitset name="mad.u16" extends="#instruction-cat3">
+++<bitset name="mad.u16" extends="#instruction-cat3-flex">
+++	<doc>
+++		Unlike most cat3 instructions, bit 46 isn't a dst conversion
+++		but selects full regs for both the srcs and the dst, giving
+++
+++		  dst = lo16(src1) * lo16(src2) + src3
+++
+++		with a 32b src3 and add (the blob emits it for umulExtended()).
+++		The src1/src2 (neg) bits have no effect there, and (neg) on src3
+++		negates it.
+++	</doc>
++ 	<pattern pos="13">0</pattern>  <!-- AL OP -->
++ 	<pattern low="55" high="58">0000</pattern>   <!-- OPC -->
++-	<derived name="FULL" expr="#false" type="bool"/>
+++	<field name="FULL" pos="46" type="bool"/>
+++	<derived name="DST_CONV" expr="#false" type="bool"/>
+++	<field name="SRC1_MOD" pos="14" type="bool" display="(neg)"/>
+++	<field name="SRC2_MOD" pos="30" type="bool" display="(neg)"/>
+++	<field name="SRC3_MOD" pos="31" type="bool" display="(neg)"/>
+++	<encode>
+++		<!--
+++			The encoder generates the instruction-level #multisrc-half
+++			expression only once, resolving FULL from the first bitset
+++			using it, which is this one.  So this map also gets evaluated
+++			for cat5 instructions like getinfo that have no srcs.
+++		-->
+++		<map name="FULL">!(src->srcs_count &amp;&amp; (src->srcs[0]->flags &amp; IR3_REG_HALF))</map>
+++	</encode>
++ </bitset>
++ 
++ <bitset name="madsh.u16" extends="#instruction-cat3">
++@@ -254,10 +277,26 @@ SOFTWARE.
++ 	<derived name="FULL" expr="#true" type="bool"/>
++ </bitset>
++ 
++-<bitset name="mad.s16" extends="#instruction-cat3">
+++<bitset name="mad.s16" extends="#instruction-cat3-flex">
+++	<doc>
+++		The signed version of mad.u16: bit 46 selects full regs for both
+++		the srcs and the dst, giving
+++
+++		  dst = sext(lo16(src1)) * sext(lo16(src2)) + src3
+++
+++		with a 32b src3 and add (confirmed on a530 and a750 with
+++		computerator).
+++	</doc>
++ 	<pattern pos="13">0</pattern>  <!-- AL OP -->
++ 	<pattern low="55" high="58">0010</pattern>   <!-- OPC -->
++-	<derived name="FULL" expr="#false" type="bool"/>
+++	<field name="FULL" pos="46" type="bool"/>
+++	<derived name="DST_CONV" expr="#false" type="bool"/>
+++	<field name="SRC1_MOD" pos="14" type="bool" display="(neg)"/>
+++	<field name="SRC2_MOD" pos="30" type="bool" display="(neg)"/>
+++	<field name="SRC3_MOD" pos="31" type="bool" display="(neg)"/>
+++	<encode>
+++		<map name="FULL">!(src->srcs_count &amp;&amp; (src->srcs[0]->flags &amp; IR3_REG_HALF))</map>
+++	</encode>
++ </bitset>
++ 
++ <bitset name="madsh.m16" extends="#instruction-cat3">
++diff --git a/src/freedreno/isa/ir3-cat4.xml b/src/freedreno/isa/ir3-cat4.xml
++index 3e5b98b..05b66ac 100644
++--- a/src/freedreno/isa/ir3-cat4.xml
+++++ b/src/freedreno/isa/ir3-cat4.xml
++@@ -36,8 +36,10 @@ SOFTWARE.
++ 		<param name="SRC_R"/>
++ 		<param name="FULL"/>
++ 		<param name="SRC1_BNOT" as="MOD_IS_BNOT"/>
+++		<param name="SRC1_HI" as="MOD_IS_HI"/>
++ 	</field>
++ 	<derived name="SRC1_BNOT" expr="#false" type="bool"/>
+++	<derived name="SRC1_HI" expr="#false" type="bool"/>
++ 	<pattern low="16" high="31">xxxxxxxxxxxxxxxx</pattern>
++ 	<field name="DST" low="32" high="39" type="#reg-gpr"/>
++ 	<field name="REPEAT" low="40" high="41" type="#rptN"/>
++diff --git a/src/freedreno/isa/ir3-common.xml b/src/freedreno/isa/ir3-common.xml
++index 659cb69..9270724 100644
++--- a/src/freedreno/isa/ir3-common.xml
+++++ b/src/freedreno/isa/ir3-common.xml
++@@ -133,8 +133,12 @@ SOFTWARE.
++ 	<derived name="NOT" type="bool" display="(not)">
++ 		<expr>{MOD_IS_BNOT} &amp;&amp; ({ABSNEG} &amp; 1)</expr>
++ 	</derived>
+++	<derived name="HI" type="#hilo">
+++		<doc>Selects the low or high 16b of a 32b src, for instructions that take a 16b half</doc>
+++		<expr>{MOD_IS_HI} ? ({ABSNEG} &amp; 1) : 2</expr>
+++	</derived>
++ 	<derived name="MODS" type="#absneg">
++-		<expr>{MOD_IS_BNOT} ? {ABSNEG} &amp; 2 : {ABSNEG}</expr>
+++		<expr>({MOD_IS_BNOT} || {MOD_IS_HI}) ? {ABSNEG} &amp; 2 : {ABSNEG}</expr>
++ 	</derived>
++ 	<encode type="struct ir3_register *" case-prefix="REG_">
++ 		<map name="ABSNEG">extract_ABSNEG(src)</map>
++@@ -145,11 +149,11 @@ SOFTWARE.
++ <bitset name="#mulitsrc-immed" extends="#multisrc">
++ 	<override expr="#multisrc-half">
++ 		<display>
++-			{MODS}{NOT}{SRC_R}h({IMMED})
+++			{MODS}{NOT}{HI}{SRC_R}h({IMMED})
++ 		</display>
++ 	</override>
++ 	<display>
++-		{MODS}{NOT}{SRC_R}{IMMED}
+++		{MODS}{NOT}{HI}{SRC_R}{IMMED}
++ 	</display>
++ 	<field name="IMMED" low="0"  high="10" type="int"/>
++ 	<pattern low="11" high="13">100</pattern>
++@@ -187,14 +191,14 @@ SOFTWARE.
++ 
++ <bitset name="#multisrc-immed-flut-full" extends="#mulitsrc-immed-flut">
++ 	<display>
++-		{MODS}{NOT}{SRC_R}{IMMED}
+++		{MODS}{NOT}{HI}{SRC_R}{IMMED}
++ 	</display>
++ 	<pattern pos="10">0</pattern>
++ </bitset>
++ 
++ <bitset name="#multisrc-immed-flut-half" extends="#mulitsrc-immed-flut">
++ 	<display>
++-		{MODS}{NOT}{SRC_R}h{IMMED}
+++		{MODS}{NOT}{HI}{SRC_R}h{IMMED}
++ 	</display>
++ 	<pattern pos="10">1</pattern>
++ </bitset>
++@@ -205,7 +209,7 @@ SOFTWARE.
++ 
++ <bitset name="#multisrc-gpr" extends="#multisrc">
++ 	<display>
++-		{LAST}{MODS}{NOT}{SRC_R}{HALF}{SRC}
+++		{LAST}{MODS}{NOT}{HI}{SRC_R}{HALF}{SRC}
++ 	</display>
++ 	<derived name="HALF" expr="#multisrc-half" type="bool" display="h"/>
++ 	<field name="SRC" low="0" high="7" type="#reg-gpr"/>
++@@ -220,7 +224,7 @@ SOFTWARE.
++ 
++ <bitset name="#multisrc-const" extends="#multisrc">
++ 	<display>
++-		{MODS}{NOT}{SRC_R}{HALF}{SRC}
+++		{MODS}{NOT}{HI}{SRC_R}{HALF}{SRC}
++ 	</display>
++ 	<derived name="HALF" expr="#multisrc-half" type="bool" display="h"/>
++ 	<field name="SRC" low="0" high="10" type="#reg-const"/>
++@@ -235,7 +239,7 @@ SOFTWARE.
++ 
++ <bitset name="#multisrc-relative-gpr" extends="#multisrc-relative">
++ 	<display>
++-		{MODS}{NOT}{SRC_R}{HALF}{SRC}
+++		{MODS}{NOT}{HI}{SRC_R}{HALF}{SRC}
++ 	</display>
++ 	<derived name="HALF" expr="#multisrc-half" type="bool" display="h"/>
++ 	<field name="SRC" low="0" high="9" type="#reg-relative-gpr"/>
++@@ -244,7 +248,7 @@ SOFTWARE.
++ 
++ <bitset name="#multisrc-relative-const" extends="#multisrc-relative">
++ 	<display>
++-		{MODS}{NOT}{SRC_R}{HALF}{SRC}
+++		{MODS}{NOT}{HI}{SRC_R}{HALF}{SRC}
++ 	</display>
++ 	<derived name="HALF" expr="#multisrc-half" type="bool" display="h"/>
++ 	<field name="SRC" low="0" high="9" type="#reg-relative-const"/>
++@@ -349,6 +353,8 @@ SOFTWARE.
++ <enum name="#hilo">
++ 	<value val="0" display="(low)"/>
++ 	<value val="1" display="(high)"/>
+++	<!-- For #multisrc srcs of instructions without a half select -->
+++	<value val="2" display=""/>
++ </enum>
++ 
++ <enum name="#flut">
+diff --git a/rust/metal-plan/src/lib.rs b/rust/metal-plan/src/lib.rs
+index 3fbef40..0d5e2ee 100644
+--- a/rust/metal-plan/src/lib.rs
++++ b/rust/metal-plan/src/lib.rs
+@@ -456,7 +456,7 @@ mod tests {
+         // PipelineCacheKey rejects missing linked functions (Contract 7)
+         let mut key = PipelineCacheKeyInput {
+             chip_id: ADRENO740_CHIP_ID,
+-            compiler_rev: "mesa-1b7dfc3d56f4".into(),
++            compiler_rev: "mesa-1b7dfc3d56f4+47224".into(),
+             shader_abi: 1,
+             shader_content_hash: [1u8; 32],
+             function_constants_hash: [2u8; 32],
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 5b71029..ed407d5 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -10511,7 +10511,7 @@ mod tests {
+         assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+ 
+         // 10-dimension PipelineCacheKey FFI + Contract 7 missing linked function rejection
+-        let rev = b"air-to-nir-mesa-1b7dfc3d\0";
++        let rev = b"air-to-nir-mesa-1b7dfc3d+47224\0";
+         let sh = [0x11u8; 32];
+         let fc = [0x22u8; 32];
+         let rl = [0x33u8; 32];
+diff --git a/tools/verify_mesa_pin.py b/tools/verify_mesa_pin.py
+index 20d21db..42d82d1 100755
+--- a/tools/verify_mesa_pin.py
++++ b/tools/verify_mesa_pin.py
+@@ -13,6 +13,10 @@ MESA_REPO = "https://gitlab.freedesktop.org/mesa/mesa"
+ MESA_COMMIT = "1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49"
+ MESA_TREE = "b7eb8787f9d499670539a56cf22f57748a579eae"
+ 
++# Carried Mesa patches on top of the pin (see manifests/mesa_pin.json carried_mesa_patches).
++# Kept here only so --write-manifest retains the list; verify reads the manifest file.
++CARRIED_MESA_PATCHES = json.loads(Path(__file__).resolve().parents[1].joinpath("manifests/mesa_pin.json").read_text()).get("carried_mesa_patches", []) if Path(__file__).resolve().parents[1].joinpath("manifests/mesa_pin.json").is_file() else []
++
+ GEN_SPECS = [
+     ("adreno/a6xx.xml", "c-defines", "a6xx.xml.h"),
+     ("adreno/a6xx.xml", "c-pack-structs", "a6xx-pack.xml.h"),
+@@ -98,6 +102,7 @@ def main() -> int:
+         "mesa_tree": MESA_TREE,
+         "provenance": "Clean upstream src/freedreno/registers + src/freedreno/common/freedreno_pm4.h from mesa/mesa main 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49",
+         "all_headers_bit_exact_reproduced": len(mismatches) == 0,
++        "carried_mesa_patches": CARRIED_MESA_PATCHES,
+         "generated_headers": repro_results,
+         "source_files": extra_files,
+     }
+-- 
+2.43.0
+

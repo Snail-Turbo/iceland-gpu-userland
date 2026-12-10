@@ -1,0 +1,844 @@
+From 8531c7e680413661d19090f7f51a58aecb6c522b Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 14:44:17 +0200
+Subject: [PATCH 7/8] pm4/rust: gen8 pass profiler from PR #71 ff59e20 behind
+ NATIVE_METAL_PROFILE_PASSES (rank 7)
+
+Port the PR #71 (MIT) per-pass CP_ALWAYS_ON_COUNTER profiler emitter hooks (batch/GMEM/sysmem/compute entries, barrier + draw counts, fs_stats packing) and NmPm4PassProfileEntry arm/take C ABI to the templated emitter. Hooks are no-ops when disarmed; the FFI arms only the A8XX instance on gen8 when NATIVE_METAL_PROFILE_PASSES=1 (default off) with a lazily allocated 16 KiB timestamp BO cached on the device, takes entries after emit, waits the fence and logs per-kind timings. The A7XX instance symbols exist but are never armed, so A7XX streams are unchanged (hosttest .rd byte-identical both chips, 113 PASS incl. new prof-on/off stream-decode modes). PVRTC1 SW decode from the same PR is not ported: it is a large .mm-only decoder with no host-verifiable test in this lane (blocked piece, see STATUS).
+---
+ cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h |  27 +++
+ cpp/pm4-a740/src/emitter.cpp                  | 225 ++++++++++++++++++
+ cpp/pm4-a8xx/include/pm4_a8xx/a8xx_instance.h |   2 +
+ cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h |   4 +
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   | 104 +++++++-
+ rust/native-metal-v2-ffi/src/lib.rs           | 209 +++++++++++++++-
+ 6 files changed, 567 insertions(+), 4 deletions(-)
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+index a41836c..0738bc7 100644
+--- a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
++++ b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+@@ -187,6 +187,33 @@ void nm_pm4_a740_get_pass_emit_stats(NmPm4PassEmitStats *out_stats);
+ uint64_t nm_pm4_a740_get_msaa_gmem_emitted(void);
+ void nm_pm4_a740_reset_pass_emit_stats(void);
+ 
++/* Optional per-pass hardware CP_ALWAYS_ON_COUNTER profiler (zero overhead when unarmed).
++ * Ported from UniXNU/NativeMetal PR #71 ff59e20 (MIT): arm before an emit on a thread, then
++ * take() after it on the same thread. Timestamps land in the armed BO (8 bytes/slot, slot i
++ * at BO+i*8); entries carry the slot pair plus pass shape. The FFI arms only the A8XX
++ * instance on gen8 when NATIVE_METAL_PROFILE_PASSES is set (default off); the A7XX instance
++ * symbols exist but are never armed by the FFI, so A7XX streams are unchanged. */
++typedef struct NmPm4PassProfileEntry {
++    uint32_t kind;        /* 1=RP_GMEM, 2=RP_SYSMEM, 3=COMPUTE */
++    uint32_t width;
++    uint32_t height;
++    uint16_t draws;
++    uint16_t mrt;
++    uint16_t tiles;
++    uint16_t flags;       /* bit0=vsc, bit1=lrz, bit2=has_ds, bit3=c0_ubwc, bit4=c0_tiled, bit5=ds_ubwc, bit6=ds_load, bit7=ds_store, bit8=c0_load, bit9=c0_store, bit10=sys_fb_raster, bit11=sys_any_barrier, bit12=raster_order_feedback */
++    uint16_t c0_fmt;
++    uint16_t ds_fmt;
++    uint32_t ts_start_slot;
++    uint32_t ts_end_slot;
++    uint32_t barriers_before;
++    uint32_t fs_stats;    /* bits0..5=max_full_regs, 6..11=max_half_regs, 12=spill, 13=w64, 14=late_z, 15=kill, 16=prefetch, 17..24=max_instrlen, 25=fb_fetch */
++} NmPm4PassProfileEntry;
++
++void nm_pm4_a740_profile_arm(uint64_t ts_bo_va, uint32_t max_slots);
++uint32_t nm_pm4_a740_profile_take(NmPm4PassProfileEntry *out_entries, uint32_t max_entries,
++                                  uint32_t *out_total_slots, uint32_t *out_batch_start_slot,
++                                  uint32_t *out_batch_end_slot);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 9916c8b..4ad3b29 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -31,6 +31,74 @@ thread_local bool g_pm4_has_rp = false;
+ } // namespace
+ 
+ namespace nm::pm4 {
++
++// iceland NM-P1 (rank 7): per-pass CP_ALWAYS_ON_COUNTER profiler state, ported from
++// UniXNU/NativeMetal PR #71 ff59e20 (MIT). Armed only by explicit profile_arm() (the FFI
++// arms the A8XX instance on gen8 under NATIVE_METAL_PROFILE_PASSES); when disarmed every
++// hook below is a no-op and the stream is unchanged. Thread-local like the rest of emit.
++struct PassProfileState {
++    bool armed = false;
++    uint64_t ts_bo_va = 0ULL;
++    uint32_t max_slots = 0u;
++    uint32_t next_slot = 0u;
++    uint32_t batch_start_slot = UINT32_MAX;
++    uint32_t batch_end_slot = UINT32_MAX;
++    uint32_t cur_barriers = 0u;
++    int32_t open_sysmem_idx = -1;
++    std::vector<NmPm4PassProfileEntry> entries;
++};
++
++thread_local PassProfileState t_prof;
++
++inline NmEmitStatus emit_prof_ts(IbWriter &writer, uint32_t &slot_out) {
++    slot_out = UINT32_MAX;
++    if (!t_prof.armed || t_prof.ts_bo_va == 0ULL || t_prof.next_slot >= t_prof.max_slots) {
++        return NM_EMIT_OK;
++    }
++    const uint32_t slot = t_prof.next_slot++;
++    const uint64_t dst_va = t_prof.ts_bo_va + static_cast<uint64_t>(slot) * 8ULL;
++    NmEmitStatus st = writer.ensure_budget(6u, 0u, 0u, 0u);
++    if (st != NM_EMIT_OK) return st;
++    st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++    if (st != NM_EMIT_OK) return st;
++    // CP_ALWAYS_ON_COUNTER moved on gen8 (0x0980 up to A7XX, 0x08e7 on A8XX), as in
++    // NM_CMD_WRITE_TIMESTAMP below.
++    const auto r2m0 = CP_REG_TO_MEM_0(
++        .reg = kPm4Gen8 ? REG_A8XX_CP_ALWAYS_ON_COUNTER : REG_A6XX_CP_ALWAYS_ON_COUNTER,
++        .cnt = 2,
++        .is_64b = true,
++    );
++    const uint32_t pkt[3] = {
++        static_cast<uint32_t>(r2m0.value),
++        static_cast<uint32_t>(dst_va & 0xFFFFFFFFu),
++        static_cast<uint32_t>((dst_va >> 32) & 0xFFFFFFFFu),
++    };
++    st = writer.emit_pkt7(CP_REG_TO_MEM, pkt, 3);
++    if (st != NM_EMIT_OK) return st;
++    slot_out = slot;
++    return NM_EMIT_OK;
++}
++
++inline uint16_t pack_rp_prof_flags(const NmRenderPassBeginPayload &rp, bool vsc, bool lrz) {
++    uint16_t f = 0u;
++    if (vsc) f |= (1u << 0);
++    if (lrz) f |= (1u << 1);
++    if (rp.has_depth_stencil) {
++        f |= (1u << 2);
++        if (rp.depth_stencil.layout == NM_LAYOUT_UBWC_4) f |= (1u << 5);
++        if (rp.depth_stencil.load_action == NM_LOAD_ACTION_LOAD) f |= (1u << 6);
++        if (rp.depth_stencil.store_action == NM_STORE_ACTION_STORE) f |= (1u << 7);
++    }
++    if (rp.color_count > 0u) {
++        const auto &c0 = rp.colors[0];
++        if (c0.layout == NM_LAYOUT_UBWC_4) f |= (1u << 3);
++        else if (c0.layout == NM_LAYOUT_TILED_6_3) f |= (1u << 4);
++        if (c0.load_action == NM_LOAD_ACTION_LOAD) f |= (1u << 8);
++        if (c0.store_action == NM_STORE_ACTION_STORE) f |= (1u << 9);
++    }
++    return f;
++}
++
+ namespace {
+ 
+ // Order-preserving set of BO tokens (matched on id and generation) used to size whole passes
+@@ -1053,6 +1121,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         bool last_vi_valid = false;
+         uint32_t last_vi_off = 0u;
+         uint32_t last_vi_len = 0u;
++        uint32_t prof_fs_stats = 0u;  // NM-P1 rank 7 profiler (PR #71 fs_stats packing)
+         uint32_t vs_sideband_cnt = 0u;  // gen8 PC_VS_INPUT_CNTL of the bound pipeline
+         bool last_bl_valid[8]{};
+         uint64_t last_bl_va[8]{};
+@@ -1483,6 +1552,31 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     valid_r(pipe_d_reg) || valid_r(pipe_m_reg) || valid_r(pipe_s_reg);
+                 pstate.pipe_has_a2c_or_sample_shading = pipe_has_a2c_or_ss;
+                 pstate.pipe_base_late_z = pipe_base_lz;
++                if (t_prof.armed && !pstate.binning_only) {
++                    const uint32_t f_reg = std::min<uint32_t>(rp_pl.fs_full_regs, 63u);
++                    const uint32_t h_reg = std::min<uint32_t>(rp_pl.fs_half_regs, 63u);
++                    const uint32_t ilen = std::min<uint32_t>(rp_pl.fs_instrlen, 255u);
++                    const uint32_t old_f = pstate.prof_fs_stats & 0x3Fu;
++                    const uint32_t old_h = (pstate.prof_fs_stats >> 6u) & 0x3Fu;
++                    const uint32_t old_i = (pstate.prof_fs_stats >> 17u) & 0xFFu;
++                    uint32_t fl = pstate.prof_fs_stats & ~((0x3Fu) | (0x3Fu << 6u) | (0xFFu << 17u));
++                    if (ext2_ptr && ext2_ptr->fs_pvtmem_size_per_item > 0u) fl |= (1u << 12u);
++                    const bool is_w128 = link_ext_ptr
++                        ? ((rp_pl.fs_flags & (1u << 1u)) != 0u)
++                        : ((rp_pl.fs_flags & (1u << 1u)) != 0u || rp_pl.fs_full_regs <= 12u);
++                    if (!is_w128) fl |= (1u << 13u);
++                    const bool is_kill =
++                        (link_ext_ptr && (link_ext_ptr->flags & NM_LINK_FLAG_FS_HAS_KILL) != 0u) ||
++                        valid_r(pipe_m_reg);
++                    if (pipe_base_lz || is_kill || (ext2_ptr && (ext2_ptr->ext2_flags & NM_EXT2_FLAG_ALPHA_TO_COVERAGE) != 0u)) {
++                        fl |= (1u << 14u);
++                    }
++                    if (is_kill) fl |= (1u << 15u);
++                    if (reads_fb) fl |= (1u << 25u);
++                    pstate.prof_fs_stats = fl | std::max(old_f, f_reg) |
++                                           (std::max(old_h, h_reg) << 6u) |
++                                           (std::max(old_i, ilen) << 17u);
++                }
+                 if (pstate.oq_slot_idx >= 0 && pipe_has_a2c_or_ss && !pipe_base_lz) {
+                     rs = dst_writer.emit_reg32(A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = A6XX_LATE_Z));
+                     if (rs != NM_EMIT_OK) return rs;
+@@ -1907,6 +2001,9 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
+                 rs = emit_fs_prefetch_state(dst_writer, pf);
++                if (rs == NM_EMIT_OK && t_prof.armed && pf.count > 0u) {
++                    pstate.prof_fs_stats |= (1u << 16u);
++                }
+                 if (rs == NM_EMIT_OK) {
+                     pstate.last_pf_valid = true;
+                     pstate.last_pf_off = c.payload_offset;
+@@ -2166,6 +2263,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         return (v && v[0]) ? atoi(v) : -1;
+     }();
+ 
++    struct ProfDisarmGuard {
++        ~ProfDisarmGuard() { t_prof.armed = false; }
++    } prof_disarm_guard;
++    if (t_prof.armed) {
++        st = emit_prof_ts(writer, t_prof.batch_start_slot);
++        if (st != NM_EMIT_OK) return st;
++    }
++
+     for (uint32_t ci = 0; ci < hdr.command_count; ++ci) {
+         const auto &cmd = commands[ci];
+         g_pm4_last_ci = ci;
+@@ -4367,6 +4472,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             }
+ 
+                             const bool gmem_has_oq = !cur_pass_oq.slots.empty();
++                            uint32_t prof_gmem_start = UINT32_MAX;
++                            if (t_prof.armed) {
++                                st = emit_prof_ts(writer, prof_gmem_start);
++                                if (st != NM_EMIT_OK) return st;
++                            }
+                             // Hardware VSC Binning Pass: run VS-only binning IB2 (zero CP_LOAD_STATE6_FRAG)
+                             // once in BINNING_PASS mode to populate per-tile visibility streams in vsc_bo!
+                             // Skip HW-VSC when occlusion queries are active so ZPASS_DONE never runs in BINNING_PASS.
+@@ -4475,6 +4585,27 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             }
+                             st = writer.end_pass(pass_id);
+                             if (st != NM_EMIT_OK) return st;
++                            if (t_prof.armed && prof_gmem_start != UINT32_MAX && t_prof.entries.size() < 512u) {
++                                uint32_t prof_gmem_end = UINT32_MAX;
++                                st = emit_prof_ts(writer, prof_gmem_end);
++                                if (st != NM_EMIT_OK) return st;
++                                NmPm4PassProfileEntry pe{};
++                                pe.kind = 1u;
++                                pe.width = rp.render_width;
++                                pe.height = rp.render_height;
++                                pe.draws = static_cast<uint16_t>(std::min<uint32_t>(pass_draw_count, 65535u));
++                                pe.mrt = static_cast<uint16_t>(rp.color_count);
++                                pe.tiles = static_cast<uint16_t>(std::min<uint32_t>(gmem_active_tiles, 65535u));
++                                pe.flags = pack_rp_prof_flags(rp, run_hw_vsc, gmem_pstate.lrz.active);
++                                pe.c0_fmt = rp.color_count > 0u ? rp.colors[0].pixel_format : 0u;
++                                pe.ds_fmt = rp.has_depth_stencil ? rp.depth_stencil.pixel_format : 0u;
++                                pe.ts_start_slot = prof_gmem_start;
++                                pe.ts_end_slot = prof_gmem_end;
++                                pe.barriers_before = t_prof.cur_barriers;
++                                pe.fs_stats = gmem_pstate.prof_fs_stats;
++                                t_prof.cur_barriers = 0u;
++                                t_prof.entries.push_back(pe);
++                            }
+                             batch_gmem_emitted += 1ULL;
+                             if (rp.sample_count > 1u) {
+                                 batch_msaa_gmem_emitted += 1ULL;
+@@ -4709,6 +4840,29 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                                            sys_fb_raster_order, sep_stencil_ptr,
+                                                            sys_clear_render_area);
+                     if (st != NM_EMIT_OK) return st;
++                    if (t_prof.armed && t_prof.entries.size() < 512u) {
++                        uint32_t prof_sys_start = UINT32_MAX;
++                        st = emit_prof_ts(writer, prof_sys_start);
++                        if (st != NM_EMIT_OK) return st;
++                        NmPm4PassProfileEntry pe{};
++                        pe.kind = 2u;
++                        pe.width = rp.render_width;
++                        pe.height = rp.render_height;
++                        pe.draws = 0u;
++                        pe.mrt = static_cast<uint16_t>(rp.color_count);
++                        pe.tiles = 0u;
++                        pe.flags = pack_rp_prof_flags(rp, false, false);
++                        if (sys_fb_raster_order) pe.flags |= (1u << 10);
++                        if (sys_has_any_barrier) pe.flags |= (1u << 11);
++                        if (raster_order_feedback) pe.flags |= (1u << 12);
++                        pe.c0_fmt = rp.color_count > 0u ? rp.colors[0].pixel_format : 0u;
++                        pe.ds_fmt = rp.has_depth_stencil ? rp.depth_stencil.pixel_format : 0u;
++                        pe.ts_start_slot = prof_sys_start;
++                        pe.ts_end_slot = UINT32_MAX;
++                        pe.barriers_before = t_prof.cur_barriers;
++                        t_prof.open_sysmem_idx = static_cast<int32_t>(t_prof.entries.size());
++                        t_prof.entries.push_back(pe);
++                    }
+                     if (!cur_pass_oq.slots.empty()) {
+                         st = emit_oq_init(writer, limits.oq_scratch_va,
+                                           static_cast<uint32_t>(cur_pass_oq.slots.size()), true);
+@@ -4983,6 +5137,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 }
+                 st = writer.end_pass(pass_id);
+                 if (st != NM_EMIT_OK) return st;
++                if (t_prof.armed && t_prof.open_sysmem_idx >= 0 &&
++                    static_cast<size_t>(t_prof.open_sysmem_idx) < t_prof.entries.size()) {
++                    auto &pe = t_prof.entries[static_cast<size_t>(t_prof.open_sysmem_idx)];
++                    if (cur_pass_state.lrz.active) pe.flags |= (1u << 1);
++                    pe.fs_stats = cur_pass_state.prof_fs_stats;
++                    st = emit_prof_ts(writer, pe.ts_end_slot);
++                    if (st != NM_EMIT_OK) return st;
++                    t_prof.open_sysmem_idx = -1;
++                }
+                 cur_pass_oq = PassOqState{};
+                 cur_pass_state = PassInnerState{};
+                 break;
+@@ -5003,6 +5166,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             case NM_CMD_DRAW_INDEXED_PRIMITIVES:
+             case NM_CMD_DRAW_PRIMITIVES_INDIRECT:
+             case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT: {
++                if (t_prof.armed && t_prof.open_sysmem_idx >= 0 &&
++                    static_cast<size_t>(t_prof.open_sysmem_idx) < t_prof.entries.size() &&
++                    (cmd.opcode == NM_CMD_DRAW_PRIMITIVES ||
++                     cmd.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
++                     cmd.opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
++                     cmd.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT)) {
++                    auto &d = t_prof.entries[static_cast<size_t>(t_prof.open_sysmem_idx)].draws;
++                    if (d < 65535u) d++;
++                }
+                 st = emit_render_pass_inner_cmd(writer, ci, false, cur_pass_state);
+                 if (st != NM_EMIT_OK) return st;
+                 break;
+@@ -5271,9 +5443,29 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     (env_cs_dispatch_skip >= 0 && static_cast<int32_t>(my_cs_idx) == env_cs_dispatch_skip)) {
+                     break;
+                 }
++                uint32_t prof_cs_start = UINT32_MAX;
++                if (t_prof.armed && t_prof.entries.size() < 512u) {
++                    st = emit_prof_ts(writer, prof_cs_start);
++                    if (st != NM_EMIT_OK) return st;
++                }
+                 const uint32_t exec_cs[4] = {0, gx, gy, gz};
+                 st = writer.emit_pkt7(CP_EXEC_CS, exec_cs, 4);
+                 if (st != NM_EMIT_OK) return st;
++                if (t_prof.armed && prof_cs_start != UINT32_MAX && t_prof.entries.size() < 512u) {
++                    uint32_t prof_cs_end = UINT32_MAX;
++                    st = emit_prof_ts(writer, prof_cs_end);
++                    if (st != NM_EMIT_OK) return st;
++                    NmPm4PassProfileEntry pe{};
++                    pe.kind = 3u;
++                    pe.width = gx;
++                    pe.height = gy;
++                    pe.draws = static_cast<uint16_t>(std::min<uint32_t>(gz, 65535u));
++                    pe.ts_start_slot = prof_cs_start;
++                    pe.ts_end_slot = prof_cs_end;
++                    pe.barriers_before = t_prof.cur_barriers;
++                    t_prof.cur_barriers = 0u;
++                    t_prof.entries.push_back(pe);
++                }
+                 if (cs_cmd_touches_ubwc(ci)) {
+                     writer.mark_dirty(IbWriter::NM_DIRTY_IMAGE_WRITE);
+                 }
+@@ -7148,6 +7340,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             }
+ 
+             case NM_CMD_BARRIER: {
++                if (t_prof.armed) t_prof.cur_barriers++;
+                 const bool flush = (cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_FLUSH) != 0;
+                 const bool inv = (cmd.flags & NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE) != 0;
+                 const uint32_t src_stages = static_cast<uint32_t>(cmd.inline_args[0] & 0xFFFFFFFFu);
+@@ -7368,6 +7561,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+ 
+     st = ensure_sysmem_ccu_mode();
+     if (st != NM_EMIT_OK) return st;
++    if (t_prof.armed) {
++        st = emit_prof_ts(writer, t_prof.batch_end_slot);
++        if (st != NM_EMIT_OK) return st;
++    }
+     st = writer.finish(out);
+     if (st == NM_EMIT_OK) {
+         if (batch_gmem_emitted > 0ULL) {
+@@ -7931,6 +8128,34 @@ uint64_t nm_pm4_a740_get_msaa_gmem_emitted(void) {
+     return nm::pm4::g_pm4_msaa_gmem_emitted.load(std::memory_order_relaxed);
+ }
+ 
++void nm_pm4_a740_profile_arm(uint64_t ts_bo_va, uint32_t max_slots) {
++    nm::pm4::t_prof.armed = (ts_bo_va != 0ULL && max_slots >= 4u);
++    nm::pm4::t_prof.ts_bo_va = ts_bo_va;
++    nm::pm4::t_prof.max_slots = max_slots;
++    nm::pm4::t_prof.next_slot = 0u;
++    nm::pm4::t_prof.batch_start_slot = UINT32_MAX;
++    nm::pm4::t_prof.batch_end_slot = UINT32_MAX;
++    nm::pm4::t_prof.cur_barriers = 0u;
++    nm::pm4::t_prof.open_sysmem_idx = -1;
++    nm::pm4::t_prof.entries.clear();
++}
++
++uint32_t nm_pm4_a740_profile_take(NmPm4PassProfileEntry *out_entries, uint32_t max_entries,
++                                  uint32_t *out_total_slots, uint32_t *out_batch_start_slot,
++                                  uint32_t *out_batch_end_slot) {
++    nm::pm4::t_prof.armed = false;
++    if (out_total_slots) *out_total_slots = nm::pm4::t_prof.next_slot;
++    if (out_batch_start_slot) *out_batch_start_slot = nm::pm4::t_prof.batch_start_slot;
++    if (out_batch_end_slot) *out_batch_end_slot = nm::pm4::t_prof.batch_end_slot;
++    const uint32_t n = static_cast<uint32_t>(nm::pm4::t_prof.entries.size());
++    const uint32_t copy_n = (out_entries && max_entries > 0u) ? std::min<uint32_t>(n, max_entries) : 0u;
++    if (copy_n > 0u) {
++        std::memcpy(out_entries, nm::pm4::t_prof.entries.data(), copy_n * sizeof(NmPm4PassProfileEntry));
++    }
++    nm::pm4::t_prof.entries.clear();
++    return copy_n;
++}
++
+ void nm_pm4_a740_reset_pass_emit_stats(void) {
+     nm::pm4::g_pm4_gmem_emitted.store(0ULL, std::memory_order_relaxed);
+     nm::pm4::g_pm4_sysmem_emitted.store(0ULL, std::memory_order_relaxed);
+diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/a8xx_instance.h b/cpp/pm4-a8xx/include/pm4_a8xx/a8xx_instance.h
+index 270998b..896ab28 100644
+--- a/cpp/pm4-a8xx/include/pm4_a8xx/a8xx_instance.h
++++ b/cpp/pm4-a8xx/include/pm4_a8xx/a8xx_instance.h
+@@ -25,6 +25,8 @@
+ #define nm_pm4_a740_get_pass_emit_stats      nm_pm4_a8xx_get_pass_emit_stats
+ #define nm_pm4_a740_get_msaa_gmem_emitted    nm_pm4_a8xx_get_msaa_gmem_emitted
+ #define nm_pm4_a740_reset_pass_emit_stats    nm_pm4_a8xx_reset_pass_emit_stats
++#define nm_pm4_a740_profile_arm              nm_pm4_a8xx_profile_arm
++#define nm_pm4_a740_profile_take             nm_pm4_a8xx_profile_take
+ #define nm_pm4_a740_result_free              nm_pm4_a8xx_result_free
+ #define nm_pm4_a740_write_rd                 nm_pm4_a8xx_write_rd
+ #define nm_a740_gmem_blit_can_resolve        nm_a8xx_gmem_blit_can_resolve
+diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+index 1b748c7..7fc890f 100644
+--- a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
++++ b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+@@ -99,6 +99,10 @@ typedef struct NmPm4A840SysmemFirstStats {
+ } NmPm4A840SysmemFirstStats;
+ void nm_pm4_a8xx_get_a840_sysmem_first(NmPm4A840SysmemFirstStats *out_stats);
+ void nm_pm4_a8xx_reset_pass_emit_stats(void);
++void nm_pm4_a8xx_profile_arm(uint64_t ts_bo_va, uint32_t max_slots);
++uint32_t nm_pm4_a8xx_profile_take(NmPm4PassProfileEntry *out_entries, uint32_t max_entries,
++                                  uint32_t *out_total_slots, uint32_t *out_batch_start_slot,
++                                  uint32_t *out_batch_end_slot);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index 1dd88fc..4053e81 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -2057,6 +2057,91 @@ void test_ubwc_mip(bool enabled) {
+     }
+ }
+ 
++
++// iceland NM-P1 (rank 7): PR #71 ff59e20 pass profiler (gen8, opt-in). Modes: prof-on (caller
++// arms the A8XX instance explicitly here; FFI env is the device path), prof-off (never armed:
++// take() returns nothing and no CP_REG_TO_MEM timestamp writes appear). The A7XX instance is
++// never armed by the FFI, so its stream contains no profiler writes in either mode.
++void test_profiler(bool prof_on) {
++    constexpr uint32_t kA840 = 0x44050a31u, kA740 = 0x43050a01u;
++    constexpr uint64_t kTsVa = 0x0000000112000000ULL;
++    struct ProfCase {
++        const char *name;
++        Pass pass;
++        uint32_t want_kind;
++        bool scissored;
++    };
++    const ProfCase cases[] = {
++        {"A840 sysmem small", {NM_RENDER_MODE_GMEM, 256, 256, 1, NM_LOAD_ACTION_LOAD}, 2u, false},
++        // Scissored passes keep GMEM under the sysmem-first rules (ModeCase table).
++        {"A840 GMEM big", {NM_RENDER_MODE_GMEM, 3392, 2400, 9, NM_LOAD_ACTION_LOAD}, 1u, true},
++    };
++    for (const ProfCase &k : cases) {
++        const std::vector<uint8_t> batch = make_batch(k.pass, k.scissored);
++        std::vector<uint32_t> words;
++        if (prof_on) {
++            nm_pm4_a8xx_profile_arm(kTsVa, 2048);
++        }
++        const NmEmitStatus st = emit(kA840, true, batch, &words);
++        CHECK(st == NM_EMIT_OK, "profiler %s %s: emit rc=%d [%s]", prof_on ? "on" : "off", k.name,
++              (int)st, nm_pm4_a8xx_last_error_detail());
++        NmPm4PassProfileEntry entries[64]{};
++        uint32_t total_slots = 0xFFFFFFFFu, b_start = 0xFFFFFFFFu, b_end = 0xFFFFFFFFu;
++        const uint32_t n = nm_pm4_a8xx_profile_take(entries, 64, &total_slots, &b_start, &b_end);
++        // CP_REG_TO_MEM timestamp writes to the armed BO, in slot order.
++        std::vector<uint64_t> ts_dsts;
++        for (size_t i = 0; i < words.size();) {
++            const uint32_t w = words[i];
++            if ((w >> 28) == 7u) {
++                const uint32_t count = w & 0x7FFFu;
++                const uint32_t opcode = (w >> 16) & 0x7Fu;
++                if (opcode == CP_REG_TO_MEM && count == 3u && i + 3u < words.size()) {
++                    ts_dsts.push_back(words[i + 2u] | (static_cast<uint64_t>(words[i + 3u]) << 32));
++                }
++                i += 1u + count;
++            } else if ((w >> 28) == 4u) {
++                i += 1u + (w & 0x7Fu);
++            } else {
++                ++i;
++            }
++        }
++        if (!prof_on) {
++            CHECK(n == 0 && total_slots == 0, "profiler off %s: take n=%u slots=%u", k.name, n, total_slots);
++            CHECK(ts_dsts.empty(), "profiler off %s: %zu timestamp writes in stream", k.name, ts_dsts.size());
++            continue;
++        }
++        CHECK(n >= 1, "profiler on %s: %u entries", k.name, n);
++        CHECK(b_start == 0 && b_end == total_slots - 1 && total_slots >= 3,
++              "profiler on %s: batch slots start=%u end=%u total=%u", k.name, b_start, b_end, total_slots);
++        CHECK(ts_dsts.size() == total_slots, "profiler on %s: %zu stream timestamps vs %u slots", k.name,
++              ts_dsts.size(), total_slots);
++        for (size_t i = 0; i < ts_dsts.size(); ++i) {
++            CHECK(ts_dsts[i] == kTsVa + 8ull * i, "profiler on %s: slot %zu dst=0x%llx", k.name, i,
++                  (unsigned long long)ts_dsts[i]);
++        }
++        bool saw_kind = false;
++        for (uint32_t i = 0; i < n; ++i) {
++            if (entries[i].kind == k.want_kind) {
++                saw_kind = true;
++                CHECK(entries[i].ts_start_slot < entries[i].ts_end_slot,
++                      "profiler on %s: kind%u slots %u..%u", k.name, entries[i].kind, entries[i].ts_start_slot,
++                      entries[i].ts_end_slot);
++                CHECK(entries[i].width == k.pass.w && entries[i].height == k.pass.h,
++                      "profiler on %s: entry dims %ux%u", k.name, entries[i].width, entries[i].height);
++            }
++        }
++        CHECK(saw_kind, "profiler on %s: no kind%u entry among %u", k.name, k.want_kind, n);
++        // A740 instance is never armed: same batch emits with no timestamp writes, take is empty.
++        std::vector<uint32_t> w740;
++        const NmEmitStatus st7 = emit(kA740, false, batch, &w740);
++        CHECK(st7 == NM_EMIT_OK, "profiler A740 %s: emit rc=%d", k.name, (int)st7);
++        NmPm4PassProfileEntry e7[4]{};
++        uint32_t s7 = 0xFFFFFFFFu;
++        CHECK(nm_pm4_a740_profile_take(e7, 4, &s7, nullptr, nullptr) == 0 && s7 == 0,
++              "profiler A740 %s: take must be empty", k.name);
++    }
++}
++
+ } // namespace
+ 
+ int main(int argc, char **argv) {
+@@ -2064,14 +2149,14 @@ int main(int argc, char **argv) {
+                                          "fsync-on",  "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm",
+                                          "first-off", "first-2",    "vsc-on",    "vsc-off", "narrow-on", "narrow-off",
+                                          "lrzdir-on", "lrzdir-off", "perfctr-on", "perfctr-off", "dsres-on", "dsres-off",
+-                                         "ubwc-mip-on", "ubwc-mip-off"};
++                                         "ubwc-mip-on", "ubwc-mip-off", "prof-on", "prof-off"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+         std::fprintf(stderr,
+                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+                      "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
+-                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off [batch-dir]\n",
++                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off [batch-dir]\n",
+                      argv[0]);
+         return 2;
+     }
+@@ -2092,6 +2177,21 @@ int main(int argc, char **argv) {
+                     "ones too; fetch passes and the A830 keep GMEM\n");
+         return 0;
+     }
++    // iceland NM-P1: prof-on/prof-off run only the pass-profiler cases (caller arms explicitly
++    // in prof-on; the FFI device path arms under NATIVE_METAL_PROFILE_PASSES=1, default off).
++    const bool prof_on = std::strcmp(argv[1], "prof-on") == 0;
++    const bool prof_off = std::strcmp(argv[1], "prof-off") == 0;
++    if (prof_on || prof_off) {
++        test_profiler(prof_on);
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: pass profiler %s: %s\n", argv[1],
++                    prof_on ? "A840 GMEM/sysmem entries with monotonic CP_ALWAYS_ON_COUNTER slots in stream; A740 unarmed"
++                            : "unarmed: no entries, no timestamp writes, streams unchanged");
++        return 0;
++    }
+     // iceland NM-P1: ubwc-mip-on/ubwc-mip-off run only the mipmapped-UBWC cases (caller sets
+     // NM_A840_UBWC_MIP=0 for ubwc-mip-off; the layout switch is read once per process).
+     const bool ubwc_mip_on = std::strcmp(argv[1], "ubwc-mip-on") == 0;
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index d87a65b..29db246 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -283,6 +283,15 @@ unsafe extern "C" {
+         out_capacity_words: u32,
+         out_word_count: *mut u32,
+     ) -> i32;
++    // NM-P1 (rank 7, PR #71 ff59e20): pass profiler arm/take on the A8XX instance only.
++    fn nm_pm4_a8xx_profile_arm(ts_bo_va: u64, max_slots: u32);
++    fn nm_pm4_a8xx_profile_take(
++        out_entries: *mut NmPm4PassProfileEntry,
++        max_entries: u32,
++        out_total_slots: *mut u32,
++        out_batch_start_slot: *mut u32,
++        out_batch_end_slot: *mut u32,
++    ) -> u32;
+ }
+ 
+ /// NM0: which PM4 emitter instantiation serves a chip, decided by the backend's chip profile
+@@ -580,6 +589,25 @@ fn ex_root_key(tok: NmResourceToken) -> ExRootKey {
+     (tok.id, tok.generation, tok.kind, tok.flags)
+ }
+ 
++/// NM-P1 (rank 7): mirror of `NmPm4PassProfileEntry` (pm4_a740_cabi.h).
++#[repr(C)]
++#[derive(Default, Clone, Copy)]
++struct NmPm4PassProfileEntry {
++    kind: u32,
++    width: u32,
++    height: u32,
++    draws: u16,
++    mrt: u16,
++    tiles: u16,
++    flags: u16,
++    c0_fmt: u16,
++    ds_fmt: u16,
++    ts_start_slot: u32,
++    ts_end_slot: u32,
++    barriers_before: u32,
++    fs_stats: u32,
++}
++
+ struct DeviceInner {
+     backend: XnuAdrenoBackend<ActiveTransport>,
+     registry: ResourceRegistry,
+@@ -625,6 +653,9 @@ struct DeviceInner {
+     /// Active commits that captured `lrz_scratch_bo` VA in Phase 1 before Phase 3 fence push.
+     lrz_commit_pins: u32,
+     pending_lrz_bo_frees: Vec<NmResourceToken>,
++    /// NM-P1 (rank 7): lazily allocated 16 KiB BO for NATIVE_METAL_PROFILE_PASSES=1 hardware
++    /// CP timestamps: `(as_generation, token, gpu_va, cpu_ptr)`. Gen8 only, opt-in.
++    profile_ts_bo: Option<(u64, NmResourceToken, u64, usize)>,
+     /// Lazily allocated persistent 8 MiB zeroed BO for Adreno 740/750 Hardware VSC Binning:
+     /// `(as_generation, token, gpu_va, size_bytes)`.
+     vsc_bo: Option<(u64, NmResourceToken, u64, u32)>,
+@@ -1150,6 +1181,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+             root_dirty_byte_range: metal_plan::FxHashMap::default(),
+             managed_roots_phase3: metal_plan::FxHashSet::default(),
+             lrz_scratch_bo: None,
++            profile_ts_bo: None,
+             lrz_last_used: None,
+             lrz_commit_pins: 0,
+             pending_lrz_bo_frees: Vec::new(),
+@@ -1533,6 +1565,11 @@ pub extern "C" fn nm_v2_device_purge_pools(dev: *mut NmV2Device) -> i32 {
+         g.drain_pending_lrz_bo_frees();
+         g.drain_retired_fence_bo_frees(false);
+         if g.submitted_fences.is_empty() && g.lrz_commit_pins == 0 {
++            if let Some((_, tok, _, _)) = g.profile_ts_bo.take() {
++                if g.backend.free_bo(tok).is_err() {
++                    g.queue_failed_bo_free(tok);
++                }
++            }
+             if let Some((_, tok, _, _)) = g.lrz_scratch_bo.take() {
+                 if g.backend.free_bo(tok).is_err() {
+                     g.queue_failed_bo_free(tok);
+@@ -8173,7 +8210,7 @@ fn batch_commit_impl(
+         // (deferring wire `Vec<u8>` serialization copies to unlocked Phase 2!), return the warm
+         // plan to the pool, drain freed-BO LRZ invalidations, and lazily allocate the LRZ & VSC BOs.
+         let oq_scratch = taken_plan.oq_scratch();
+-        let (as_gen, prepared, wire_buf, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes, border_table_va, border_table_bytes) = {
++        let (as_gen, prepared, wire_buf, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes, border_table_va, border_table_bytes, prof_ts_va, prof_ts_cpu, prof_ts_tok) = {
+             let Ok(mut g) = d.inner.lock() else {
+                 return NM_V2_ERR_FAULT;
+             };
+@@ -8369,11 +8406,73 @@ fn batch_commit_impl(
+                     border_bytes = sz;
+                 }
+             }
++            // NM-P1 (rank 7): pass-profiler timestamp BO (gen8, NATIVE_METAL_PROFILE_PASSES=1,
++            // default off). Simplified from PR #71 ff59e20: arm on every pass-bearing batch
++            // while enabled (no sampling/trigger files); macOS live route only.
++            let mut prof_va = 0u64;
++            let mut prof_cpu = 0usize;
++            let mut prof_tok: Option<NmResourceToken> = None;
++            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++            {
++                static PROF_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++                let prof_on = *PROF_ENABLED.get_or_init(|| {
++                    matches!(std::env::var("NATIVE_METAL_PROFILE_PASSES").as_deref(), Ok(v) if !v.is_empty() && v != "0")
++                });
++                let has_work = (prepared.telemetry.gmem_pass_count
++                    + prepared.telemetry.sysmem_pass_count)
++                    >= 1;
++                if prof_on && has_work && native_metal_schema::is_gen8_adreno_chip(d.chip_id) {
++                    let need_prof_alloc = match g.profile_ts_bo {
++                        Some((saved_gen, tok, va, ptr)) if saved_gen == as_gen && va != 0 && ptr != 0 => {
++                            prof_va = va;
++                            prof_cpu = ptr;
++                            prof_tok = Some(tok);
++                            false
++                        }
++                        _ => true,
++                    };
++                    if need_prof_alloc {
++                        if let Some((_, old_tok, _, _)) = g.profile_ts_bo.take() {
++                            let _ = g.backend.free_bo(old_tok);
++                        }
++                        const PROF_BO_BYTES: u64 = 16 * 1024;
++                        let req = ResourceAllocRequest {
++                            kind: ResourceKind::Buffer as u16,
++                            size_bytes: PROF_BO_BYTES,
++                            align_bytes: 4096,
++                            layout: ImageLayout::Linear as u16,
++                            pixel_format: 0,
++                            width: PROF_BO_BYTES as u32,
++                            height: 1,
++                            stride_bytes: PROF_BO_BYTES as u32,
++                            visibility: NmVisibilityContract {
++                                coherency_mode: CoherencyMode::OwnedCoherent as u32,
++                                cpu_access_mask: 3,
++                                gpu_access_mask: 3,
++                                capability_flags: 0,
++                            },
++                            external_handle: None,
++                        };
++                        if let Ok(desc) = g.backend.allocate_or_import(&req) {
++                            if let Some((ptr, len)) = g.backend.bo_cpu_ptr(desc.token) {
++                                if !ptr.is_null() && len >= PROF_BO_BYTES as usize {
++                                    unsafe { core::ptr::write_bytes(ptr, 0, PROF_BO_BYTES as usize); }
++                                    let _ = g.backend.make_gpu_visible(desc.token);
++                                    prof_va = desc.gpu_addr.va;
++                                    prof_cpu = ptr as usize;
++                                    prof_tok = Some(desc.token);
++                                    g.profile_ts_bo = Some((as_gen, desc.token, prof_va, prof_cpu));
++                                }
++                            }
++                        }
++                    }
++                }
++            }
+             if lrz_va != 0 {
+                 g.lrz_commit_pins = g.lrz_commit_pins.saturating_add(1);
+             }
+             let wire_buf = g.checkout_wire_buf();
+-            (as_gen, prepared, wire_buf, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, border_va, border_bytes)
++            (as_gen, prepared, wire_buf, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, border_va, border_bytes, prof_va, prof_cpu, prof_tok)
+         };
+         struct LrzCommitPin<'a> {
+             inner: &'a std::sync::Mutex<DeviceInner>,
+@@ -8406,6 +8505,9 @@ fn batch_commit_impl(
+             border_table_va,
+             border_table_bytes,
+             build_nm_pm4_oq_config(oq_scratch),
++            prof_ts_va,
++            prof_ts_cpu,
++            prof_ts_tok,
+         );
+ 
+         // Phase 2 (UNLOCKED): Serialize wire batch AND emit A740/A750 PM4 IB segments via C++
+@@ -8529,6 +8631,9 @@ fn batch_commit_impl(
+                 _pad6: 0,
+             };
+             let oq_cfg = build_nm_pm4_oq_config(oq_scratch);
++            if prof_ts_va != 0 && route == Pm4Route::A8xx {
++                unsafe { nm_pm4_a8xx_profile_arm(prof_ts_va, 2048); }
++            }
+             let rc = unsafe {
+                 if route == Pm4Route::A8xx {
+                     // Gen8 occlusion queries: same scratch-slot contract, A8XX instance (ZPASS_DONE
+@@ -8602,6 +8707,26 @@ fn batch_commit_impl(
+             BorrowedPm4Guard(seg_res, route)
+         };
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        let prof_captured = if prof_ts_va != 0 && borrowed_pm4.1 == Pm4Route::A8xx {
++            let mut entries = vec![NmPm4PassProfileEntry::default(); 256];
++            let mut total_slots = 0u32;
++            let mut b_start = u32::MAX;
++            let mut b_end = u32::MAX;
++            let n = unsafe {
++                nm_pm4_a8xx_profile_take(
++                    entries.as_mut_ptr(),
++                    entries.len() as u32,
++                    &mut total_slots,
++                    &mut b_start,
++                    &mut b_end,
++                )
++            } as usize;
++            entries.truncate(n);
++            Some((entries, total_slots, b_start, b_end))
++        } else {
++            None
++        };
++        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+         let seg_res = &borrowed_pm4.0;
+ 
+         // Phase 3 (locked): Cache maintenance, lease verification, kernel submit, and fence commit.
+@@ -9171,6 +9296,86 @@ fn batch_commit_impl(
+         g.checkin_prepared_vecs(recycled_vecs);
+         g.telemetry.submit_count = g.telemetry.submit_count.saturating_add(1);
+         g.telemetry.last_submit_ns = g.start_time.elapsed().as_nanos() as u64;
++        let prof_submit_id = g.telemetry.submit_count;
++        let _ = (prof_ts_va, prof_ts_cpu, prof_submit_id);
++        // NM-P1 (rank 7): report captured pass timings (opt-in path only; the fence wait is
++        // bounded and only runs when NATIVE_METAL_PROFILE_PASSES armed this batch).
++        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
++        if let Some((entries, total_slots, b_start, b_end)) = prof_captured {
++            if let Some(ptok) = prof_ts_tok {
++                drop(g);
++                let _ = nm_v2_wait_fence(dev, fence.value, 5_000_000_000);
++                if let Ok(mut g2) = d.inner.lock() {
++                    let _ = g2.backend.make_cpu_visible(ptok);
++                    if prof_ts_cpu != 0 {
++                        let ts = unsafe { core::slice::from_raw_parts(prof_ts_cpu as *const u64, 2048) };
++                        let to_us = |st: u32, en: u32| -> f64 {
++                            if (st as usize) < 2048 && (en as usize) < 2048 && ts[en as usize] >= ts[st as usize] {
++                                (ts[en as usize] - ts[st as usize]) as f64 / 19.2
++                            } else {
++                                0.0
++                            }
++                        };
++                        let total_us = to_us(b_start, b_end);
++                        let (mut sum_gmem, mut sum_sys, mut sum_cs, mut total_draws, mut total_bar) =
++                            (0.0f64, 0.0f64, 0.0f64, 0u32, 0u32);
++                        for e in &entries {
++                            let us = to_us(e.ts_start_slot, e.ts_end_slot);
++                            total_bar += e.barriers_before;
++                            match e.kind {
++                                1 => { sum_gmem += us; total_draws += e.draws as u32; }
++                                2 => { sum_sys += us; total_draws += e.draws as u32; }
++                                3 => { sum_cs += us; }
++                                _ => {}
++                            }
++                        }
++                        let sum_passes = sum_gmem + sum_sys + sum_cs;
++                        let mut report = String::with_capacity(2048);
++                        use std::fmt::Write as _;
++                        let _ = writeln!(
++                            report,
++                            "[NM-PROF pid={} sub=#{} fence={}] total={:.2}ms (gmem={:.2}ms sys={:.2}ms cs={:.2}ms other={:.2}ms) entries={} slots={} draws={} bar={}",
++                            std::process::id(),
++                            prof_submit_id,
++                            fence.value,
++                            total_us / 1000.0,
++                            sum_gmem / 1000.0,
++                            sum_sys / 1000.0,
++                            sum_cs / 1000.0,
++                            (total_us - sum_passes) / 1000.0,
++                            entries.len(),
++                            total_slots,
++                            total_draws,
++                            total_bar
++                        );
++                        for (idx, e) in entries.iter().enumerate() {
++                            let us = to_us(e.ts_start_slot, e.ts_end_slot);
++                            if us >= 100.0 || entries.len() <= 30 {
++                                let kind_s = match e.kind {
++                                    1 => match e.flags & 3 {
++                                        3 => "GMEM+VSC+LRZ",
++                                        1 => "GMEM+VSC",
++                                        2 => "GMEM+LRZ",
++                                        _ => "GMEM",
++                                    },
++                                    2 => if (e.flags & 2) != 0 { "SYS+LRZ" } else { "SYSMEM" },
++                                    3 => "COMPUTE",
++                                    _ => "OTHER",
++                                };
++                                let _ = writeln!(
++                                    report,
++                                    "  #{:02} {:8} {:4}x{:<4} mrt={} tiles={:<2} draws={:<4} c0=f{} ds=f{} bar={} fs={:08x} -> {:7.1} us",
++                                    idx, kind_s, e.width, e.height, e.mrt, e.tiles, e.draws,
++                                    e.c0_fmt, e.ds_fmt, e.barriers_before, e.fs_stats, us
++                                );
++                            }
++                        }
++                        eprintln!("{}", report);
++                    }
++                }
++                return NM_V2_OK;
++            }
++        }
+         NM_V2_OK
+     })
+ }
+-- 
+2.43.0
+

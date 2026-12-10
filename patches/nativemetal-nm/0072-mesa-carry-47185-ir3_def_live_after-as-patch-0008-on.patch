@@ -1,0 +1,361 @@
+From 5e1dce25ad1986a3e1bc9841df0bfa5c39a7796f Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 14:27:17 +0200
+Subject: [PATCH 3/8] mesa: carry !47185 (ir3_def_live_after) as patch 0008 on
+ pin 1b7dfc3d
+
+Cherry-pick of Mesa MR !47185 (MIT, open), 2 commits tip
+a5445d03047328b411e2d4405f518c4348463a18, base e4668e5ac190: uses-by-ip
+data structure + binary search in ir3_def_live_after plus the paired
+shared-RA reindex commit. Applied with git apply zero fuzz/conflicts on
+top of patch 0007. Pin and vendored registers unchanged
+(verify_mesa_pin PASS); carried list in manifests/mesa_pin.json;
+compiler revision strings gain +47185.
+---
+ .../include/air_to_nir/compiler_revision.h    |   2 +-
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp        |   6 +-
+ cpp/air-to-nir/tests/test_air_v6_unit.cpp     |   4 +-
+ cpp/compiler-shim/src/compiler_shim.cpp       |   2 +-
+ manifests/mesa_pin.json                       |  12 +
+ patches/0008-ir3-def-live-after-mr47185.patch | 218 ++++++++++++++++++
+ rust/metal-plan/src/lib.rs                    |   2 +-
+ rust/native-metal-v2-ffi/src/lib.rs           |   2 +-
+ 8 files changed, 239 insertions(+), 9 deletions(-)
+ create mode 100644 patches/0008-ir3-def-live-after-mr47185.patch
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/compiler_revision.h b/cpp/air-to-nir/include/air_to_nir/compiler_revision.h
+index 078d418..735cbfe 100644
+--- a/cpp/air-to-nir/include/air_to_nir/compiler_revision.h
++++ b/cpp/air-to-nir/include/air_to_nir/compiler_revision.h
+@@ -17,7 +17,7 @@
+ // NM_AIR_DISABLE_PREAMBLE_CONSTS; each ends with the suffix below. NM_AIR_COMPILER_REVISION is the default one (both
+ // switches unset).
+ #define NM_AIR_ICELAND_REVISION_SUFFIX "+iceland-" NM_ICELAND_BUILD_TAG
+-#define NM_AIR_COMPILER_REVISION_BASE "air-to-nir-v34-a750r3-up67-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276"
++#define NM_AIR_COMPILER_REVISION_BASE "air-to-nir-v34-a750r3-up67-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276+47185"
+ #define NM_AIR_COMPILER_REVISION NM_AIR_COMPILER_REVISION_BASE NM_AIR_ICELAND_REVISION_SUFFIX
+ 
+ #ifdef __cplusplus
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 66854bf..5969f20 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -42,11 +42,11 @@ bool preamble_consts_disabled() {
+ // iceland CACHEKEY (patch 0032): each revision ends "+iceland-<build tag>", see air_to_nir/compiler_revision.h
+ constexpr const char *kRevisionAliasRtPre = NM_AIR_COMPILER_REVISION;
+ constexpr const char *kRevisionNoAliasRtPre =
+-    "air-to-nir-v34-a750r3-up67-noaliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276" NM_AIR_ICELAND_REVISION_SUFFIX;
++    "air-to-nir-v34-a750r3-up67-noaliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276+47185" NM_AIR_ICELAND_REVISION_SUFFIX;
+ constexpr const char *kRevisionAliasRtNoPre =
+-    "air-to-nir-v34-a750r3-up67-aliasrt-nopreimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276" NM_AIR_ICELAND_REVISION_SUFFIX;
++    "air-to-nir-v34-a750r3-up67-aliasrt-nopreimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276+47185" NM_AIR_ICELAND_REVISION_SUFFIX;
+ constexpr const char *kRevisionNoAliasRtNoPre =
+-    "air-to-nir-v34-a750r3-up67-noaliasrt-nopreimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276" NM_AIR_ICELAND_REVISION_SUFFIX;
++    "air-to-nir-v34-a750r3-up67-noaliasrt-nopreimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276+47185" NM_AIR_ICELAND_REVISION_SUFFIX;
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+diff --git a/cpp/air-to-nir/tests/test_air_v6_unit.cpp b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+index c56c553..5e61a80 100644
+--- a/cpp/air-to-nir/tests/test_air_v6_unit.cpp
++++ b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+@@ -1641,8 +1641,8 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
+ 
+     // iceland CACHEKEY: the revision now ends "+iceland-<build tag>" (air_to_nir/compiler_revision.h)
+     if (std::strcmp(nm_air_compiler_revision(), NM_AIR_COMPILER_REVISION) != 0 ||
+-        std::strncmp(nm_air_compiler_revision(), "air-to-nir-v34-a750r3-up67-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276+iceland-",
+-                     sizeof("air-to-nir-v34-a750r3-up67-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276+iceland-") - 1) != 0) {
++        std::strncmp(nm_air_compiler_revision(), "air-to-nir-v34-a750r3-up67-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276+47185+iceland-",
++                     sizeof("air-to-nir-v34-a750r3-up67-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276+47185+iceland-") - 1) != 0) {
+         std::fprintf(stderr, "[FAIL] v10 const-buf expected v34-a750r3-up67 compiler revision for cache invalidation, got '%s'\n",
+                      nm_air_compiler_revision());
+         return false;
+diff --git a/cpp/compiler-shim/src/compiler_shim.cpp b/cpp/compiler-shim/src/compiler_shim.cpp
+index 5bb1c57..d7f3dc3 100644
+--- a/cpp/compiler-shim/src/compiler_shim.cpp
++++ b/cpp/compiler-shim/src/compiler_shim.cpp
+@@ -70,7 +70,7 @@ static_assert(sizeof(nir_instr_type) == 1,
+ 
+ namespace {
+ 
+-constexpr const char *kCompilerRev = "mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276";
++constexpr const char *kCompilerRev = "mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276+47185";
+ 
+ // Self-contained FIPS 180-4 SHA-256 (zero external dependencies).
+ void sha256_compute(const uint8_t *data, size_t len, uint8_t out[32]) {
+diff --git a/manifests/mesa_pin.json b/manifests/mesa_pin.json
+index 50362e3..4fc43bc 100644
+--- a/manifests/mesa_pin.json
++++ b/manifests/mesa_pin.json
+@@ -217,6 +217,18 @@
+         "7077652d8f1a57c213070dfe318e6fc828d088d5",
+         "2c2d0241e389ab63792619a83afefdd19237466f"
+       ]
++    },
++    {
++      "patch": "patches/0008-ir3-def-live-after-mr47185.patch",
++      "kind": "upstream-mr-cherry-pick",
++      "merge_request": 47185,
++      "state_at_carry": "open",
++      "tip_commit": "a5445d03047328b411e2d4405f518c4348463a18",
++      "base_commit": "e4668e5ac1903c31b47a029bbe56d1e670949d49",
++      "commits": [
++        "bc972a1f03c3f586a5c6edf813673223af6779d9",
++        "a5445d03047328b411e2d4405f518c4348463a18"
++      ]
+     }
+   ]
+ }
+diff --git a/patches/0008-ir3-def-live-after-mr47185.patch b/patches/0008-ir3-def-live-after-mr47185.patch
+new file mode 100644
+index 0000000..0046ffc
+--- /dev/null
++++ b/patches/0008-ir3-def-live-after-mr47185.patch
+@@ -0,0 +1,218 @@
++From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
++Subject: [PATCH] ir3: reduce runtime of ir3_def_live_after (Mesa !47185)
++
++
++Cherry-pick of Mesa merge request !47185 (MIT, open at carry time),
++2 commits, tip a5445d03047328b411e2d4405f518c4348463a18:
++  bc972a1f03c3 ir3: Reindex instrs after shared RA spilling, before coalescing.
++  a5445d030473 ir3: Reduce the runtime of ir3_def_live_after().
++MR base e4668e5ac190. Applied with git apply, zero fuzz/conflicts, on
++top of patch 0007. Behaviour-preserving uses-by-ip data structure +
++binary search plus the shared-RA reindex pairing commit.
++Pinned Mesa commit: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (mesa/mesa main)
++---
++
++diff --git a/src/freedreno/ir3/ir3_liveness.c b/src/freedreno/ir3/ir3_liveness.c
++index ac6afce..52e91a9 100644
++--- a/src/freedreno/ir3/ir3_liveness.c
+++++ b/src/freedreno/ir3/ir3_liveness.c
++@@ -148,8 +148,84 @@ ir3_calc_liveness_for(void *mem_ctx, struct ir3 *ir, reg_filter_cb filter_src,
++    return live;
++ }
++ 
+++/* Only defs that this liveness named; filtered-out defs may carry stale names
+++ * from another pass.
+++ */
+++static bool
+++src_has_named_def(struct ir3_liveness *live, struct ir3_register *src)
+++{
+++   return src->def && src->def->name < live->definitions_count &&
+++          live->definitions[src->def->name] == src->def;
+++}
+++
+++static int
+++cmp_unsigned(const void *a, const void *b)
+++{
+++   unsigned ua = *(const unsigned *)a, ub = *(const unsigned *)b;
+++   return ua < ub ? -1 : ua > ub;
+++}
+++
+++/* Record the instr->ip of every use of every def, so that
+++ * ir3_def_live_after() can find uses later in a block without walking it.
+++ * instr->ip must already be assigned such that the instructions of each block
+++ * have consecutive, increasing ips (e.g. ir3_index_instrs_for_merge_sets()),
+++ * and the IR must not change until ir3_liveness_free_uses().
+++ */
+++void
+++ir3_liveness_index_uses(struct ir3_liveness *live, struct ir3 *ir)
+++{
+++   unsigned *start =
+++      rzalloc_array(live, unsigned, live->definitions_count + 1);
+++
+++   foreach_block (block, &ir->block_list) {
+++      foreach_instr (instr, &block->instr_list) {
+++         foreach_src (src, instr) {
+++            if (src_has_named_def(live, src))
+++               start[src->def->name + 1]++;
+++         }
+++      }
+++   }
+++
+++   for (unsigned i = 0; i < live->definitions_count; i++)
+++      start[i + 1] += start[i];
+++
+++   unsigned *ips = ralloc_array(live, unsigned,
+++                                MAX2(start[live->definitions_count], 1));
+++   unsigned *fill = ralloc_array(live, unsigned, live->definitions_count);
+++   memcpy(fill, start, live->definitions_count * sizeof(*fill));
+++
+++   foreach_block (block, &ir->block_list) {
+++      foreach_instr (instr, &block->instr_list) {
+++         foreach_src (src, instr) {
+++            if (src_has_named_def(live, src))
+++               ips[fill[src->def->name]++] = instr->ip;
+++         }
+++      }
+++   }
+++
+++   ralloc_free(fill);
+++
+++   for (unsigned i = 0; i < live->definitions_count; i++) {
+++      if (start[i + 1] - start[i] > 1)
+++         qsort(&ips[start[i]], start[i + 1] - start[i], sizeof(*ips),
+++               cmp_unsigned);
+++   }
+++
+++   live->use_ips_start = start;
+++   live->use_ips = ips;
+++}
+++
+++void
+++ir3_liveness_free_uses(struct ir3_liveness *live)
+++{
+++   ralloc_free(live->use_ips_start);
+++   ralloc_free(live->use_ips);
+++   live->use_ips_start = NULL;
+++   live->use_ips = NULL;
+++}
+++
++ /* Return true if "def" is live after "instr". It's assumed that "def"
++- * dominates "instr".
+++ * dominates "instr". Uses must be indexed with ir3_liveness_index_uses().
++  */
++ bool
++ ir3_def_live_after(struct ir3_liveness *live, struct ir3_register *def,
++@@ -167,17 +243,27 @@ ir3_def_live_after(struct ir3_liveness *live, struct ir3_register *def,
++       return false;
++ 
++    /* Ok, now comes the tricky case, where "def" is killed somewhere in
++-    * "instr"'s block and we have to check if it's before or after.
+++    * "instr"'s block and we have to check if it's before or after. The block's
+++    * instructions have consecutive ips, so look for a use with an ip in
+++    * (instr->ip, last ip of the block].
++     */
++-   foreach_instr_rev (test_instr, &instr->block->instr_list) {
++-      if (test_instr == instr)
++-         break;
+++   assert(live->use_ips);
+++   const unsigned *ips = live->use_ips;
+++   unsigned lo = live->use_ips_start[def->name];
+++   unsigned hi = live->use_ips_start[def->name + 1];
++ 
++-      for (unsigned i = 0; i < test_instr->srcs_count; i++) {
++-         if (test_instr->srcs[i]->def == def)
++-            return true;
++-      }
+++   while (lo < hi) {
+++      unsigned mid = lo + (hi - lo) / 2;
+++      if (ips[mid] <= instr->ip)
+++         lo = mid + 1;
+++      else
+++         hi = mid;
++    }
++ 
++-   return false;
+++   if (lo == live->use_ips_start[def->name + 1])
+++      return false;
+++
+++   struct ir3_instruction *last =
+++      list_last_entry(&instr->block->instr_list, struct ir3_instruction, node);
+++   return ips[lo] <= last->ip;
++ }
++diff --git a/src/freedreno/ir3/ir3_merge_regs.c b/src/freedreno/ir3/ir3_merge_regs.c
++index e0dad50..63190f7 100644
++--- a/src/freedreno/ir3/ir3_merge_regs.c
+++++ b/src/freedreno/ir3/ir3_merge_regs.c
++@@ -628,6 +628,8 @@ ir3_aggressive_coalesce(struct ir3_liveness *live,
++ void
++ ir3_merge_regs(struct ir3_liveness *live, struct ir3 *ir)
++ {
+++   ir3_liveness_index_uses(live, ir);
+++
++    /* First pass: coalesce phis, which must be together. */
++    foreach_block (block, &ir->block_list) {
++       foreach_instr (instr, &block->instr_list) {
++@@ -651,6 +653,8 @@ ir3_merge_regs(struct ir3_liveness *live, struct ir3 *ir)
++       }
++    }
++ 
+++   ir3_liveness_free_uses(live);
+++
++    index_merge_sets(live, ir, false);
++ 
++    if (ir3_shader_debug & IR3_DBG_RAMSGS)
++diff --git a/src/freedreno/ir3/ir3_ra.h b/src/freedreno/ir3/ir3_ra.h
++index d55af1e..38a2efd 100644
++--- a/src/freedreno/ir3/ir3_ra.h
+++++ b/src/freedreno/ir3/ir3_ra.h
++@@ -136,6 +136,13 @@ struct ir3_liveness {
++    DECLARE_ARRAY(struct ir3_register *, definitions);
++    DECLARE_ARRAY(BITSET_WORD *, live_out);
++    DECLARE_ARRAY(BITSET_WORD *, live_in);
+++
+++   /* Only valid while use ips are indexed by ir3_liveness_index_uses(): the
+++    * sorted instr->ip of every use of def name n are
+++    * use_ips[use_ips_start[n]] .. use_ips[use_ips_start[n + 1] - 1].
+++    */
+++   unsigned *use_ips_start;
+++   unsigned *use_ips;
++ };
++ 
++ typedef bool (*reg_filter_cb)(const struct ir3_register *);
++@@ -150,6 +157,9 @@ ir3_calc_liveness(void *mem_ctx, struct ir3 *ir)
++    return ir3_calc_liveness_for(mem_ctx, ir, ra_reg_is_src, ra_reg_is_dst);
++ }
++ 
+++void ir3_liveness_index_uses(struct ir3_liveness *live, struct ir3 *ir);
+++void ir3_liveness_free_uses(struct ir3_liveness *live);
+++
++ bool ir3_def_live_after(struct ir3_liveness *live, struct ir3_register *def,
++                         struct ir3_instruction *instr);
++ 
++diff --git a/src/freedreno/ir3/ir3_shared_ra.c b/src/freedreno/ir3/ir3_shared_ra.c
++index a5902a7..cd0a794 100644
++--- a/src/freedreno/ir3/ir3_shared_ra.c
+++++ b/src/freedreno/ir3/ir3_shared_ra.c
++@@ -1579,7 +1579,12 @@ ir3_ra_shared(struct ir3_shader_variant *v, struct ir3_liveness **live_ptr)
++    *live_ptr = ir3_calc_liveness(live_mem_ctx, v->ir);
++    (*live_ptr)->interval_offset = interval_offset;
++ 
++-   /* Create merge sets for the splits/collects created by this pass. */
+++   /* Create merge sets for the splits/collects created by this pass. The
+++    * instructions we inserted need ips for the interference checks.
+++    */
+++   ir3_index_instrs_for_merge_sets(v->ir);
+++   ir3_liveness_index_uses(*live_ptr, v->ir);
+++
++    foreach_block (block, &v->ir->block_list) {
++       foreach_instr (instr, &block->instr_list) {
++          if (instr->serialno > last_old_serialno &&
++@@ -1589,6 +1594,8 @@ ir3_ra_shared(struct ir3_shader_variant *v, struct ir3_liveness **live_ptr)
++       }
++    }
++ 
+++   ir3_liveness_free_uses(*live_ptr);
+++
++    /* We've created instructions that will be handled by regular RA (e.g.,
++     * shared spills) so make sure they have their interval offsets assigned.
++     */
+diff --git a/rust/metal-plan/src/lib.rs b/rust/metal-plan/src/lib.rs
+index 47fd2c5..86d4769 100644
+--- a/rust/metal-plan/src/lib.rs
++++ b/rust/metal-plan/src/lib.rs
+@@ -456,7 +456,7 @@ mod tests {
+         // PipelineCacheKey rejects missing linked functions (Contract 7)
+         let mut key = PipelineCacheKeyInput {
+             chip_id: ADRENO740_CHIP_ID,
+-            compiler_rev: "mesa-1b7dfc3d56f4+47224+47276".into(),
++            compiler_rev: "mesa-1b7dfc3d56f4+47224+47276+47185".into(),
+             shader_abi: 1,
+             shader_content_hash: [1u8; 32],
+             function_constants_hash: [2u8; 32],
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index a68257b..7760f87 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -10511,7 +10511,7 @@ mod tests {
+         assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+ 
+         // 10-dimension PipelineCacheKey FFI + Contract 7 missing linked function rejection
+-        let rev = b"air-to-nir-mesa-1b7dfc3d+47224+47276\0";
++        let rev = b"air-to-nir-mesa-1b7dfc3d+47224+47276+47185\0";
+         let sh = [0x11u8; 32];
+         let fc = [0x22u8; 32];
+         let rl = [0x33u8; 32];
+-- 
+2.43.0
+

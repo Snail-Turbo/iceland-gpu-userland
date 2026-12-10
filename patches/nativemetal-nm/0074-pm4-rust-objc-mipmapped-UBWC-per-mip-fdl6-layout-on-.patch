@@ -1,0 +1,1003 @@
+From 5c462bb314eadb7f715a28a72178506f19a591fc Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 14:32:41 +0200
+Subject: [PATCH 5/8] pm4/rust/objc: mipmapped UBWC per-mip fdl6 layout on gen8
+ behind NM_A840_UBWC_MIP (rank 14)
+
+Lift the mips>1 refusal in nm_a740_compute_ubwc4_layout with the exact Mesa fdl6 per-mip tables (fd6_layout.c): power-of-two flag plane when mipmapping, per-level pixel/flag pitch+offsets+sizes, LINEAR fallback for levels with minified width < 16 texels (depth stays tile_all). Append-only per-mip arrays on NmA740Ubwc4Layout and the Rust Ubwc4Layout mirror; mips=1 results are bit-identical to before (verified against Mesa fd6_layout_test.c a660 cases). NM_A840_UBWC_MIP=0 reproduces the former refusal exactly.
+
+Creation gates (ObjC owned+heap, gen8-only via nm_v2_a840_ubwc_mip_enabled): sampled/storage colour textures only, never depth, never RT (batch attachments carry no mip level), layers==1; owned pooling stays mips=1 and fresh mipmapped allocs re-init the full flag plane via the new append-only nm_v2_resource_reset_ubwc_flags_mip (backend alloc-time exact-size (samples x mips) inference picks the flag init layout). Heap sizeAndAlign and alloc pass mips so explicit offsets match. A7XX creation/descriptor/emitter streams unchanged (.rd byte-identical both chips, hosttest 111 PASS).
+---
+ cpp/pm4-a740/include/pm4_a740/ubwc_a740.h     |  26 ++++
+ cpp/pm4-a740/src/ubwc_a740.cpp                |  94 +++++++++---
+ cpp/pm4-a740/tests/pm4_a740_test.cpp          |  28 +++-
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   | 121 +++++++++++++++-
+ .../NativeAdrenoMetalV2.mm                    |  52 +++++--
+ objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h   |   8 ++
+ rust/backend-xnu-adreno/src/lib.rs            |  97 +++++++++++--
+ rust/metal-plan/src/layout.rs                 | 135 +++++++++++++++---
+ rust/metal-plan/src/lib.rs                    |  28 +++-
+ rust/native-metal-v2-ffi/src/lib.rs           |  50 ++++++-
+ 10 files changed, 580 insertions(+), 59 deletions(-)
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/ubwc_a740.h b/cpp/pm4-a740/include/pm4_a740/ubwc_a740.h
+index 14f596c..9f66ec8 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ubwc_a740.h
++++ b/cpp/pm4-a740/include/pm4_a740/ubwc_a740.h
+@@ -29,6 +29,8 @@ extern "C" {
+ #define NM_A740_UBWC_FLAG_PLANE_ALIGN    UINT32_C(4096)
+ #define NM_A740_UBWC_UNCOMPRESSED_BYTE   UINT8_C(0xFF)
+ 
++#define NM_A740_UBWC_MAX_MIP_LEVELS UINT32_C(15)
++
+ typedef struct NmA740Ubwc4Layout {
+     uint32_t block_width;
+     uint32_t block_height;
+@@ -46,8 +48,32 @@ typedef struct NmA740Ubwc4Layout {
+     uint32_t flag_logh;
+     uint32_t flag_pitch_reg_val;
+     uint64_t total_bo_bytes;
++    /* iceland NM-P1 (rank 14, NM_A840_UBWC_MIP): appended per-mip tables (Mesa fdl6_layout.c
++     * slices[]/ubwc_slices[]). Zero-filled past mip_levels. level_pixel_offset is relative to
++     * the pixel plane (BO + pixel_offset); level_flag_offset is relative to the flag plane
++     * (BO + layer*flag_layer_size). level_linear[lvl]=1 when the level falls back to LINEAR
++     * (Mesa fdl_level_linear: minified width < 16 texels; A7XX/A8XX both carry
++     * has_ubwc_linear_mipmap_fallback + supports_linear_mipmap_threshold_in_blocks, and every
++     * UBWC format here is 1x1-block, so the threshold is 16 texels). Linear levels carry no
++     * flag slice (pitch/offset/size/reg all zero), exactly as in fdl6_layout_image. */
++    uint32_t mip_levels;
++    uint32_t level_linear[NM_A740_UBWC_MAX_MIP_LEVELS];
++    uint32_t level_pitch[NM_A740_UBWC_MAX_MIP_LEVELS];
++    uint32_t level_pixel_offset[NM_A740_UBWC_MAX_MIP_LEVELS];
++    uint32_t level_pixel_size[NM_A740_UBWC_MAX_MIP_LEVELS];
++    uint32_t level_flag_pitch[NM_A740_UBWC_MAX_MIP_LEVELS];
++    uint32_t level_flag_offset[NM_A740_UBWC_MAX_MIP_LEVELS];
++    uint32_t level_flag_size[NM_A740_UBWC_MAX_MIP_LEVELS];
++    uint32_t level_flag_pitch_reg_val[NM_A740_UBWC_MAX_MIP_LEVELS];
+ } NmA740Ubwc4Layout;
+ 
++/* NM_A840_UBWC_MIP (default on): mipmapped UBWC layouts (mip_levels > 1) are computed with the
++ * Mesa fdl6 per-mip tables above. =0 restores the pre-NM-P1 refusal of every multi-mip UBWC
++ * layout (NM_EMIT_ERR_UNSUPPORTED_FEATURE), byte-for-byte at the stream level. The layout math
++ * itself is chip-neutral (Mesa computes one fdl6 UBWC layout for a6xx..a8xx); the gen8 gate
++ * lives at texture creation (ObjC), the A8XX descriptor route and the mipgen emitter. */
++int nm_a740_ubwc_mip_enabled(void);
++
+ /* Compute exact Adreno 740 UBWC 4.0 macrotile + flag metadata layout.
+  * Returns NM_EMIT_ERR_UNSUPPORTED_FEATURE for ineligible formats/widths/samples. */
+ NmEmitStatus nm_a740_compute_ubwc4_layout(uint32_t width,
+diff --git a/cpp/pm4-a740/src/ubwc_a740.cpp b/cpp/pm4-a740/src/ubwc_a740.cpp
+index fb5d16a..18ae452 100644
+--- a/cpp/pm4-a740/src/ubwc_a740.cpp
++++ b/cpp/pm4-a740/src/ubwc_a740.cpp
+@@ -8,6 +8,7 @@
+ #include "pm4_a740/mesa_a740_regs.hpp"
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <cstring>
+ 
+ namespace {
+@@ -244,6 +245,16 @@ uint32_t ctz_u32(uint32_t v) {
+ 
+ extern "C" {
+ 
++int nm_a740_ubwc_mip_enabled(void) {
++    // NM_A840_UBWC_MIP (read once): mipmapped UBWC is on by default; =0 restores the exact
++    // pre-NM-P1 refusal of mip_levels > 1 in nm_a740_compute_ubwc4_layout below.
++    static const int enabled = []() {
++        const char *env = std::getenv("NM_A840_UBWC_MIP");
++        return !(env && env[0] == '0');
++    }();
++    return enabled;
++}
++
+ NmEmitStatus nm_a740_compute_ubwc4_layout(uint32_t width,
+                                           uint32_t height,
+                                           uint16_t pixel_format,
+@@ -275,9 +286,14 @@ NmEmitStatus nm_a740_compute_ubwc4_layout(uint32_t width,
+     if (nlayers > 2048u) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
+-    // Contract 7 strict honesty: Phase 3 Layer 3 UBWC 4.0 supports single-mip (mips == 1)
+-    // surfaces; multi-mip UBWC requires per-mip linear fallback tables when mip width < 16.
+-    if (mips > 1u) {
++    // iceland NM-P1 (rank 14): mipmapped UBWC now uses the Mesa fdl6 per-mip tables below
++    // (fd6_layout.c fdl6_layout_image: power-of-two flag plane for mipmapping, per-level
++    // flag slices, LINEAR fallback for levels whose minified width is < 16 texels via
++    // fdl_level_linear). NM_A840_UBWC_MIP=0 reproduces the former refusal exactly.
++    if (mips > NM_A740_UBWC_MAX_MIP_LEVELS) {
++        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
++    }
++    if (mips > 1u && !nm_a740_ubwc_mip_enabled()) {
+         return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+     }
+ 
+@@ -318,31 +334,73 @@ NmEmitStatus nm_a740_compute_ubwc4_layout(uint32_t width,
+     const uint32_t ubwc_width0 = align_up_u32(ceil_div_u32(ubwc_w0_tex, bw), NM_A740_UBWC_FLAG_PITCH_ALIGN);
+     const uint32_t ubwc_height0 = align_up_u32(ceil_div_u32(ubwc_h0_tex, bh), ubwc_h_align);
+ 
+-    uint64_t pixel_layer_size = 0u;
+-    uint64_t flag_layer_size = 0u;
++    // Mesa fdl6_layout_image per-level loop (fd6_layout.c), restricted to this UBWC tiled
++    // layout: fdl_pitch(level) = align(minify(pitch0, level), 1 << pitchalign); a level is
++    // LINEAR iff fdl_level_linear (minified width < 16 texels here; depth formats are
++    // tile_all and never linear), in which case its height
++    // is NOT height-aligned and it carries no UBWC flag slice, and the cumulative pixel size
++    // is NOT 4 KiB-aligned after it. Tiled levels align height to height_align (and the last
++    // level to 4) and 4 KiB-align the cumulative pixel size. Flag slices exist only on tiled
++    // levels: align(fdl_ubwc_pitch(level) * align(minify(ubwc_height0, level), tile_h_align),
++    // 4096) with tile_h_align = 64 when mipmapping. For mips == 1 this is exactly the former
++    // single-level computation (level 0 is tiled because width >= NM_A740_UBWC_MIN_WIDTH).
++    uint64_t pixel_cum = 0u;
++    uint64_t flag_cum = 0u;
+     uint32_t h0_aligned = 0u;
+     for (uint32_t lvl = 0u; lvl < mips; ++lvl) {
+         const uint32_t lw = std::max(1u, width >> lvl);
+         const uint32_t lh = std::max(1u, height >> lvl);
+-        (void)lw;
++        // Mesa: depth/stencil images are tile_all (fd6_layout.c:163-165), so they never take
++        // the linear fallback. The UBWC-eligible depth formats here are D16/D32F.
++        const bool level_linear = lw < 16u && pixel_format != NM_FMT_DEPTH16_UNORM &&
++                                  pixel_format != NM_FMT_DEPTH32_FLOAT;
+         const uint32_t l_pitch = align_up_u32(std::max(1u, pitch0 >> lvl), pitch_align_bytes);
+-        uint32_t l_h = align_up_u32(lh, height_align);
++        uint32_t nblocksy = lh;
++        if (!level_linear) {
++            nblocksy = align_up_u32(nblocksy, height_align);
++        }
+         if (lvl == mips - 1u) {
+-            l_h = align_up_u32(l_h, 4u);
++            nblocksy = align_up_u32(nblocksy, 4u);
+         }
+         if (lvl == 0u) {
+-            h0_aligned = l_h;
++            h0_aligned = nblocksy;
++        }
++        const uint64_t slice_size = static_cast<uint64_t>(nblocksy) * static_cast<uint64_t>(l_pitch);
++        if (pixel_cum > UINT32_MAX || slice_size > UINT32_MAX) {
++            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++        }
++        out_layout->level_linear[lvl] = level_linear ? 1u : 0u;
++        out_layout->level_pitch[lvl] = l_pitch;
++        out_layout->level_pixel_offset[lvl] = static_cast<uint32_t>(pixel_cum);
++        out_layout->level_pixel_size[lvl] = static_cast<uint32_t>(slice_size);
++        pixel_cum += slice_size;
++        if (!level_linear) {
++            pixel_cum = align_up_u64(pixel_cum, NM_A740_UBWC_BASE_ALIGN);
++            const uint32_t mp = align_up_u32(std::max(1u, ubwc_width0 >> lvl), NM_A740_UBWC_FLAG_PITCH_ALIGN);
++            const uint32_t mh = align_up_u32(std::max(1u, ubwc_height0 >> lvl), ubwc_h_align);
++            const uint64_t m_sz = align_up_u64(static_cast<uint64_t>(mp) * static_cast<uint64_t>(mh),
++                                               NM_A740_UBWC_FLAG_PLANE_ALIGN);
++            if (flag_cum > UINT32_MAX || m_sz > UINT32_MAX) {
++                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++            }
++            out_layout->level_flag_pitch[lvl] = mp;
++            out_layout->level_flag_offset[lvl] = static_cast<uint32_t>(flag_cum);
++            out_layout->level_flag_size[lvl] = static_cast<uint32_t>(m_sz);
++            flag_cum += m_sz;
++        }
++    }
++    const uint64_t pixel_layer_size = align_up_u64(pixel_cum, NM_A740_UBWC_BASE_ALIGN);
++    const uint64_t flag_layer_size = flag_cum;
++    out_layout->mip_levels = mips;
++    for (uint32_t lvl = 0u; lvl < mips; ++lvl) {
++        if (!out_layout->level_linear[lvl]) {
++            const auto lvl_reg = A6XX_RB_DEPTH_FLAG_BUFFER_PITCH(
++                .pitch = out_layout->level_flag_pitch[lvl],
++                .array_pitch = static_cast<uint32_t>(flag_layer_size >> 2u),
++            );
++            out_layout->level_flag_pitch_reg_val[lvl] = static_cast<uint32_t>(lvl_reg.value);
+         }
+-        pixel_layer_size += static_cast<uint64_t>(l_h) * static_cast<uint64_t>(l_pitch);
+-        pixel_layer_size = align_up_u64(pixel_layer_size, NM_A740_UBWC_BASE_ALIGN);
+-
+-        const uint32_t mp = align_up_u32(std::max(1u, ubwc_width0 >> lvl), NM_A740_UBWC_FLAG_PITCH_ALIGN);
+-        const uint32_t mh = align_up_u32(std::max(1u, ubwc_height0 >> lvl), ubwc_h_align);
+-        const uint64_t m_sz = align_up_u64(static_cast<uint64_t>(mp) * static_cast<uint64_t>(mh),
+-                                           NM_A740_UBWC_FLAG_PLANE_ALIGN);
+-        flag_layer_size += m_sz;
+     }
+-    pixel_layer_size = align_up_u64(pixel_layer_size, NM_A740_UBWC_BASE_ALIGN);
+ 
+     // Check hardware register field limits before packing FLAG_BUFFER_PITCH & TEX_MEMOBJ_9:
+     //   RB_DEPTH_FLAG_BUFFER_PITCH.PITCH: (pitch >> 6) fits in 7 bits (<= 8128 B)
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+index d5a7284..bc531a4 100644
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -2157,7 +2157,33 @@ void test_phase3_layer3_ubwc4_layout_gmem_and_transitions(const char *rd_ubwc_pa
+         // Strict negative validation checks
+         NmA740Ubwc4Layout bad{};
+         assert(nm_a740_compute_ubwc4_layout(15, 64, NM_FMT_BGRA8_UNORM, 1, 1, 1, &bad) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+-        assert(nm_a740_compute_ubwc4_layout(256, 256, NM_FMT_BGRA8_UNORM, 1, 4, 1, &bad) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
++        // NM-P1 rank 14: mipmapped UBWC computes the Mesa fdl6 per-mip layout (the former
++        // refusal is covered by the NM_A840_UBWC_MIP=0 hosttest mode, not here).
++        {
++            NmA740Ubwc4Layout mip4{};
++            assert(nm_a740_compute_ubwc4_layout(256, 256, NM_FMT_BGRA8_UNORM, 1, 4, 1, &mip4) == NM_EMIT_OK);
++            assert(mip4.mip_levels == 4u && mip4.pixel_pitch == 1024u);
++            assert(mip4.level_pitch[0] == 1024u && mip4.level_pitch[1] == 512u &&
++                   mip4.level_pitch[2] == 256u && mip4.level_pitch[3] == 256u);
++            assert(mip4.level_pixel_offset[0] == 0u && mip4.level_pixel_offset[1] == 262144u &&
++                   mip4.level_pixel_offset[2] == 327680u && mip4.level_pixel_offset[3] == 344064u);
++            assert(mip4.pixel_layer_size == 352256u && mip4.flag_layer_size == 16384u);
++            assert(mip4.level_flag_offset[1] == 4096u && mip4.level_flag_offset[3] == 12288u);
++            assert(mip4.total_bo_bytes == 368640ULL);
++            NmA740Ubwc4Layout tiny{};
++            assert(nm_a740_compute_ubwc4_layout(64, 64, NM_FMT_BGRA8_UNORM, 1, 4, 1, &tiny) == NM_EMIT_OK);
++            assert(tiny.level_linear[0] == 0u && tiny.level_linear[2] == 0u && tiny.level_linear[3] == 1u);
++            assert(tiny.level_pixel_offset[3] == 28672u && tiny.level_pixel_size[3] == 2048u);
++            assert(tiny.level_flag_pitch[3] == 0u && tiny.level_flag_size[3] == 0u);
++            assert(tiny.pixel_layer_size == 32768u && tiny.flag_layer_size == 12288u);
++            // Mesa fd6_layout_test.c a660 testcase: RGBA8 1024x1 (11 levels, linear from lvl7).
++            NmA740Ubwc4Layout mesa{};
++            assert(nm_a740_compute_ubwc4_layout(1024, 1, NM_FMT_RGBA8_UNORM, 1, 11, 1, &mesa) == NM_EMIT_OK);
++            assert(mesa.level_pixel_offset[1] == 65536u && mesa.level_pixel_offset[6] == 131072u &&
++                   mesa.level_pixel_offset[7] == 135168u && mesa.level_pixel_offset[10] == 135936u);
++            assert(mesa.level_flag_offset[6] == 24576u && mesa.level_linear[7] == 1u);
++            assert(nm_a740_compute_ubwc4_layout(256, 256, NM_FMT_BGRA8_UNORM, 1, 16, 1, &bad) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
++        }
+         assert(nm_a740_compute_ubwc4_layout(256, 256, NM_FMT_DEPTH32_FLOAT_STENCIL8, 1, 1, 1, &bad) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+         assert(nm_a740_compute_ubwc4_layout(256, 256, NM_FMT_YCBCR_P010, 1, 1, 1, &bad) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+         assert(nm_a740_validate_ubwc4_surface(0x105336040ULL, 0x11000ULL, 1, 128, 128, 512, NM_FMT_BGRA8_UNORM, 1, 1, 1, &bad) == NM_EMIT_ERR_INVALID_ALIGNMENT);
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index e6b5e03..2390721 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -72,6 +72,8 @@
+ //   narrow-on only the iceland NM-A sysmem-first narrowing case runs, with no NM_A840_VSC set (default on)
+ //   narrow-off only that case runs, with only NM_A840_VSC=0 set (the pre-narrowing gen8 stream)
+ //   lrzdir-on only the NM_A840_LRZ_DIR cases run, with only NM_A840_LRZ_DIR=1 set (tiling-end flush held)
++//   ubwc-mip-on only the NM-P1 mipmapped-UBWC cases run, with no NM_A840_UBWC_MIP in the environment
++//   ubwc-mip-off only those cases run, with only NM_A840_UBWC_MIP=0 set (the former mips>1 refusal)
+ //   lrzdir-off only the NM_A840_LRZ_DIR cases run, with no NM_A840_LRZ_DIR in the environment (default off)
+ // The switches are read once per process, so the states are separate runs.
+ //
+@@ -95,6 +97,8 @@
+ #include "pm4_a740/pm4_a740_cabi.h"
+ #include "pm4_a740/ubwc_a740.h"
+ #include "pm4_a8xx/pm4_a8xx_cabi.h"
++#include "pm4_a740/descriptors_a740.h"
++#include "pm4_a8xx/descriptors_a8xx.h"
+ 
+ // Defined by the A7XX instance (emitter.cpp); pm4_a740_cabi.h does not declare it.
+ extern "C" const char *nm_pm4_a740_last_error_detail(void);
+@@ -1862,20 +1866,117 @@ void test_sysmem_first(uint32_t sf_mode) {
+     }
+ }
+ 
++
++// iceland NM-P1 (rank 14): mipmapped UBWC layout (Mesa fdl6 per-mip tables) + A840 descriptor
++// decode. Modes: ubwc-mip-on (no switch in env), ubwc-mip-off (NM_A840_UBWC_MIP=0; the layout
++// fn is read-once per process and reproduces the former mips>1 refusal exactly).
++void test_ubwc_mip(bool enabled) {
++    struct Case {
++        uint32_t w, h;
++        uint16_t fmt;
++        uint32_t mips;
++        uint32_t pitch0;
++        uint32_t pixel_layer;
++        uint32_t flag_layer;
++        uint32_t lin_mask; // bit lvl set = linear fallback level
++    };
++    // Expected totals from the Mesa fdl6_layout_image model (fd6_layout.c), cross-checked
++    // against Mesa's own fd6_layout_test.c a660 expectations (1024x1 RGBA8 case below).
++    const Case cases[] = {
++        {256, 256, NM_FMT_BGRA8_UNORM, 2, 1024, 327680, 8192, 0},
++        {256, 256, NM_FMT_BGRA8_UNORM, 3, 1024, 344064, 12288, 0},
++        {256, 256, NM_FMT_BGRA8_UNORM, 4, 1024, 352256, 16384, 0},
++        {64, 64, NM_FMT_BGRA8_UNORM, 4, 256, 32768, 12288, 0x8},
++        {32, 32, NM_FMT_BGRA8_UNORM, 3, 256, 16384, 8192, 0x4},
++        {1024, 768, NM_FMT_BGRA8_UNORM, 3, 4096, 4128768, 28672, 0},
++        {128, 128, NM_FMT_RG8_UNORM, 3, 256, 45056, 12288, 0},
++        {512, 512, NM_FMT_RGBA16_FLOAT, 3, 4096, 2752512, 16384, 0},
++        {1024, 1, NM_FMT_RGBA8_UNORM, 11, 4096, 139264, 28672, 0x780},
++    };
++    for (const Case &c : cases) {
++        NmA740Ubwc4Layout L{};
++        const NmEmitStatus st = nm_a740_compute_ubwc4_layout(c.w, c.h, c.fmt, 1, c.mips, 1, &L);
++        if (!enabled) {
++            CHECK(st == NM_EMIT_ERR_UNSUPPORTED_FEATURE, "ubwc-mip-off: %ux%u mips=%u must refuse (st=%d)",
++                  c.w, c.h, c.mips, (int)st);
++            continue;
++        }
++        CHECK(st == NM_EMIT_OK, "ubwc-mip-on: %ux%u mips=%u layout (st=%d)", c.w, c.h, c.mips, (int)st);
++        if (st != NM_EMIT_OK) continue;
++        CHECK(L.mip_levels == c.mips && L.pixel_pitch == c.pitch0 &&
++                  L.pixel_layer_size == c.pixel_layer && L.flag_layer_size == c.flag_layer &&
++                  L.total_bo_bytes == (uint64_t)c.pixel_layer + c.flag_layer,
++              "ubwc-mip-on: %ux%u mips=%u totals pitch=%u pixlayer=%u flaglayer=%u total=%llu", c.w, c.h,
++              c.mips, L.pixel_pitch, L.pixel_layer_size, L.flag_layer_size,
++              (unsigned long long)L.total_bo_bytes);
++        uint32_t lin_mask = 0;
++        for (uint32_t lvl = 0; lvl < c.mips; ++lvl) {
++            if (L.level_linear[lvl]) lin_mask |= (1u << lvl);
++            if (L.level_linear[lvl]) {
++                CHECK(L.level_flag_pitch[lvl] == 0 && L.level_flag_size[lvl] == 0 &&
++                          L.level_flag_pitch_reg_val[lvl] == 0,
++                      "linear level %u of %ux%u must carry no flag slice", lvl, c.w, c.h);
++            }
++        }
++        CHECK(lin_mask == c.lin_mask, "ubwc-mip-on: %ux%u mips=%u linear mask %x != %x", c.w, c.h, c.mips,
++              lin_mask, c.lin_mask);
++        // A840 descriptor route decode: MIPLVLS / ARRAY_PITCH / pitch / flag pitch+array pitch
++        // in A8XX words must carry the fdl level-0 metrics of the mipmapped layout.
++        NmA740TextureDescParams tp{};
++        tp.gpu_va = 0x0000000110000000ULL;
++        tp.width = c.w;
++        tp.height = c.h;
++        tp.depth_or_layers = 1;
++        tp.stride_bytes = L.pixel_pitch;
++        tp.mip_levels = c.mips;
++        tp.sample_count = 1;
++        tp.pixel_format = c.fmt;
++        tp.layout = NM_LAYOUT_UBWC_4;
++        tp.tex_type = NM_A740_TEX_2D;
++        uint32_t a6[16]{};
++        CHECK(nm_a740_pack_texture_descriptor(&tp, a6) == NM_EMIT_OK, "ubwc-mip-on: pack %ux%u mips=%u", c.w, c.h,
++              c.mips);
++        CHECK(((a6[0] >> 16) & 0xFu) == c.mips - 1, "descriptor MIPLVLS %ux%u mips=%u", c.w, c.h, c.mips);
++        CHECK((a6[3] & 0x7FFFFFu) == (L.pixel_layer_size >> 12), "descriptor ARRAY_PITCH %ux%u mips=%u", c.w, c.h,
++              c.mips);
++        CHECK(((a6[2] & 0x1fffff80u) >> 7) == L.pixel_pitch, "descriptor PITCH %ux%u mips=%u", c.w, c.h, c.mips);
++        CHECK((a6[9] & 0x1FFFFu) == (L.flag_layer_size >> 6), "descriptor FLAG array pitch %ux%u mips=%u", c.w, c.h,
++              c.mips);
++        CHECK((a6[10] & 0x7Fu) == (L.flag_pitch >> 6), "descriptor FLAG pitch %ux%u mips=%u", c.w, c.h, c.mips);
++        uint32_t a8w[16]{};
++        CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO840_CHIP_ID, &tp, a8w) == NM_EMIT_OK,
++              "A840 route pack %ux%u mips=%u", c.w, c.h, c.mips);
++    }
++    if (!enabled) {
++        NmA740Ubwc4Layout L{};
++        CHECK(nm_a740_compute_ubwc4_layout(256, 256, NM_FMT_BGRA8_UNORM, 1, 1, 1, &L) == NM_EMIT_OK,
++              "ubwc-mip-off: single-mip UBWC still computes");
++        NmA740TextureDescParams tp{};
++        tp.gpu_va = 0x0000000110000000ULL;
++        tp.width = 256; tp.height = 256; tp.depth_or_layers = 1; tp.stride_bytes = 1024;
++        tp.mip_levels = 4; tp.sample_count = 1; tp.pixel_format = NM_FMT_BGRA8_UNORM;
++        tp.layout = NM_LAYOUT_UBWC_4; tp.tex_type = NM_A740_TEX_2D;
++        uint32_t a6[16]{};
++        CHECK(nm_a740_pack_texture_descriptor(&tp, a6) == NM_EMIT_ERR_UNSUPPORTED_FEATURE,
++              "ubwc-mip-off: mipmapped UBWC descriptor refused exactly as before");
++    }
++}
++
+ } // namespace
+ 
+ int main(int argc, char **argv) {
+     static const char *const kModes[] = {"on",        "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
+                                          "fsync-on",  "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm",
+                                          "first-off", "first-2",    "vsc-on",    "vsc-off", "narrow-on", "narrow-off",
+-                                         "lrzdir-on", "lrzdir-off", "perfctr-on", "perfctr-off", "dsres-on", "dsres-off"};
++                                         "lrzdir-on", "lrzdir-off", "perfctr-on", "perfctr-off", "dsres-on", "dsres-off",
++                                         "ubwc-mip-on", "ubwc-mip-off"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+         std::fprintf(stderr,
+                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+                      "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
+-                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off [batch-dir]\n",
++                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off [batch-dir]\n",
+                      argv[0]);
+         return 2;
+     }
+@@ -1896,6 +1997,22 @@ int main(int argc, char **argv) {
+                     "ones too; fetch passes and the A830 keep GMEM\n");
+         return 0;
+     }
++    // iceland NM-P1: ubwc-mip-on/ubwc-mip-off run only the mipmapped-UBWC cases (caller sets
++    // NM_A840_UBWC_MIP=0 for ubwc-mip-off; the layout switch is read once per process).
++    const bool ubwc_mip_on = std::strcmp(argv[1], "ubwc-mip-on") == 0;
++    const bool ubwc_mip_off = std::strcmp(argv[1], "ubwc-mip-off") == 0;
++    if (ubwc_mip_on || ubwc_mip_off) {
++        test_ubwc_mip(ubwc_mip_on);
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: mipmapped UBWC %s: %s\n", argv[1],
++                    ubwc_mip_on ? "mips=2/3/4 (+11) layouts match Mesa fdl6 per-mip tables incl. <16px "
++                                  "linear fallback; A840 descriptors decode to fdl level-0 metrics"
++                                : "NM_A840_UBWC_MIP=0: mips>1 UBWC refused exactly as before, mips=1 computes");
++        return 0;
++    }
+     // iceland NM-B7: dsres-on/dsres-off run only the DS-resolve cases (caller sets
+     // NM_A840_DSRESOLVE=0 for dsres-off; default on gen8).
+     const bool dsres_on = std::strcmp(argv[1], "dsres-on") == 0;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 225a6f8..aef9602 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1033,6 +1033,9 @@ NM_V2_A840_FEATURE_ENV(etc2, "NM_A840_ETC2")
+ NM_V2_A840_FEATURE_ENV(xr10, "NM_A840_XR10")
+ NM_V2_A840_FEATURE_ENV(ubwc_depth, "NM_A840_UBWC_DEPTH")
+ NM_V2_A840_FEATURE_ENV(ubwc_tex, "NM_A840_UBWC_TEX")
++// iceland NM-P1 (rank 14): mipmapped UBWC textures on gen8 (C++ layout reads the same
++// variable; nm_a740_ubwc_mip_enabled). =0 restores the mips==1-only creation gates below.
++NM_V2_A840_FEATURE_ENV(ubwc_mip, "NM_A840_UBWC_MIP")
+ // iceland NMF2 (Batch 2): same read-once pattern; the pm4 emitter reads NM_A840_MSAA8 too.
+ NM_V2_A840_FEATURE_ENV(msaa8, "NM_A840_MSAA8")
+ // iceland NMF3 (Batch 3): YUV answers, the working-set cap and the custom border colour, same
+@@ -14765,7 +14768,12 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+         const char *e = getenv("NATIVE_METAL_DISABLE_HEAP_CS_ONLY_UBWC");
+         return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+     }();
+-    if (sDisableHeapTiled || is3D || mips != 1 || slices != 1 || sampleCount != 1) {
++    // NM-P1 (rank 14): mipmapped heap UBWC on gen8 with NM_A840_UBWC_MIP (sampled/storage
++    // only; heap render targets keep the linear mip chain because batch attachments carry
++    // no mip level for the emitter to address level 0 of a mipmapped UBWC image safely).
++    const BOOL mipUbwcOk = (mips == 1) ||
++        (nm_v2_a840_ubwc_mip_enabled(chip_id) && mips <= 15 && (desc.usage & MTLTextureUsageRenderTarget) == 0);
++    if (sDisableHeapTiled || is3D || !mipUbwcOk || slices != 1 || sampleCount != 1) {
+         return NM_LAYOUT_LINEAR;
+     }
+     if ((desc.textureType != MTLTextureType2D &&
+@@ -14801,7 +14809,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+     if (wantUbwc) {
+         NmA740Ubwc4Layout ubwc{};
+         if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height,
+-                                         fmt, 1u, 1u, 1u, &ubwc) == NM_EMIT_OK) {
++                                         fmt, 1u, (uint32_t)mips, 1u, &ubwc) == NM_EMIT_OK) {
+             return NM_LAYOUT_UBWC_4;
+         }
+     }
+@@ -14885,12 +14893,14 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+     } else if (heapColorLayout == NM_LAYOUT_UBWC_4) {
+         NmA740Ubwc4Layout ubwc{};
+         if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+-                                         1u, 1u, 1u, &ubwc) != NM_EMIT_OK) {
++                                         1u, (uint32_t)mips, 1u, &ubwc) != NM_EMIT_OK) {
+             return nil;
+         }
+         layout = NM_LAYOUT_UBWC_4;
+         pitch = ubwc.pixel_pitch;
+-        layerSizeBytes = (uint32_t)ubwc.total_bo_bytes;
++        // NM-P1: for mipmapped UBWC the layer (slice) stride is the fdl6 pixel layer size
++        // (all mip levels of one layer), not the whole BO total.
++        layerSizeBytes = (mips > 1) ? ubwc.pixel_layer_size : (uint32_t)ubwc.total_bo_bytes;
+         totalBytes = ubwc.total_bo_bytes;
+         align = 4096ULL;
+     } else if (heapColorLayout == NM_LAYOUT_TILED_6_3) {
+@@ -32364,11 +32374,18 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+                              nm_v2_a840_ubwc_depth_enabled(st->_devInfo.chip_id);
+     const BOOL ubwcTexOk = !nm_v2_chip_ubwc_color_targets_only(st->_devInfo.chip_id) ||
+                            nm_v2_a840_ubwc_tex_enabled(st->_devInfo.chip_id);
++    // NM-P1 (rank 14): gen8 mipmapped UBWC colour textures (sampled/storage, never depth,
++    // never RT -- batch attachments cannot address mip levels yet) behind NM_A840_UBWC_MIP.
++    const BOOL ubwcMipEligible =
++        mips > 1 && mips <= 15 && !isDepthStencil && sampleCount == 1 &&
++        (desc.usage & MTLTextureUsageRenderTarget) == 0 &&
++        nm_v2_a840_ubwc_mip_enabled(st->_devInfo.chip_id) && ubwcTexOk &&
++        (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless);
+     const BOOL ubwcEligible =
+         !sDisableUbwc &&
+         nm_v2_chip_uses_ubwc4(st->_devInfo.chip_id) &&
+         is2dOrMsaa &&
+-        mips == 1 && layers == 1 &&
++        (mips == 1 || ubwcMipEligible) && layers == 1 &&
+         desc.width >= NM_A740_UBWC_MIN_WIDTH &&
+         ((isDepthStencil && nm_v2_is_depth_ubwc_format(fmt) &&
+           ubwcDepthOk &&
+@@ -32379,11 +32396,11 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+           (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless)));
+     if (ubwcEligible &&
+         nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+-                                     (uint32_t)sampleCount, 1, 1, &ubwc) == NM_EMIT_OK) {
++                                     (uint32_t)sampleCount, (uint32_t)mips, 1, &ubwc) == NM_EMIT_OK) {
+         NmV2ResourceInfo info{};
+         uint64_t poolEpoch = 0ULL;
+         const BOOL poolEligible =
+-            (ubwc.total_bo_bytes >= kNMV2OwnedPoolTexMinBytes && ubwc.total_bo_bytes <= nm_v2_owned_tex_pool_max_single_bytes());
++            (mips == 1 && ubwc.total_bo_bytes >= kNMV2OwnedPoolTexMinBytes && ubwc.total_bo_bytes <= nm_v2_owned_tex_pool_max_single_bytes());
+         BOOL gotBo = NO;
+         if (poolEligible &&
+             [st _popOwnedBoForKind:NM_RES_TEXTURE_2D
+@@ -32456,6 +32473,22 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+                     return nil;
+                 }
+             }
++            if (mips > 1) {
++                // NM-P1: fresh mipmapped UBWC BO -- re-init the full fdl6 flag plane (every
++                // tiled level) to 0xFF uncompressed before the texture escapes. The backend
++                // alloc-time exact-size inference already does this; the mip-aware reset is
++                // the belt-and-braces guarantee (and fails closed if it cannot).
++                if (nm_v2_resource_reset_ubwc_flags_mip(st->_dev, info.token_id, info.token_generation,
++                                                        info.token_kind, info.token_flags,
++                                                        (uint32_t)desc.width, (uint32_t)desc.height, fmt,
++                                                        (uint32_t)sampleCount, ubwc.pixel_pitch,
++                                                        (uint32_t)mips) != NM_V2_OK) {
++                    nm_v2_resource_destroy(st->_dev, info.token_id, info.token_generation,
++                                           info.token_kind, info.token_flags);
++                    nm_v2_log_nil_tex("newTextureWithDescriptor:", "ubwc_mip_flag_init_err", desc, fmt, 0, st->_dev);
++                    return nil;
++                }
++            }
+             NMV2Texture *tex = [[NMV2Texture alloc] init];
+             tex->_device = (id<MTLDevice>)self;
+             tex->_backendBox = st->_backendBox;
+@@ -32463,6 +32496,9 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+             tex->_desc = [desc copy];
+             tex->_bytesPerRow = ubwc.pixel_pitch;
+             tex->_bytesPerImage = (NSUInteger)ubwc.total_bo_bytes;
++            if (mips > 1) {
++                tex->_layerSizeBytes = ubwc.pixel_layer_size;
++            }
+             tex->_bufferOffset = 0;
+             tex->_nmPixelFormat = fmt;
+             tex->_layout = NM_LAYOUT_UBWC_4;
+@@ -33659,7 +33695,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+     if (heapColorLayout == NM_LAYOUT_UBWC_4) {
+         NmA740Ubwc4Layout ubwc{};
+         if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+-                                         1u, 1u, 1u, &ubwc) == NM_EMIT_OK) {
++                                         1u, (uint32_t)mips, 1u, &ubwc) == NM_EMIT_OK) {
+             return MTLSizeAndAlign{ (NSUInteger)ubwc.total_bo_bytes, 4096u };
+         }
+     } else if (heapColorLayout == NM_LAYOUT_TILED_6_3) {
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index 04ce5f7..34c2a6d 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -778,6 +778,14 @@ int32_t nm_v2_resource_reset_ubwc_flags(NmV2Device *dev,
+                                         uint16_t pixel_format, uint32_t sample_count,
+                                         uint32_t stride_bytes);
+ 
++/* NM-P1 (rank 14): mip-aware UBWC flag-plane re-init for mipmapped UBWC surfaces. */
++int32_t nm_v2_resource_reset_ubwc_flags_mip(NmV2Device *dev,
++                                            uint64_t token_id, uint32_t token_gen,
++                                            uint16_t token_kind, uint16_t token_flags,
++                                            uint32_t width, uint32_t height,
++                                            uint16_t pixel_format, uint32_t sample_count,
++                                            uint32_t stride_bytes, uint32_t mip_levels);
++
+ /* nm04a: Single-lock batched draw-state + draw FFI call. */
+ #define NM_V2_DRAW_BUNDLE_BIND_PIPELINE    (1u << 0)
+ #define NM_V2_DRAW_BUNDLE_FS_PREFETCH      (1u << 1)
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index 5395f6e..e725f91 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -1412,6 +1412,22 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         pixel_format: u16,
+         sample_count: u32,
+         stride_bytes: u32,
++    ) -> Result<(), XnuAdrenoError> {
++        self.reset_ubwc_flag_plane_mip(token, width, height, pixel_format, sample_count, stride_bytes, 1)
++    }
++
++    /// NM-P1 (rank 14): mip-aware variant of `reset_ubwc_flag_plane` for mipmapped UBWC
++    /// surfaces (`mip_levels > 1`): the flag plane to re-init to 0xFF is the full
++    /// Mesa fdl6 flag total across all tiled levels, not just level 0.
++    pub fn reset_ubwc_flag_plane_mip(
++        &mut self,
++        token: NmResourceToken,
++        width: u32,
++        height: u32,
++        pixel_format: u16,
++        sample_count: u32,
++        stride_bytes: u32,
++        mip_levels: u32,
+     ) -> Result<(), XnuAdrenoError> {
+         let bo = self
+             .bos
+@@ -1429,7 +1445,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             height,
+             pixel_format,
+             eff_samples,
+-            1,
++            mip_levels.max(1),
+             1,
+         )
+         .filter(|u| u.pixel_pitch == stride_bytes && bo.size_bytes >= u.total_bo_bytes) else {
+@@ -2786,16 +2802,38 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
+                     ));
+                 }
+                 let ubwc_layout = if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
+-                    let Some(u) = [1u32, 2u32, 4u32].into_iter().find_map(|s| {
+-                        metal_plan::compute_ubwc4_layout(
+-                            req.width,
+-                            req.height,
+-                            req.pixel_format,
+-                            s,
+-                            1,
+-                            1,
+-                        )
+-                        .filter(|u| u.pixel_pitch == req.stride_bytes && aligned_sz >= u.total_bo_bytes)
++                    // NM-P1 (rank 14): the alloc request carries no mip count, so infer it by
++                    // exact total-size match over (samples x mips) -- owned mipmapped UBWC
++                    // allocs request exactly the fdl6 total (already 4 KiB aligned). This
++                    // picks the layout whose flag plane gets the fresh-BO 0xFF init below.
++                    // Oversized legacy allocs keep the former mips=1 fit as the fallback.
++                    let exact = [1u32, 2u32, 4u32].into_iter().find_map(|s| {
++                        (1u32..=15).find_map(|m| {
++                            metal_plan::compute_ubwc4_layout(
++                                req.width,
++                                req.height,
++                                req.pixel_format,
++                                s,
++                                m,
++                                1,
++                            )
++                            .filter(|u| {
++                                u.pixel_pitch == req.stride_bytes && u.total_bo_bytes == aligned_sz
++                            })
++                        })
++                    });
++                    let Some(u) = exact.or_else(|| {
++                        [1u32, 2u32, 4u32].into_iter().find_map(|s| {
++                            metal_plan::compute_ubwc4_layout(
++                                req.width,
++                                req.height,
++                                req.pixel_format,
++                                s,
++                                1,
++                                1,
++                            )
++                            .filter(|u| u.pixel_pitch == req.stride_bytes && aligned_sz >= u.total_bo_bytes)
++                        })
+                     }) else {
+                         return Err(XnuAdrenoError::InvalidArgument(
+                             "UBWC 4.0 surface dimensions/stride/size do not match A740 macrotile layout",
+@@ -4492,6 +4530,43 @@ mod tests {
+     /// A recycled UBWC4 texture must look exactly like a freshly allocated one (flag plane 0xFF,
+     /// compressed pixel area zeroed), so the previous owner's compressed stream is never decoded as
+     /// raw pixels by the new owner.
++    #[test]
++    fn reset_ubwc_flag_plane_mip_reinits_all_mip_flags_to_0xff() {
++        let mut backend = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
++        let u = metal_plan::compute_ubwc4_layout(64, 64, PixelFormat::Bgra8Unorm as u16, 1, 4, 1).unwrap();
++        let req = ResourceAllocRequest {
++            kind: ResourceKind::Texture2D as u16,
++            size_bytes: u.total_bo_bytes,
++            align_bytes: 4096,
++            pixel_format: PixelFormat::Bgra8Unorm as u16,
++            layout: ImageLayout::Ubwc4 as u16,
++            width: 64,
++            height: 64,
++            stride_bytes: u.pixel_pitch,
++            visibility: NmVisibilityContract {
++                coherency_mode: CoherencyMode::OwnedCoherent as u32,
++                cpu_access_mask: 3,
++                gpu_access_mask: 3,
++                capability_flags: 0,
++            },
++            external_handle: None,
++        };
++        let bo = backend.allocate_or_import(&req).unwrap();
++        let (ptr, len) = backend.bo_cpu_ptr(bo.token).unwrap();
++        assert!((len as u64) >= u.total_bo_bytes);
++        let flags = unsafe { core::slice::from_raw_parts(ptr, u.flag_total_bytes as usize) };
++        assert!(flags.iter().all(|&b| b == 0xFF), "fresh mipmapped UBWC flag plane must be 0xFF");
++        unsafe {
++            core::ptr::write_bytes(ptr, 0x11, u.flag_total_bytes as usize);
++        }
++        backend
++            .reset_ubwc_flag_plane_mip(bo.token, 64, 64, PixelFormat::Bgra8Unorm as u16, 1, u.pixel_pitch, 4)
++            .unwrap();
++        let flags = unsafe { core::slice::from_raw_parts(ptr, u.flag_total_bytes as usize) };
++        assert!(flags.iter().all(|&b| b == 0xFF), "mip reset must re-init every tiled level flag");
++        backend.free_bo(bo.token).unwrap();
++    }
++
+     #[test]
+     fn reset_ubwc_flag_plane_zeroes_pixel_area_like_fresh_bo() {
+         let mut backend = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
+diff --git a/rust/metal-plan/src/layout.rs b/rust/metal-plan/src/layout.rs
+index fe297b0..51455f1 100644
+--- a/rust/metal-plan/src/layout.rs
++++ b/rust/metal-plan/src/layout.rs
+@@ -59,9 +59,12 @@ pub const ADRENO740_UBWC_MIN_WIDTH: u32 = 16;
+ pub const ADRENO740_UBWC_BASE_ALIGN: u64 = 4096;
+ pub const ADRENO740_UBWC_FLAG_PITCH_ALIGN: u32 = 64;
+ pub const ADRENO740_UBWC_FLAG_HEIGHT_ALIGN: u32 = 16;
++pub const ADRENO740_UBWC_FLAG_MIP_H_ALIGN: u32 = 64;
+ pub const ADRENO740_UBWC_FLAG_PLANE_ALIGN: u64 = 4096;
+ pub const ADRENO740_UBWC_UNCOMPRESSED_BYTE: u8 = 0xFF;
+ 
++pub const ADRENO740_UBWC_MAX_MIP_LEVELS: usize = 15;
++
+ /// Bit-exact Rust mirror of `NmA740Ubwc4Layout` (`cpp/pm4-a740/include/pm4_a740/ubwc_a740.h`).
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct Ubwc4Layout {
+@@ -81,6 +84,18 @@ pub struct Ubwc4Layout {
+     pub flag_logh: u32,
+     pub flag_pitch_reg_val: u32,
+     pub total_bo_bytes: u64,
++    /// NM-P1 (rank 14): appended per-mip tables mirroring Mesa `fdl6_layout_image`
++    /// (`slices[]`/`ubwc_slices[]`). Zero past `mip_levels`. `level_linear[lvl]` marks the
++    /// Mesa linear-fallback levels (minified width < 16 texels), which carry no flag slice.
++    pub mip_levels: u32,
++    pub level_linear: [u32; ADRENO740_UBWC_MAX_MIP_LEVELS],
++    pub level_pitch: [u32; ADRENO740_UBWC_MAX_MIP_LEVELS],
++    pub level_pixel_offset: [u32; ADRENO740_UBWC_MAX_MIP_LEVELS],
++    pub level_pixel_size: [u32; ADRENO740_UBWC_MAX_MIP_LEVELS],
++    pub level_flag_pitch: [u32; ADRENO740_UBWC_MAX_MIP_LEVELS],
++    pub level_flag_offset: [u32; ADRENO740_UBWC_MAX_MIP_LEVELS],
++    pub level_flag_size: [u32; ADRENO740_UBWC_MAX_MIP_LEVELS],
++    pub level_flag_pitch_reg_val: [u32; ADRENO740_UBWC_MAX_MIP_LEVELS],
+ }
+ 
+ #[inline]
+@@ -189,7 +204,9 @@ const fn ubwc_blocksize(pixel_format: u16, base_cpp: u32, samples: u32) -> Optio
+ }
+ 
+ /// Computes the exact Adreno 740 UBWC 4.0 layout matching `nm_a740_compute_ubwc4_layout` and
+-/// pinned Mesa `85fda3b36405` (`fd6_layout.c`, `fd6_view.cc`) bit-for-bit.
++/// pinned Mesa `85fda3b36405` (`fd6_layout.c`, `fd6_view.cc`) bit-for-bit, including the
++/// per-mip tables for `mip_levels > 1` (NM-P1 rank 14; the C++ layout additionally gates
++/// multi-mip acceptance behind `NM_A840_UBWC_MIP`, and texture creation gates it to gen8).
+ pub fn compute_ubwc4_layout(
+     width: u32,
+     height: u32,
+@@ -212,7 +229,7 @@ pub fn compute_ubwc4_layout(
+     }
+     let mips = if mip_levels == 0 { 1 } else { mip_levels };
+     let nlayers = if layers == 0 { 1 } else { layers };
+-    if mips > 1 || nlayers > 2048 {
++    if mips as usize > ADRENO740_UBWC_MAX_MIP_LEVELS || nlayers > 2048 {
+         return None;
+     }
+     let base_cpp = base_cpp_ubwc(pixel_format);
+@@ -238,22 +255,97 @@ pub fn compute_ubwc4_layout(
+         return None;
+     }
+     let pitch0 = pitch0_64 as u32;
+-    let h0_aligned = align_up_u32(align_up_u32(height, height_align), 4);
+-    let pixel_layer_size = align_up_u64(
+-        u64::from(h0_aligned) * u64::from(pitch0),
+-        ADRENO740_UBWC_BASE_ALIGN,
+-    );
+ 
+-    let flag_pitch = align_up_u32(ceil_div_u32(width, bw), ADRENO740_UBWC_FLAG_PITCH_ALIGN);
+-    let flag_height_aligned = align_up_u32(ceil_div_u32(height, bh), ADRENO740_UBWC_FLAG_HEIGHT_ALIGN);
+-    let flag_layer_size = align_up_u64(
+-        u64::from(flag_pitch) * u64::from(flag_height_aligned),
+-        ADRENO740_UBWC_FLAG_PLANE_ALIGN,
+-    );
++    // Mesa fdl6_layout_image (fd6_layout.c): with mipmapping the UBWC flag plane is
++    // power-of-two sized and its height alignment is 64; per level, tiled levels align
++    // height + 4 KiB-align the cumulative pixel size and carry a flag slice, while
++    // linear-fallback levels (minified width < 16 texels) do neither. For mips == 1 this
++    // is exactly the former single-level computation.
++    fn next_pow2_u32(v: u32) -> u32 {
++        let mut p = 1u32;
++        while p < v {
++            p <<= 1;
++        }
++        p
++    }
++    let ubwc_w0_tex = if mips > 1 { next_pow2_u32(width) } else { width };
++    let ubwc_h0_tex = if mips > 1 { next_pow2_u32(height) } else { height };
++    let ubwc_h_align = if mips > 1 {
++        ADRENO740_UBWC_FLAG_MIP_H_ALIGN
++    } else {
++        ADRENO740_UBWC_FLAG_HEIGHT_ALIGN
++    };
++    let ubwc_width0 = align_up_u32(ceil_div_u32(ubwc_w0_tex, bw), ADRENO740_UBWC_FLAG_PITCH_ALIGN);
++    let ubwc_height0 = align_up_u32(ceil_div_u32(ubwc_h0_tex, bh), ubwc_h_align);
++
++    let mut level_linear = [0u32; ADRENO740_UBWC_MAX_MIP_LEVELS];
++    let mut level_pitch = [0u32; ADRENO740_UBWC_MAX_MIP_LEVELS];
++    let mut level_pixel_offset = [0u32; ADRENO740_UBWC_MAX_MIP_LEVELS];
++    let mut level_pixel_size = [0u32; ADRENO740_UBWC_MAX_MIP_LEVELS];
++    let mut level_flag_pitch = [0u32; ADRENO740_UBWC_MAX_MIP_LEVELS];
++    let mut level_flag_offset = [0u32; ADRENO740_UBWC_MAX_MIP_LEVELS];
++    let mut level_flag_size = [0u32; ADRENO740_UBWC_MAX_MIP_LEVELS];
++    let mut pixel_cum: u64 = 0;
++    let mut flag_cum: u64 = 0;
++    let mut h0_aligned = 0u32;
++    for lvl in 0..mips {
++        let li = lvl as usize;
++        let lw = (width >> lvl).max(1);
++        let lh = (height >> lvl).max(1);
++        // Mesa: depth/stencil images are tile_all (fd6_layout.c), so they never take the
++        // linear fallback. UBWC-eligible depth formats here are D16/D32F.
++        let level_linear_lvl = lw < 16
++            && pixel_format != PixelFormat::Depth16Unorm as u16
++            && pixel_format != PixelFormat::Depth32Float as u16;
++        let l_pitch = align_up_u32((pitch0 >> lvl).max(1), pitch_align_bytes as u32);
++        let mut nblocksy = lh;
++        if !level_linear_lvl {
++            nblocksy = align_up_u32(nblocksy, height_align);
++        }
++        if lvl + 1 == mips {
++            nblocksy = align_up_u32(nblocksy, 4);
++        }
++        if lvl == 0 {
++            h0_aligned = nblocksy;
++        }
++        let slice_size = u64::from(nblocksy) * u64::from(l_pitch);
++        if pixel_cum > u64::from(u32::MAX) || slice_size > u64::from(u32::MAX) {
++            return None;
++        }
++        level_linear[li] = u32::from(level_linear_lvl);
++        level_pitch[li] = l_pitch;
++        level_pixel_offset[li] = pixel_cum as u32;
++        level_pixel_size[li] = slice_size as u32;
++        pixel_cum += slice_size;
++        if !level_linear_lvl {
++            pixel_cum = align_up_u64(pixel_cum, ADRENO740_UBWC_BASE_ALIGN);
++            let mp = align_up_u32((ubwc_width0 >> lvl).max(1), ADRENO740_UBWC_FLAG_PITCH_ALIGN);
++            let mh = align_up_u32((ubwc_height0 >> lvl).max(1), ubwc_h_align);
++            let m_sz = align_up_u64(u64::from(mp) * u64::from(mh), ADRENO740_UBWC_FLAG_PLANE_ALIGN);
++            if flag_cum > u64::from(u32::MAX) || m_sz > u64::from(u32::MAX) {
++                return None;
++            }
++            level_flag_pitch[li] = mp;
++            level_flag_offset[li] = flag_cum as u32;
++            level_flag_size[li] = m_sz as u32;
++            flag_cum += m_sz;
++        }
++    }
++    let pixel_layer_size = align_up_u64(pixel_cum, ADRENO740_UBWC_BASE_ALIGN);
++    let flag_layer_size = flag_cum;
++    let mut level_flag_pitch_reg_val = [0u32; ADRENO740_UBWC_MAX_MIP_LEVELS];
++    for lvl in 0..mips {
++        let li = lvl as usize;
++        if level_linear[li] == 0 {
++            // Exact A6XX_RB_*_FLAG_BUFFER_PITCH encoding: (pitch >> 6) | (((array_pitch >> 2) >> 7) << 11)
++            level_flag_pitch_reg_val[li] =
++                (level_flag_pitch[li] >> 6) | ((((flag_layer_size as u32) >> 2) >> 7) << 11);
++        }
++    }
+ 
+     if pixel_layer_size > u64::from(u32::MAX)
+         || flag_layer_size > u64::from(u32::MAX)
+-        || ((flag_pitch >> 6) & 0xFFFF_FF80) != 0
++        || ((ubwc_width0 >> 6) & 0xFFFF_FF80) != 0
+         || (((flag_layer_size >> 2) >> 4) & 0xFFFE_0000) != 0
+     {
+         return None;
+@@ -264,7 +356,7 @@ pub fn compute_ubwc4_layout(
+     let total_bo_bytes = flag_total_bytes.checked_add(pixel_total_bytes)?;
+ 
+     // Exact A6XX_RB_*_FLAG_BUFFER_PITCH encoding: (pitch >> 6) | (((flag_layer_size >> 2) >> 7) << 11)
+-    let flag_pitch_reg_val = (flag_pitch >> 6) | ((((flag_layer_size as u32) >> 2) >> 7) << 11);
++    let flag_pitch_reg_val = (ubwc_width0 >> 6) | ((((flag_layer_size as u32) >> 2) >> 7) << 11);
+ 
+     Some(Ubwc4Layout {
+         block_width: bw,
+@@ -275,14 +367,23 @@ pub fn compute_ubwc4_layout(
+         pixel_height_aligned: h0_aligned,
+         pixel_layer_size: pixel_layer_size as u32,
+         pixel_offset: flag_total_bytes,
+-        flag_pitch,
+-        flag_height_aligned,
++        flag_pitch: ubwc_width0,
++        flag_height_aligned: ubwc_height0,
+         flag_layer_size: flag_layer_size as u32,
+         flag_total_bytes,
+         flag_logw: ceil_log2_u32(ceil_div_u32(width, bw)),
+         flag_logh: ceil_log2_u32(ceil_div_u32(height, bh)),
+         flag_pitch_reg_val,
+         total_bo_bytes,
++        mip_levels: mips,
++        level_linear,
++        level_pitch,
++        level_pixel_offset,
++        level_pixel_size,
++        level_flag_pitch,
++        level_flag_offset,
++        level_flag_size,
++        level_flag_pitch_reg_val,
+     })
+ }
+ 
+diff --git a/rust/metal-plan/src/lib.rs b/rust/metal-plan/src/lib.rs
+index 86d4769..e6fb222 100644
+--- a/rust/metal-plan/src/lib.rs
++++ b/rust/metal-plan/src/lib.rs
+@@ -1305,7 +1305,33 @@ mod tests {
+ 
+         // Ineligible widths/formats/mips return None
+         assert!(compute_ubwc4_layout(15, 64, PixelFormat::Bgra8Unorm as u16, 1, 1, 1).is_none());
+-        assert!(compute_ubwc4_layout(256, 256, PixelFormat::Bgra8Unorm as u16, 1, 4, 1).is_none());
++        // NM-P1 rank 14: mipmapped UBWC now computes the Mesa fdl6 per-mip layout.
++        let mip4 = compute_ubwc4_layout(256, 256, PixelFormat::Bgra8Unorm as u16, 1, 4, 1).unwrap();
++        assert_eq!(mip4.mip_levels, 4);
++        assert_eq!(mip4.pixel_pitch, 1024);
++        assert_eq!(mip4.level_pitch, [1024, 512, 256, 256, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
++        assert_eq!(mip4.level_pixel_offset[..4], [0, 262144, 327680, 344064]);
++        assert_eq!(mip4.pixel_layer_size, 352256);
++        assert_eq!(mip4.flag_layer_size, 16384);
++        assert_eq!(mip4.level_flag_offset[..4], [0, 4096, 8192, 12288]);
++        assert_eq!(mip4.level_linear, [0u32; 15]);
++        assert_eq!(mip4.total_bo_bytes, 368640);
++        // Tiny chain crosses the <16px linear-fallback threshold at level 3 (width 8).
++        let tiny = compute_ubwc4_layout(64, 64, PixelFormat::Bgra8Unorm as u16, 1, 4, 1).unwrap();
++        assert_eq!(tiny.level_linear[..4], [0, 0, 0, 1]);
++        assert_eq!(tiny.level_pixel_offset[3], 28672);
++        assert_eq!(tiny.level_pixel_size[3], 2048);
++        assert_eq!(tiny.level_flag_pitch[3], 0);
++        assert_eq!(tiny.pixel_layer_size, 32768);
++        assert_eq!(tiny.flag_layer_size, 12288);
++        // Mesa fd6_layout_test.c a660 testcase: RGBA8 1024x1, 11 levels.
++        let mesa = compute_ubwc4_layout(1024, 1, PixelFormat::Rgba8Unorm as u16, 1, 11, 1).unwrap();
++        assert_eq!(mesa.level_pixel_offset[..11], [0, 65536, 98304, 114688, 122880, 126976, 131072, 135168, 135424, 135680, 135936]);
++        assert_eq!(mesa.level_pitch[..11], [4096, 2048, 1024, 512, 256, 256, 256, 256, 256, 256, 256]);
++        assert_eq!(mesa.level_flag_offset[..7], [0, 4096, 8192, 12288, 16384, 20480, 24576]);
++        assert_eq!(mesa.level_linear[6], 0);
++        assert_eq!(mesa.level_linear[7], 1);
++        assert!(compute_ubwc4_layout(256, 256, PixelFormat::Bgra8Unorm as u16, 1, 16, 1).is_none());
+         assert!(compute_ubwc4_layout(256, 256, PixelFormat::Depth32FloatStencil8 as u16, 1, 1, 1).is_none());
+ 
+         // iceland NMF2 (NM_A840_MSAA8): Mesa fd6_layout.c blocksize table at cpp 32 / <=2cpp@8.
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 7760f87..d87a65b 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -3093,13 +3093,14 @@ pub extern "C" fn nm_v2_resource_reset_ubwc_flags(
+         };
+         let tok = token_from_raw(token_id, token_gen, token_kind, token_flags);
+         let root_tok = g.root_bo_token(tok);
+-        if let Err(e) = g.backend.reset_ubwc_flag_plane(
++        if let Err(e) = g.backend.reset_ubwc_flag_plane_mip(
+             root_tok,
+             width,
+             height,
+             pixel_format,
+             sample_count,
+             stride_bytes,
++            1,
+         ) {
+             g.last_error = format!("reset_ubwc_flag_plane(tok={}) failed: {:?}", root_tok.id, e);
+             return NM_V2_ERR_BACKEND;
+@@ -3112,6 +3113,53 @@ pub extern "C" fn nm_v2_resource_reset_ubwc_flags(
+     })
+ }
+ 
++/// NM-P1 (rank 14): mip-aware UBWC flag-plane re-init (`mip_levels > 1` re-inits the full
++/// fdl6 flag total). Append-only sibling of `nm_v2_resource_reset_ubwc_flags` (which stays
++/// mips=1); gen8 mipmapped owned textures call this after a fresh alloc.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_resource_reset_ubwc_flags_mip(
++    dev: *mut NmV2Device,
++    token_id: u64,
++    token_gen: u32,
++    token_kind: u16,
++    token_flags: u16,
++    width: u32,
++    height: u32,
++    pixel_format: u16,
++    sample_count: u32,
++    stride_bytes: u32,
++    mip_levels: u32,
++) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() || token_id == 0 || width == 0 || height == 0 {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let d = unsafe { &*dev };
++        let Ok(mut g) = d.inner.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        let tok = token_from_raw(token_id, token_gen, token_kind, token_flags);
++        let root_tok = g.root_bo_token(tok);
++        if let Err(e) = g.backend.reset_ubwc_flag_plane_mip(
++            root_tok,
++            width,
++            height,
++            pixel_format,
++            sample_count,
++            stride_bytes,
++            mip_levels.max(1),
++        ) {
++            g.last_error = format!("reset_ubwc_flag_plane_mip(tok={}) failed: {:?}", root_tok.id, e);
++            return NM_V2_ERR_BACKEND;
++        }
++        g.cache.mark_cpu_written(tok);
++        if root_tok != tok {
++            g.cache.mark_cpu_written(root_tok);
++        }
++        NM_V2_OK
++    })
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_resource_mark_cpu_written(
+     dev: *mut NmV2Device,
+-- 
+2.43.0
+

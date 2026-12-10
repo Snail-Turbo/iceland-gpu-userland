@@ -1,0 +1,289 @@
+From 23e85893e8355cdcabe9aa65e9c94e9cbb70cd28 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 14:27:17 +0200
+Subject: [PATCH 2/8] mesa: carry !47276 (nir-optest fixes) as patch 0007 on
+ pin 1b7dfc3d
+
+Cherry-pick of Mesa MR !47276 (MIT, open), 5 commits tip
+2c2d0241e389ab63792619a83afefdd19237466f, base 4a8bf17d0347 (the !47215
+head already in pin 1b7dfc3d56f4): icsel_eqz in lower_bit_size, NIR
+find_lsb lowering replacing the home-rolled one, imadsh_mix16_ir3
+const-eval fix + rename. Applied with git apply zero fuzz/conflicts on
+top of patch 0006. Pin and vendored registers unchanged
+(verify_mesa_pin PASS); carried list in manifests/mesa_pin.json;
+compiler revision strings gain +47276.
+---
+ .../include/air_to_nir/compiler_revision.h    |   2 +-
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp        |   6 +-
+ cpp/air-to-nir/tests/test_air_v6_unit.cpp     |   4 +-
+ cpp/compiler-shim/src/compiler_shim.cpp       |   2 +-
+ manifests/mesa_pin.json                       |  15 ++
+ .../0007-ir3-nir-optest-fixes-mr47276.patch   | 142 ++++++++++++++++++
+ rust/metal-plan/src/lib.rs                    |   2 +-
+ rust/native-metal-v2-ffi/src/lib.rs           |   2 +-
+ 8 files changed, 166 insertions(+), 9 deletions(-)
+ create mode 100644 patches/0007-ir3-nir-optest-fixes-mr47276.patch
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/compiler_revision.h b/cpp/air-to-nir/include/air_to_nir/compiler_revision.h
+index 9a00ab2..078d418 100644
+--- a/cpp/air-to-nir/include/air_to_nir/compiler_revision.h
++++ b/cpp/air-to-nir/include/air_to_nir/compiler_revision.h
+@@ -17,7 +17,7 @@
+ // NM_AIR_DISABLE_PREAMBLE_CONSTS; each ends with the suffix below. NM_AIR_COMPILER_REVISION is the default one (both
+ // switches unset).
+ #define NM_AIR_ICELAND_REVISION_SUFFIX "+iceland-" NM_ICELAND_BUILD_TAG
+-#define NM_AIR_COMPILER_REVISION_BASE "air-to-nir-v34-a750r3-up67-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224"
++#define NM_AIR_COMPILER_REVISION_BASE "air-to-nir-v34-a750r3-up67-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276"
+ #define NM_AIR_COMPILER_REVISION NM_AIR_COMPILER_REVISION_BASE NM_AIR_ICELAND_REVISION_SUFFIX
+ 
+ #ifdef __cplusplus
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 4d2e9c1..66854bf 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -42,11 +42,11 @@ bool preamble_consts_disabled() {
+ // iceland CACHEKEY (patch 0032): each revision ends "+iceland-<build tag>", see air_to_nir/compiler_revision.h
+ constexpr const char *kRevisionAliasRtPre = NM_AIR_COMPILER_REVISION;
+ constexpr const char *kRevisionNoAliasRtPre =
+-    "air-to-nir-v34-a750r3-up67-noaliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224" NM_AIR_ICELAND_REVISION_SUFFIX;
++    "air-to-nir-v34-a750r3-up67-noaliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276" NM_AIR_ICELAND_REVISION_SUFFIX;
+ constexpr const char *kRevisionAliasRtNoPre =
+-    "air-to-nir-v34-a750r3-up67-aliasrt-nopreimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224" NM_AIR_ICELAND_REVISION_SUFFIX;
++    "air-to-nir-v34-a750r3-up67-aliasrt-nopreimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276" NM_AIR_ICELAND_REVISION_SUFFIX;
+ constexpr const char *kRevisionNoAliasRtNoPre =
+-    "air-to-nir-v34-a750r3-up67-noaliasrt-nopreimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224" NM_AIR_ICELAND_REVISION_SUFFIX;
++    "air-to-nir-v34-a750r3-up67-noaliasrt-nopreimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276" NM_AIR_ICELAND_REVISION_SUFFIX;
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+diff --git a/cpp/air-to-nir/tests/test_air_v6_unit.cpp b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+index d8304fc..c56c553 100644
+--- a/cpp/air-to-nir/tests/test_air_v6_unit.cpp
++++ b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+@@ -1641,8 +1641,8 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
+ 
+     // iceland CACHEKEY: the revision now ends "+iceland-<build tag>" (air_to_nir/compiler_revision.h)
+     if (std::strcmp(nm_air_compiler_revision(), NM_AIR_COMPILER_REVISION) != 0 ||
+-        std::strncmp(nm_air_compiler_revision(), "air-to-nir-v34-a750r3-up67-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+iceland-",
+-                     sizeof("air-to-nir-v34-a750r3-up67-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+iceland-") - 1) != 0) {
++        std::strncmp(nm_air_compiler_revision(), "air-to-nir-v34-a750r3-up67-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276+iceland-",
++                     sizeof("air-to-nir-v34-a750r3-up67-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276+iceland-") - 1) != 0) {
+         std::fprintf(stderr, "[FAIL] v10 const-buf expected v34-a750r3-up67 compiler revision for cache invalidation, got '%s'\n",
+                      nm_air_compiler_revision());
+         return false;
+diff --git a/cpp/compiler-shim/src/compiler_shim.cpp b/cpp/compiler-shim/src/compiler_shim.cpp
+index a96863f..5bb1c57 100644
+--- a/cpp/compiler-shim/src/compiler_shim.cpp
++++ b/cpp/compiler-shim/src/compiler_shim.cpp
+@@ -70,7 +70,7 @@ static_assert(sizeof(nir_instr_type) == 1,
+ 
+ namespace {
+ 
+-constexpr const char *kCompilerRev = "mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224";
++constexpr const char *kCompilerRev = "mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276";
+ 
+ // Self-contained FIPS 180-4 SHA-256 (zero external dependencies).
+ void sha256_compute(const uint8_t *data, size_t len, uint8_t out[32]) {
+diff --git a/manifests/mesa_pin.json b/manifests/mesa_pin.json
+index 72cc843..50362e3 100644
+--- a/manifests/mesa_pin.json
++++ b/manifests/mesa_pin.json
+@@ -202,6 +202,21 @@
+         "064e7c13dff11fa4596ecdb11de374f39333ba2b",
+         "e82df2b6e7e6053517880b3bf1e96fa2a99ce36a"
+       ]
++    },
++    {
++      "patch": "patches/0007-ir3-nir-optest-fixes-mr47276.patch",
++      "kind": "upstream-mr-cherry-pick",
++      "merge_request": 47276,
++      "state_at_carry": "open",
++      "tip_commit": "2c2d0241e389ab63792619a83afefdd19237466f",
++      "base_commit": "4a8bf17d03473330ade442d7aa18623b9170a551",
++      "commits": [
++        "1b9a9e73bab85d2f740dfc253be20ab9c1506df4",
++        "2123cf4dfe167c04c0d17c55ab56bf7b65639c83",
++        "89ce503cb8b989dfd213056a854db97ec671e472",
++        "7077652d8f1a57c213070dfe318e6fc828d088d5",
++        "2c2d0241e389ab63792619a83afefdd19237466f"
++      ]
+     }
+   ]
+ }
+diff --git a/patches/0007-ir3-nir-optest-fixes-mr47276.patch b/patches/0007-ir3-nir-optest-fixes-mr47276.patch
+new file mode 100644
+index 0000000..aa994c5
+--- /dev/null
++++ b/patches/0007-ir3-nir-optest-fixes-mr47276.patch
+@@ -0,0 +1,142 @@
++From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
++Subject: [PATCH] ir3: fix issues caught by nir-optest (Mesa !47276)
++
++
++Cherry-pick of Mesa merge request !47276 (MIT, open at carry time),
++5 commits, tip 2c2d0241e389ab63792619a83afefdd19237466f:
++  1b9a9e73bab8 nir: Rename imadsh_mix16 to be a vendor-specific _ir3 opcode.
++  2123cf4dfe16 nir: Correct imadsh_mix16_ir3 constant evaluation.
++  89ce503cb8b9 nir: Add a lowering for find_lsb with ufind_msb_rev and bitfield_reverse.
++  7077652d8f1a ir3: Use NIR lowering for find_lsb instead of home-rolled.
++  2c2d0241e389 ir3: Add missing icsel_eqz to lower_bit_size.
++MR base 4a8bf17d0347 (the !47215 head already in pin 1b7dfc3d56f4).
++Applied with git apply, zero fuzz/conflicts, on top of patch 0006.
++Pinned Mesa commit: 1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49 (mesa/mesa main)
++---
++
++diff --git a/src/compiler/nir/nir_opcodes.py b/src/compiler/nir/nir_opcodes.py
++index 4d8a88d..172b193 100644
++--- a/src/compiler/nir/nir_opcodes.py
+++++ b/src/compiler/nir/nir_opcodes.py
++@@ -1476,9 +1476,9 @@ binop("amul", tint, _2src_commutative + associative, "src0 * src1")
++ # ir3-specific instruction that maps directly to mul-add shift high mix,
++ # (IMADSH_MIX16 i.e. al * bh << 16 + c). It is used for lowering integer
++ # multiplication (imul) on Freedreno backend..
++-opcode("imadsh_mix16", 0, tint32,
+++opcode("imadsh_mix16_ir3", 0, tint32,
++        [0, 0, 0], [tint32, tint32, tint32], False, "", """
++-dst = (((int32_t)(((uint32_t)src0 & 0x0000ffff) << 16) * (src1 & 0xffff0000)) >> 16) + src2;
+++dst = (((uint32_t)src0 & 0xffff) * ((uint32_t)src1 >> 16) << 16) + src2;
++ """)
++ 
++ # ir3-specific instruction that maps directly to ir3 mad.s24.
++diff --git a/src/compiler/nir/nir_opt_algebraic.py b/src/compiler/nir/nir_opt_algebraic.py
++index aea3d5b..74bc93a 100644
++--- a/src/compiler/nir/nir_opt_algebraic.py
+++++ b/src/compiler/nir/nir_opt_algebraic.py
++@@ -2840,6 +2840,12 @@ optimizations.extend([
++     ('ufind_msb', ('iand', 'value', ('ineg', 'value'))),
++     'options->lower_find_lsb'),
++ 
+++   # Widen before reversing, so that the lowest bit lands in bit 31.  (64-bit
+++   # values were handled above.)
+++   (('find_lsb', 'value'),
+++    ('ufind_msb_rev', ('bitfield_reverse', ('u2u32', 'value'))),
+++    'options->lower_find_lsb && options->has_find_msb_rev && !options->lower_bitfield_reverse'),
+++
++    (('find_lsb', 'value'),
++     ('ufind_msb', ('u2u32', ('iand', 'value', ('ineg', 'value')))),
++     'options->lower_find_lsb'),
++@@ -3617,8 +3623,8 @@ optimizations += [
++    # 'al * bl': If either 'al' or 'bl' is zero, return zero.
++    (('umul_16x16', '#a(is_lower_half_zero)', 'b'), (0)),
++    # '(al * bh) << 16 + c': If either 'al' or 'bh' is zero, return 'c'.
++-   (('imadsh_mix16', '#a@32(is_lower_half_zero)', 'b@32', 'c@32'), ('c')),
++-   (('imadsh_mix16', 'a@32', '#b@32(is_upper_half_zero)', 'c@32'), ('c')),
+++   (('imadsh_mix16_ir3', '#a@32(is_lower_half_zero)', 'b@32', 'c@32'), ('c')),
+++   (('imadsh_mix16_ir3', 'a@32', '#b@32(is_upper_half_zero)', 'c@32'), ('c')),
++ ]
++ 
++ # These kinds of sequences can occur after nir_opt_peephole_select.
++diff --git a/src/freedreno/ir3/ir3_compiler.c b/src/freedreno/ir3/ir3_compiler.c
++index 88cad27..e6198c5 100644
++--- a/src/freedreno/ir3/ir3_compiler.c
+++++ b/src/freedreno/ir3/ir3_compiler.c
++@@ -126,6 +126,7 @@ static const nir_shader_compiler_options ir3_base_options = {
++    .lower_fmod = true,
++    .lower_fdiv = true,
++    .lower_isign = true,
+++   .lower_find_lsb = true,
++    .lower_ifind_msb = true,
++    .lower_ufind_msb = true,
++    .lower_mul_high = true,
++diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
++index 8323168..cc8c8d1 100644
++--- a/src/freedreno/ir3/ir3_compiler_nir.c
+++++ b/src/freedreno/ir3/ir3_compiler_nir.c
++@@ -978,7 +978,7 @@ emit_alu(struct ir3_context *ctx, nir_alu_instr *alu)
++    case nir_op_umul_16x16:
++       dst = ir3_MULL_U_rpt(b, dst_sz, src[0], 0, src[1], 0);
++       break;
++-   case nir_op_imadsh_mix16:
+++   case nir_op_imadsh_mix16_ir3:
++       if (use_shared) {
++          struct ir3_instruction_rpt sixteen =
++             create_immed_shared_rpt(b, dst_sz, 16, true);
++@@ -1220,10 +1220,6 @@ emit_alu(struct ir3_context *ctx, nir_alu_instr *alu)
++    case nir_op_ifind_msb_rev:
++       dst = ir3_CLZ_S_rpt(b, dst_sz, src[0], 0);
++       break;
++-   case nir_op_find_lsb:
++-      dst = ir3_BFREV_B_rpt(b, dst_sz, src[0], 0);
++-      dst = ir3_CLZ_B_rpt(b, dst_sz, dst, 0);
++-      break;
++    case nir_op_bitfield_reverse:
++       dst = ir3_BFREV_B_rpt(b, dst_sz, src[0], 0);
++       break;
++diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
++index ed05c8f..c60a917 100644
++--- a/src/freedreno/ir3/ir3_nir.c
+++++ b/src/freedreno/ir3/ir3_nir.c
++@@ -234,6 +234,10 @@ ir3_nir_should_vectorize_mem(unsigned align_mul, unsigned align_offset,
++    return true;
++ }
++ 
+++/* 8-bit values in ir3 are treated as half-regs containing (undef, low 8 bits).
+++ * So, we lower any operations whose results would be affected by the high 8
+++ * bits (or ops with a bit count arg, which should be masked to & 7 not & 15).
+++ */
++ static unsigned
++ ir3_lower_bit_size(const nir_instr *instr, UNUSED void *data)
++ {
++@@ -271,6 +275,7 @@ ir3_lower_bit_size(const nir_instr *instr, UNUSED void *data)
++       case nir_op_ushr:
++          return alu->def.bit_size == 8 ? 16 : 0;
++       case nir_op_bitfield_reverse:
+++         /* BFREV.B always operates in 32 bits, even with half-reg src and dst */
++          return alu->def.bit_size < 32 ? 32 : 0;
++       case nir_op_ieq:
++       case nir_op_ige:
++@@ -278,6 +283,7 @@ ir3_lower_bit_size(const nir_instr *instr, UNUSED void *data)
++       case nir_op_ine:
++       case nir_op_uge:
++       case nir_op_ult:
+++      case nir_op_icsel_eqz:
++       case nir_op_bit_count:
++       case nir_op_bitz:
++       case nir_op_bitnz:
++diff --git a/src/freedreno/ir3/ir3_nir_imul.py b/src/freedreno/ir3/ir3_nir_imul.py
++index 802aa49..cdbdfda 100644
++--- a/src/freedreno/ir3/ir3_nir_imul.py
+++++ b/src/freedreno/ir3/ir3_nir_imul.py
++@@ -7,8 +7,8 @@ import argparse
++ import sys
++ 
++ imul_lowering = [
++-        (('imul', 'a@32', 'b@32'), ('imadsh_mix16', 'b', 'a', ('imadsh_mix16', 'a', 'b', ('umul_16x16', 'a', 'b')))),
++-        (('umul_32x16', 'a', 'b'), ('imadsh_mix16', 'b', 'a', ('umul_16x16', 'a', 'b'))),
+++        (('imul', 'a@32', 'b@32'), ('imadsh_mix16_ir3', 'b', 'a', ('imadsh_mix16_ir3', 'a', 'b', ('umul_16x16', 'a', 'b')))),
+++        (('umul_32x16', 'a', 'b'), ('imadsh_mix16_ir3', 'b', 'a', ('umul_16x16', 'a', 'b'))),
++         # We want to run the imad24 rule late so that it doesn't fight
++         # with constant folding the (imul24, a, b).  Since this pass is
++         # run late, and this is kinda imul related, this seems like a
+diff --git a/rust/metal-plan/src/lib.rs b/rust/metal-plan/src/lib.rs
+index 0d5e2ee..47fd2c5 100644
+--- a/rust/metal-plan/src/lib.rs
++++ b/rust/metal-plan/src/lib.rs
+@@ -456,7 +456,7 @@ mod tests {
+         // PipelineCacheKey rejects missing linked functions (Contract 7)
+         let mut key = PipelineCacheKeyInput {
+             chip_id: ADRENO740_CHIP_ID,
+-            compiler_rev: "mesa-1b7dfc3d56f4+47224".into(),
++            compiler_rev: "mesa-1b7dfc3d56f4+47224+47276".into(),
+             shader_abi: 1,
+             shader_content_hash: [1u8; 32],
+             function_constants_hash: [2u8; 32],
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index ed407d5..a68257b 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -10511,7 +10511,7 @@ mod tests {
+         assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000), NM_V2_OK);
+ 
+         // 10-dimension PipelineCacheKey FFI + Contract 7 missing linked function rejection
+-        let rev = b"air-to-nir-mesa-1b7dfc3d+47224\0";
++        let rev = b"air-to-nir-mesa-1b7dfc3d+47224+47276\0";
+         let sh = [0x11u8; 32];
+         let fc = [0x22u8; 32];
+         let rl = [0x33u8; 32];
+-- 
+2.43.0
+

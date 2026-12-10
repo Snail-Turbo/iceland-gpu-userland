@@ -18,7 +18,7 @@
     "patches": "unixnu/scripts/data/adreno-compiler-inputs.json"
   },
   "mesa_nm": {
-    "note": "the nm job only (NativeMetal): since 9 Dec 2026 (patch 0059) Mesa main at base gives tree directly (no mesa-iceland-nm series applied by this job; the gen8/ir3 fixes that series carried are merged upstream); since patch 0060 the base is 1b7dfc3d56f4 (contains !47215 wave occupancy, merged 9 Dec); pin is the base commit id in NativeMetal's revision strings; the job then applies NativeMetal's own patches/000* (refreshed for this base in 0060)",
+    "note": "the nm job only (NativeMetal): since 9 Dec 2026 (patch 0059) Mesa main at base gives tree directly (no mesa-iceland-nm series applied by this job; the gen8/ir3 fixes that series carried are merged upstream); since patch 0060 the base is 1b7dfc3d56f4 (contains !47215 wave occupancy, merged 9 Dec); pin is the base commit id in NativeMetal's revision strings; the job then applies NativeMetal's own patches/000* (refreshed for this base in 0060); since patch 0070 (10 Dec 2026) the carried Mesa MRs !47224/!47276/!47185 ride as NativeMetal's own patches/0006-0008 on the same pin 1b7dfc3d (base/tree unchanged)",
     "mirror": "https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa",
     "base_ref": "main",
     "base": "1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49",

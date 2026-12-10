@@ -1,0 +1,250 @@
+From 83e252e85b27b9609001bdd3f7f29d9911d5b885 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 14:28:15 +0200
+Subject: [PATCH 4/8] metal-plan: autotune groundwork - count
+ COLOR_FEEDBACK/FB-fetch reads (NM_A840_AUTOTUNE_COST, default off)
+
+Perf survey rank 16, NM half, least-risk scaffold now that the perfctr
+backend (opcode 34, NM_A840_PERFCTR) exists but has no consumer yet:
+when NM_A840_AUTOTUNE_COST=1 the planner counts passes flagged
+COLOR_FEEDBACK or FB_FETCH_BARRIER and their would-be sysmem fetch-read
+cost (width*height*samples*sum(colour bpp), saturating; one read per
+covered sample per fetched attachment, the Turnip/yz c0f4136 counting
+shape), bumps process counters and logs bounded lines. It never changes
+a render mode: COLOR_FEEDBACK implies SELF_FEEDBACK, which already maps
+to Sysmem in decide_render_mode before the sysmem-first path, and the
+raster-order flag is correctness, so acting on the count here would be
+dead-or-risky. Next step (documented in code): feed the counters into
+the C++ emitter A840 sysmem-first gate once perfctr samples can A/B it.
+Default off: no counting, streams identical. Pure cost/switch/counting
+rules are unit-tested (3 tests).
+---
+ rust/metal-plan/src/batch_builder.rs | 201 +++++++++++++++++++++++++++
+ 1 file changed, 201 insertions(+)
+
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index b0433b8..b6f069b 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -4226,6 +4226,36 @@ impl CommandPlan {
+                                     }
+                                 }
+                             }
++                            // NM-P2 rank16 autotune groundwork (instrumentation only,
++                            // see autotune_note_fetch_pass): count COLOR_FEEDBACK /
++                            // FB-fetch passes and their would-be sysmem fetch-read
++                            // bytes. Never changes pl.render_mode; a no-op unless
++                            // NM_A840_AUTOTUNE_COST=1 (streams identical either way).
++                            {
++                                let color_feedback = has_pass_flag(
++                                    pass_flags,
++                                    pass_id,
++                                    PASS_FLAG_COLOR_FEEDBACK,
++                                );
++                                if color_feedback || has_fb_fetch_barrier {
++                                    let color_bpp: Vec<u32> = pl.colors
++                                        [..(pl.color_count as usize).min(8)]
++                                        .iter()
++                                        .map(|c| bytes_per_pixel(c.pixel_format))
++                                        .collect();
++                                    let _ = autotune_note_fetch_pass(
++                                        autotune_cost_enabled(),
++                                        pass_id,
++                                        color_feedback,
++                                        has_fb_fetch_barrier,
++                                        rp.render_width,
++                                        rp.render_height,
++                                        samples,
++                                        &color_bpp,
++                                        pl.render_mode == RenderMode::Sysmem as u32,
++                                    );
++                                }
++                            }
+                         }
+                         // Contract 7 (#228.1 & #228.2 & C1-P0.1) strict Adreno 740 HW guards:
+                         if pl.render_mode == RenderMode::Sysmem as u32 {
+@@ -7082,6 +7112,117 @@ fn has_pass_flag(flags: &[u8], pass_id: u32, bit: u8) -> bool {
+     (flags.get(pass_id as usize).copied().unwrap_or(0) & bit) != 0
+ }
+ 
++/// NM-P2 autotune groundwork (perf survey 2026-12-10 rank 16, the NM half):
++/// count framebuffer-fetch reads so a future cost model can weigh them.
++///
++/// Design (deliberately instrumentation-only in this step):
++/// - A pass with `PASS_FLAG_COLOR_FEEDBACK` (it uses its own colour
++///   attachments; scan above) or `PASS_FLAG_FB_FETCH_BARRIER` (a pipeline
++///   reads `[[color(0..7)]]`) reads its colour targets back, at least once
++///   per covered sample. In SYSMEM that read goes to DDR, exactly like
++///   blending's destination read; Turnip's autotuner counts it in
++///   `drawcall_bandwidth_per_sample_sum` (yzddmr6 c0f4136 shape). NM has no
++///   autotuner learner yet, and the perfctr backend (opcode 34,
++///   `NM_A840_PERFCTR`, NM-B7) has no consumer, so there is nothing safe to
++///   LEARN from yet -- counting first is the least-risk scaffold.
++/// - Why this does not flip any decision here: `PASS_FLAG_COLOR_FEEDBACK`
++///   implies `PASS_FLAG_SELF_FEEDBACK`, and `decide_render_mode_*` already
++///   returns Sysmem for self-feedback before the single-draw sysmem-first
++///   vendor path is reached, so a planner-side mode flip keyed on
++///   COLOR_FEEDBACK would be dead code at best and a raster-order
++///   correctness risk at worst (the flag streams `RASTER_ORDER_FEEDBACK`).
++///   The mode flip that fetch cost should eventually feed is the A840
++///   sysmem-first gate in the C++ emitter, once perfctr samples can A/B it.
++/// - Switch: `NM_A840_AUTOTUNE_COST=1` enables counting/logging. Unset (the
++///   default) or any other value: no counting, no logging, streams
++///   identical. Even enabled, `autotune_note_fetch_pass` never changes a
++///   render mode; it only records the would-be fetch-read cost below.
++///
++/// Cost rule (rule-based, no learned state): one fetch read per covered
++/// sample per fetched colour attachment, i.e.
++/// `width * height * samples * sum(bytes_per_pixel(colour attachments))`,
++/// saturating. This is a lower bound (a shader may fetch more than once),
++/// matching Turnip's one extra `color_bandwidth_per_sample` per draw.
++static AUTOTUNE_FETCH_PASS_COUNT: std::sync::atomic::AtomicU64 =
++    std::sync::atomic::AtomicU64::new(0);
++static AUTOTUNE_FETCH_COST_BYTES_TOTAL: std::sync::atomic::AtomicU64 =
++    std::sync::atomic::AtomicU64::new(0);
++
++pub(crate) fn autotune_cost_enabled_value(v: Option<&str>) -> bool {
++    v == Some("1")
++}
++
++fn autotune_cost_enabled() -> bool {
++    autotune_cost_enabled_value(std::env::var("NM_A840_AUTOTUNE_COST").ok().as_deref())
++}
++
++pub(crate) fn autotune_sysmem_fetch_cost_bytes(
++    width: u32,
++    height: u32,
++    samples: u32,
++    color_bytes_per_pixel: &[u32],
++) -> u64 {
++    let pixels = (width as u64)
++        .saturating_mul(height as u64)
++        .saturating_mul(samples.max(1) as u64);
++    let bpp: u64 = color_bytes_per_pixel.iter().map(|b| *b as u64).sum();
++    pixels.saturating_mul(bpp)
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) struct AutotuneFetchSample {
++    pub pass_id: u32,
++    pub color_feedback: bool,
++    pub fb_fetch_barrier: bool,
++    pub cost_bytes: u64,
++    pub mode_is_sysmem: bool,
++}
++
++/// Record one fetching pass. Returns `None` (and counts nothing) when the
++/// scaffold is disabled or the pass does not fetch; otherwise bumps the
++/// process counters, logs the first few (then every 500th, like the
++/// NATIVE_METAL_LOG_VSC sysmem log), and returns the sample.
++pub(crate) fn autotune_note_fetch_pass(
++    enabled: bool,
++    pass_id: u32,
++    color_feedback: bool,
++    fb_fetch_barrier: bool,
++    width: u32,
++    height: u32,
++    samples: u32,
++    color_bytes_per_pixel: &[u32],
++    mode_is_sysmem: bool,
++) -> Option<AutotuneFetchSample> {
++    if !enabled || (!color_feedback && !fb_fetch_barrier) {
++        return None;
++    }
++    let cost_bytes = autotune_sysmem_fetch_cost_bytes(width, height, samples, color_bytes_per_pixel);
++    let n = AUTOTUNE_FETCH_PASS_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
++    let total = AUTOTUNE_FETCH_COST_BYTES_TOTAL
++        .fetch_add(cost_bytes, std::sync::atomic::Ordering::Relaxed)
++        + cost_bytes;
++    if n <= 15 || (n % 500) == 0 {
++        eprintln!(
++            "[NM-AUTOTUNE] fetch pass #{n} pass={pass_id} color_feedback={color_feedback} fb_fetch={fb_fetch_barrier} sysmem={mode_is_sysmem} fetch_cost_bytes={cost_bytes} total_cost_bytes={total}"
++        );
++    }
++    Some(AutotuneFetchSample {
++        pass_id,
++        color_feedback,
++        fb_fetch_barrier,
++        cost_bytes,
++        mode_is_sysmem,
++    })
++}
++
++pub fn autotune_fetch_pass_count() -> u64 {
++    AUTOTUNE_FETCH_PASS_COUNT.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++pub fn autotune_fetch_cost_bytes_total() -> u64 {
++    AUTOTUNE_FETCH_COST_BYTES_TOTAL.load(std::sync::atomic::Ordering::Relaxed)
++}
++
+ /// Reusable scratch storage for `CommandPlan::prepare_inprocess_in_place_with_scratch` (R14-1A).
+ /// Eliminates per-commit HashMap/BTreeMap/HazardTracker allocations across all processes.
+ #[derive(Debug, Default)]
+@@ -10056,3 +10197,63 @@ mod occlusion_query_tests {
+         );
+     }
+ }
++
++#[cfg(test)]
++mod autotune_tests {
++    use super::*;
++
++    #[test]
++    fn autotune_cost_switch_defaults_off() {
++        // NM_A840_AUTOTUNE_COST: only the exact word "1" enables counting.
++        assert!(!autotune_cost_enabled_value(None));
++        assert!(!autotune_cost_enabled_value(Some("0")));
++        assert!(!autotune_cost_enabled_value(Some("")));
++        assert!(!autotune_cost_enabled_value(Some("on")));
++        assert!(autotune_cost_enabled_value(Some("1")));
++    }
++
++    #[test]
++    fn autotune_fetch_cost_rule() {
++        // 100x100, 1 sample, one BGRA8 colour attachment read back once per
++        // covered sample: 100*100*4 bytes.
++        assert_eq!(autotune_sysmem_fetch_cost_bytes(100, 100, 1, &[4]), 40_000);
++        // Two fetched attachments double the read traffic.
++        assert_eq!(autotune_sysmem_fetch_cost_bytes(100, 100, 1, &[4, 4]), 80_000);
++        // MSAA coverage multiplies reads per pixel.
++        assert_eq!(autotune_sysmem_fetch_cost_bytes(100, 100, 4, &[4]), 160_000);
++        // No colour bytes -> no fetch cost; huge areas saturate, never wrap.
++        assert_eq!(autotune_sysmem_fetch_cost_bytes(100, 100, 1, &[]), 0);
++        assert_eq!(
++            autotune_sysmem_fetch_cost_bytes(u32::MAX, u32::MAX, 8, &[8, 8]),
++            u64::MAX
++        );
++    }
++
++    #[test]
++    fn autotune_note_counts_only_when_enabled_and_fetching() {
++        let passes0 = autotune_fetch_pass_count();
++        let bytes0 = autotune_fetch_cost_bytes_total();
++        // Disabled: nothing counted, no sample (the default-off invariant).
++        assert!(autotune_note_fetch_pass(false, 7, true, false, 10, 10, 1, &[4], true).is_none());
++        assert_eq!(autotune_fetch_pass_count(), passes0);
++        assert_eq!(autotune_fetch_cost_bytes_total(), bytes0);
++        // Enabled but the pass does not fetch: nothing counted.
++        assert!(autotune_note_fetch_pass(true, 7, false, false, 10, 10, 1, &[4], true).is_none());
++        assert_eq!(autotune_fetch_pass_count(), passes0);
++        // Enabled COLOR_FEEDBACK pass: counted, cost recorded, mode untouched
++        // (the sample is observational only).
++        let s = autotune_note_fetch_pass(true, 7, true, false, 10, 10, 1, &[4], true)
++            .expect("fetching pass must be sampled when enabled");
++        assert_eq!(s.pass_id, 7);
++        assert!(s.color_feedback && !s.fb_fetch_barrier && s.mode_is_sysmem);
++        assert_eq!(s.cost_bytes, 400);
++        assert_eq!(autotune_fetch_pass_count(), passes0 + 1);
++        assert_eq!(autotune_fetch_cost_bytes_total(), bytes0 + 400);
++        // FB_FETCH_BARRIER-only pass is sampled the same way.
++        let s = autotune_note_fetch_pass(true, 8, false, true, 10, 10, 1, &[4], false)
++            .expect("fb-fetch pass must be sampled when enabled");
++        assert!(!s.color_feedback && s.fb_fetch_barrier && !s.mode_is_sysmem);
++        assert_eq!(autotune_fetch_pass_count(), passes0 + 2);
++        assert_eq!(autotune_fetch_cost_bytes_total(), bytes0 + 800);
++    }
++}
+-- 
+2.43.0
+

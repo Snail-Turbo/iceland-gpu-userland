@@ -1,0 +1,321 @@
+From c6b774f7f773d538eaabcb6589f9b07a6331281b Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 14:56:40 +0200
+Subject: [PATCH 8/8] air/objc: AIR vertex stage-input reflection (rank 4)
+
+Append NmAirStageInputAttribute (name/index/data-type/active incl. FC predicate) + stage_inputs to NmAirInspectedReflection (ABI-append only), populated from air.vertex_input entry inputs with the same FC index/predicate evaluation as resource arguments. ObjC: NMV2StageInputAttribute (MTLAttribute mirror) built by the reflection builder in the same inspection pass, cached on NMV2Function alongside arguments, copied on clone, installed by the host-test reflection installer, and reported by -stageInputAttributes (was @[]). Fragment fixture reflection is unchanged (stage_input_count==0 asserted in test_air_v6_unit, which passes with only its 2 pre-existing failures). No vertex MTLB fixture exists in-tree, so positive vertex-input coverage is the new ObjC runtime test (CI) over a hand-built table; .mm compile is macOS CI only.
+---
+ .../include/air_to_nir/air_to_nir_cabi.h      | 13 ++++
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp        | 34 ++++++++++
+ cpp/air-to-nir/tests/test_air_v6_unit.cpp     |  7 ++
+ .../NativeAdrenoMetalV2.mm                    | 66 ++++++++++++++++++-
+ .../tests/nmv2_objc_runtime_test.mm           | 39 +++++++++++
+ 5 files changed, 156 insertions(+), 3 deletions(-)
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index ed93cef..c3e4adf 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -531,6 +531,15 @@ typedef struct NmAirReflArgument {
+     uint32_t is_multisampled;
+ } NmAirReflArgument;
+ 
++/* iceland NM-P1 (rank 4): AIR vertex stage input (Metal [[attribute(N)]]), mirroring
++ * MTLAttribute (name / attributeIndex / attributeType / active). */
++typedef struct NmAirStageInputAttribute {
++    char     name[128];
++    uint32_t index;      /* [[attribute(N)]] location_index (FC-evaluated when dynamic) */
++    uint32_t data_type;  /* MTLDataType */
++    uint32_t active;     /* 1 if active (not air.arg_unused & FC pred != false), 0 if inactive */
++} NmAirStageInputAttribute;
++
+ typedef struct NmAirInspectedReflection {
+     uint32_t                stage;        /* NmAirShaderStage */
+     NmAirReflArgument      *arguments;
+@@ -539,6 +548,10 @@ typedef struct NmAirInspectedReflection {
+     uint32_t                type_count;
+     NmAirReflStructMember  *members;
+     uint32_t                member_count;
++    /* NM-P1 (rank 4): appended vertex stage inputs (ABI-append only; zero/empty for
++     * shaders without stage inputs, so existing reflection consumers are unchanged). */
++    NmAirStageInputAttribute *stage_inputs;
++    uint32_t                stage_input_count;
+ } NmAirInspectedReflection;
+ 
+ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 5969f20..93971c2 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -1418,9 +1418,41 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
+ 
+     ReflArenaBuilder arena{mod, {}, {}};
+     std::vector<NmAirReflArgument> args_out;
++    std::vector<NmAirStageInputAttribute> stage_inputs_out;
+     args_out.reserve(entry->inputs.size());
+ 
+     for (const auto &raw_a : entry->inputs) {
++        // NM-P1 (rank 4): vertex stage inputs ([[attribute(N)]]) mirrored into stage_inputs
++        // with the same FC index/predicate evaluation as resource arguments. Fragment
++        // inputs are varyings, not stage inputs, and stay unreflected here.
++        if (raw_a.kind == nm::air::AirArgKind::VertexInput) {
++            NmAirStageInputAttribute si{};
++            std::snprintf(si.name, sizeof(si.name), "%s", raw_a.arg_name.c_str());
++            si.index = raw_a.location_index;
++            uint32_t dyn_idx = 0u;
++            if (eval_fc_global_u32(mod, fc_map, raw_a.location_index_global_val_id, dyn_idx)) si.index = dyn_idx;
++            bool active = !raw_a.unused;
++            uint32_t pred_v = 1u;
++            if (active && eval_fc_global_u32(mod, fc_map, raw_a.fc_pred_global_val_id, pred_v) && pred_v == 0u) {
++                active = false;
++            }
++            si.active = active ? 1u : 0u;
++            uint32_t dt = parse_mtl_data_type_name(raw_a.type_name);
++            if (dt == kMtlDataNone && afn && raw_a.arg_index < afn->arg_type_ids.size()) {
++                const uint32_t atid = afn->arg_type_ids[raw_a.arg_index];
++                if (atid < mod.types.size()) {
++                    uint32_t tid = atid;
++                    if (mod.types[atid].kind == nm::air::TypeKind::Pointer &&
++                        !mod.types[atid].is_opaque_ptr) {
++                        tid = mod.types[atid].elem_type;
++                    }
++                    dt = infer_mtl_data_type_from_air_type(mod, tid);
++                }
++            }
++            si.data_type = dt;
++            stage_inputs_out.push_back(si);
++            continue;
++        }
+         if (raw_a.kind != nm::air::AirArgKind::Buffer &&
+             raw_a.kind != nm::air::AirArgKind::ArgumentBuffer &&
+             raw_a.kind != nm::air::AirArgKind::Texture &&
+@@ -1549,6 +1581,7 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
+     out_refl->arguments = dup_vec(args_out, &out_refl->argument_count, oom);
+     out_refl->types = dup_vec(arena.types, &out_refl->type_count, oom);
+     out_refl->members = dup_vec(arena.members, &out_refl->member_count, oom);
++    out_refl->stage_inputs = dup_vec(stage_inputs_out, &out_refl->stage_input_count, oom);
+     if (oom) {
+         nm_air_free_inspected_reflection(out_refl);
+         return NM_AIR_ERR_OUT_OF_MEMORY;
+@@ -1561,6 +1594,7 @@ void nm_air_free_inspected_reflection(NmAirInspectedReflection *refl) {
+     std::free(refl->arguments);
+     std::free(refl->types);
+     std::free(refl->members);
++    std::free(refl->stage_inputs);
+     std::memset(refl, 0, sizeof(*refl));
+ }
+ 
+diff --git a/cpp/air-to-nir/tests/test_air_v6_unit.cpp b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+index 5e61a80..7f53c50 100644
+--- a/cpp/air-to-nir/tests/test_air_v6_unit.cpp
++++ b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+@@ -3833,6 +3833,13 @@ bool test_inspect_reflection_struct_array_and_unused() {
+             nm_air_free_inspected_reflection(&refl);
+             return false;
+         }
++        // NM-P1 (rank 4): fragment functions have no vertex stage inputs; the appended
++        // stage-input table must be empty and arguments unchanged.
++        if (refl.stage_input_count != 0u || refl.stage_inputs != nullptr) {
++            std::fprintf(stderr, "[FAIL] inspect_reflection (%s): stage_inputs populated for fragment fn\n", tag);
++            nm_air_free_inspected_reflection(&refl);
++            return false;
++        }
+         auto fail_r = [&](const char *why) -> bool {
+             std::fprintf(stderr, "[FAIL] inspect_reflection (%s): %s\n", tag, why);
+             nm_air_free_inspected_reflection(&refl);
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 18c8bcd..e03de2c 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -9550,6 +9550,29 @@ struct NMV2FlatStitchNode {
+ @end
+ #pragma clang diagnostic pop
+ 
++// NM-P1 (rank 4): MTLAttribute mirror for AIR vertex stage inputs ([[attribute(N)]]),
++// mirroring NMV2Argument above. Patch-data flags are always NO (no tessellation here).
++@interface NMV2StageInputAttribute : MTLAttribute {
++@public
++    NSString *_name;
++    NSUInteger _attributeIndex;
++    MTLDataType _attributeType;
++    BOOL _active;
++}
++@end
++@implementation NMV2StageInputAttribute
++- (NSString *)name { return _name ?: @""; }
++- (NSUInteger)attributeIndex { return _attributeIndex; }
++- (MTLDataType)attributeType { return _attributeType; }
++- (BOOL)isActive { return _active; }
++- (BOOL)isPatchData { return NO; }
++- (BOOL)isPatchControlPointData { return NO; }
++- (NSString *)description {
++    return [NSString stringWithFormat:@"<NMV2StageInputAttribute %@ index=%lu type=%lu active=%u>", self.name,
++                                      (unsigned long)_attributeIndex, (unsigned long)_attributeType, (unsigned)_active];
++}
++@end
++
+ @interface NMV2RenderPipelineReflection : MTLRenderPipelineReflection {
+ @public
+     NSArray<NMV2Argument *> *_vertexArguments;
+@@ -9632,6 +9655,8 @@ static constexpr uint32_t kNMV2MaxComputeBufferSlots = 31;
+     // Pipeline reflection arguments from AIR metadata, built on first request (guarded by _lock).
+     NSArray<NMV2Argument *> *_airReflectionArguments;
+     BOOL _hasAirReflectionArguments;
++    NSArray<MTLAttribute *> *_airStageInputAttributes;
++    BOOL _hasAirStageInputAttributes;
+     NSData *_ir3Bytecode;  // Must be non-empty compiled A740 IR3 before PSO creation (Contract 7)
+     NSData *_immWordsData; // Optional IR3 immediate constant words (multiple of 4B)
+     uint32_t _immConstOffsetVec4;
+@@ -17477,6 +17502,22 @@ struct NMV2ReflectionObjectBuilder {
+         }
+         return [args copy];
+     }
++
++    // NM-P1 (rank 4): AIR vertex stage inputs ([[attribute(N)]]) as MTLAttribute objects.
++    NSArray<MTLAttribute *> *stageInputs() {
++        if (refl.stage_input_count == 0u || !refl.stage_inputs) return @[];
++        NSMutableArray<MTLAttribute *> *attrs = [[NSMutableArray alloc] initWithCapacity:refl.stage_input_count];
++        for (uint32_t i = 0; i < refl.stage_input_count; ++i) {
++            const NmAirStageInputAttribute &si = refl.stage_inputs[i];
++            NMV2StageInputAttribute *a = [[NMV2StageInputAttribute alloc] init];
++            a->_name = nm_v2_refl_cstr(si.name, sizeof(si.name));
++            a->_attributeIndex = si.index;
++            a->_attributeType = (MTLDataType)si.data_type;
++            a->_active = (si.active != 0u);
++            [attrs addObject:a];
++        }
++        return [attrs copy];
++    }
+ };
+ #endif
+ 
+@@ -17517,7 +17558,13 @@ struct NMV2ReflectionObjectBuilder {
+ - (MTLFunctionOptions)options { return _options; }
+ - (MTLPatchType)patchType { return MTLPatchTypeNone; }
+ - (NSInteger)patchControlPointCount { return 0; }
+-- (NSArray<MTLAttribute *> *)stageInputAttributes { return @[]; }
++- (NSArray<MTLAttribute *> *)stageInputAttributes {
++    // NM-P1 (rank 4): ensure the AIR reflection inspection ran (it fills both caches).
++    (void)[self _airReflectionArguments];
++    NMV2_LOCK(self) {
++        return _airStageInputAttributes ?: @[];
++    }
++}
+ - (NSArray<MTLVertexAttribute *> *)vertexAttributes { return @[]; }
+ - (NSData *)_pluginReturnDataLocked {
+     NMV2_LOCK(self) {
+@@ -17685,6 +17732,7 @@ struct NMV2ReflectionObjectBuilder {
+         fcSnap = _constantValuesSnapshot;
+     }
+     NSArray<NMV2Argument *> *built = @[];
++    NSArray<MTLAttribute *> *builtStageInputs = @[];
+ #if NM_V2_HAS_AIR_COMPILER
+     if (mlData.length > 0 && fnName.length > 0) {
+         std::vector<NmAirFuncConstValue> fcBuf;
+@@ -17700,7 +17748,9 @@ struct NMV2ReflectionObjectBuilder {
+             // Not cached: a later request retries (e.g. after an allocation failure).
+             return @[];
+         }
+-        built = NMV2ReflectionObjectBuilder(inspected).arguments();
++        NMV2ReflectionObjectBuilder builder(inspected);
++        built = builder.arguments();
++        builtStageInputs = builder.stageInputs();
+         nm_air_free_inspected_reflection(&inspected);
+     }
+ #else
+@@ -17713,6 +17763,10 @@ struct NMV2ReflectionObjectBuilder {
+             _airReflectionArguments = built;
+             _hasAirReflectionArguments = YES;
+         }
++        if (!_hasAirStageInputAttributes) {
++            _airStageInputAttributes = builtStageInputs;
++            _hasAirStageInputAttributes = YES;
++        }
+         return _airReflectionArguments ?: @[];
+     }
+ }
+@@ -18274,6 +18328,8 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
+         fn->_stitchReturnType = src->_stitchReturnType;
+         fn->_airReflectionArguments = src->_airReflectionArguments;
+         fn->_hasAirReflectionArguments = src->_hasAirReflectionArguments;
++        fn->_airStageInputAttributes = src->_airStageInputAttributes;
++        fn->_hasAirStageInputAttributes = src->_hasAirStageInputAttributes;
+     }
+     fn->_ir3Bytecode = src->_ir3Bytecode;
+     fn->_immWordsData = src->_immWordsData;
+@@ -38092,10 +38148,14 @@ extern "C" void nm_v2_host_test_adopt_compile_options(id<MTLLibrary> lib, MTLCom
+ extern "C" BOOL nm_v2_host_test_install_inspected_reflection(id<MTLFunction> fn, const NmAirInspectedReflection *refl) {
+     if (!refl || ![(id)fn isKindOfClass:[NMV2Function class]]) return NO;
+     NMV2Function *nvFn = (NMV2Function *)fn;
+-    NSArray<NMV2Argument *> *args = NMV2ReflectionObjectBuilder(*refl).arguments();
++    NMV2ReflectionObjectBuilder builder(*refl);
++    NSArray<NMV2Argument *> *args = builder.arguments();
++    NSArray<MTLAttribute *> *stageAttrs = builder.stageInputs();
+     NMV2_LOCK(nvFn) {
+         nvFn->_airReflectionArguments = args;
+         nvFn->_hasAirReflectionArguments = YES;
++        nvFn->_airStageInputAttributes = stageAttrs;
++        nvFn->_hasAirStageInputAttributes = YES;
+     }
+     return YES;
+ }
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 60e076f..fff1a4c 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -1542,6 +1542,44 @@ static void test_pipeline_reflection_reported(id<MTLDevice> dev) {
+     check_gainmap_bindings(((MTLFunctionReflection *)fnRefl).bindings, "function reflectionWithOptions:");
+     printf("PASS: pipeline and function reflection report AIR argument bindings (miss, cache hit, async)\n");
+ }
++
++// NM-P1 (rank 4): vertex stage inputs installed through the same hand-built reflection table
++// path report through -[MTLFunction stageInputAttributes] as MTLAttribute objects.
++static void test_stage_input_attributes(id<MTLDevice> dev) {
++    static NmAirStageInputAttribute stageInputs[3];
++    static NmAirInspectedReflection refl{};
++    memset(&refl, 0, sizeof(refl));
++    refl.stage = NM_AIR_STAGE_VERTEX;
++    auto stageInput = [&](uint32_t i, const char *name, uint32_t index, MTLDataType dt, uint32_t active) {
++        NmAirStageInputAttribute &si = stageInputs[i];
++        snprintf(si.name, sizeof(si.name), "%s", name);
++        si.index = index;
++        si.data_type = (uint32_t)dt;
++        si.active = active;
++    };
++    stageInput(0, "pos", 0, MTLDataTypeFloat4, 1);
++    stageInput(1, "color", 1, MTLDataTypeHalf4, 1);
++    stageInput(2, "uv", 2, MTLDataTypeFloat2, 0);
++    refl.stage_inputs = stageInputs;
++    refl.stage_input_count = 3;
++
++    id<MTLFunction> vs = make_synthetic_ir3_function(dev, @"stage_input_vs", MTLFunctionTypeVertex);
++    assert(nm_v2_host_test_install_inspected_reflection(vs, &refl));
++    NSArray<MTLAttribute *> *attrs = [vs stageInputAttributes];
++    assert(attrs.count == 3u);
++    assert([attrs[0] isKindOfClass:[MTLAttribute class]]);
++    assert([attrs[0].name isEqualToString:@"pos"] && attrs[0].attributeIndex == 0 &&
++           attrs[0].attributeType == MTLDataTypeFloat4 && attrs[0].active);
++    assert([attrs[1].name isEqualToString:@"color"] && attrs[1].attributeIndex == 1 &&
++           attrs[1].attributeType == MTLDataTypeHalf4 && attrs[1].active);
++    assert([attrs[2].name isEqualToString:@"uv"] && attrs[2].attributeIndex == 2 &&
++           attrs[2].attributeType == MTLDataTypeFloat2 && !attrs[2].active);
++    assert(!attrs[0].patchData && !attrs[0].patchControlPointData);
++    // A function with no installed reflection still reports an empty (non-nil) array.
++    id<MTLFunction> plain = make_synthetic_ir3_function(dev, @"stage_input_plain_vs", MTLFunctionTypeVertex);
++    assert([plain stageInputAttributes] != nil && [plain stageInputAttributes].count == 0u);
++    printf("PASS: stageInputAttributes report AIR vertex stage inputs (name/index/type/active)\n");
++}
+ // SkyLight and IconRendering build CoreImage filter kernels with
+ // -newComputePipelineStateWithImageFilterFunctionsSPI:imageFilterFunctionInfo:error:. _MTLDevice's own
+ // implementation links through its private library builder and hands the resulting Apple MTLFunction to
+@@ -5187,6 +5225,7 @@ int main() {
+         NMV2_RUN_TEST(test_shared_texture_handle_roundtrip, dev);
+         NMV2_RUN_TEST(test_bindless_slice_covers_reflected_slots, dev);
+         NMV2_RUN_TEST(test_pipeline_reflection_reported, dev);
++        NMV2_RUN_TEST(test_stage_input_attributes, dev);
+         NMV2_RUN_TEST(test_imagefilter_compute_pipeline_links_through_driver_library, dev);
+         NMV2_RUN_TEST(test_imagefilter_library_spi_fails_cleanly, dev);
+ #if !defined(NM_V2_NO_AIR_COMPILER)
+-- 
+2.43.0
+

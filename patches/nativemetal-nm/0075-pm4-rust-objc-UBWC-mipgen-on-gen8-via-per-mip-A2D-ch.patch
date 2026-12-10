@@ -1,0 +1,503 @@
+From 3e87f8e6bdc6e5a174bc6b0b38abfbfd58a67576 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 14:37:18 +0200
+Subject: [PATCH 6/8] pm4/rust/objc: UBWC mipgen on gen8 via per-mip A2D chain
+ (rank 16-mipgen)
+
+generateMipmapsForTexture now accepts gen8 UBWC mipmapped colour textures (NM_A840_UBWC_MIP): ObjC gate, planner freeze (gen8 chip + env, fdl6 UBWC layout validation, payload pitch0/layer_size from the UBWC layout), and the emitter scaled-blit chain walks per-level fdl6_view addressing (pixel VA, flag VA + per-level FLAG_BUFFER_PITCH, tile mode/flags per level, WZYX on tiled levels, LINEAR on fallback levels). Linear mipgen stream is unchanged (hosttest .rd byte-identical both chips, 111 PASS + new A840 mipgen stream-decode checks; A740 and NM_A840_UBWC_MIP=0 reject). Tiled/depth mipgen stays rejected. .mm compile is macOS CI only.
+---
+ cpp/pm4-a740/src/emitter.cpp                  | 130 ++++++++++++++----
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   |  95 +++++++++++++
+ .../NativeAdrenoMetalV2.mm                    |  14 +-
+ rust/metal-plan/src/batch_builder.rs          |  79 ++++++++---
+ rust/metal-plan/src/lib.rs                    |  31 +++++
+ 5 files changed, 304 insertions(+), 45 deletions(-)
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index c3867af..9916c8b 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -261,6 +261,16 @@ bool a840_vsc_enabled() {
+     return enabled;
+ }
+ 
++// NM_A840_UBWC_MIP (read once, default on): mipmapped UBWC mipgen on gen8 (NM-P1 ranks
++// 14+16). The C++ layout (nm_a740_ubwc_mip_enabled in ubwc_a740.cpp) reads the same variable.
++[[maybe_unused]] bool a840_ubwc_mip_enabled() {
++    static const bool enabled = []() {
++        const char *env = std::getenv("NM_A840_UBWC_MIP");
++        return !(env && env[0] == '0');
++    }();
++    return enabled;
++}
++
+ [[maybe_unused]] bool a840_perfctr_enabled() {
+     static const bool enabled = []() {
+         const char *env = std::getenv("NM_A840_PERFCTR");
+@@ -6895,9 +6905,25 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 }
+                 NmMipmapGenPayload mp{};
+                 std::memcpy(&mp, batch_bytes + hdr.payload_offset + cmd.payload_offset, sizeof(mp));
+-                if (mp.layout != NM_LAYOUT_LINEAR) {
++                // NM-P1 (rank 16-mipgen): UBWC_4 mipgen on gen8 walks the fdl6 per-mip tables
++                // below; TILED_6_3/depth mipgen stays honestly rejected.
++                const bool ubwc_mipgen = (mp.layout == NM_LAYOUT_UBWC_4);
++                if (mp.layout != NM_LAYOUT_LINEAR && !ubwc_mipgen) {
++                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                }
++                if (ubwc_mipgen &&
++                    (mp.pixel_format == NM_FMT_DEPTH16_UNORM || mp.pixel_format == NM_FMT_DEPTH32_FLOAT ||
++                     mp.pixel_format == NM_FMT_STENCIL8 || mp.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
++                     mp.pixel_format == NM_FMT_DEPTH24_STENCIL8 || mp.pixel_format == NM_FMT_X24S8_UINT)) {
+                     return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                 }
++                if (ubwc_mipgen) {
++                    if constexpr (!nm::kPm4Gen8) {
++                        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                    } else if (!a840_ubwc_mip_enabled()) {
++                        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                    }
++                }
+                 if (mp.mip_levels < 2u || mp.mip_levels > 15u || mp.array_layers == 0u ||
+                     mp.width0 == 0u || mp.height0 == 0u) {
+                     return NM_EMIT_ERR_INVALID_ARGUMENT;
+@@ -6912,20 +6938,32 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 if (hw_dst_fmt == FMT6_NONE) {
+                     return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+                 }
+-                enum a3xx_color_swap src_sw = sw;
+-                const enum a6xx_format hw_src_fmt =
+-                    map_a2d_src_fmt(mp.pixel_format, TILE6_LINEAR, hw_dst_fmt, src_sw);
++                // (per-level src format/swap are computed inside the loop below)
+                 const enum a6xx_format hw_sp_fmt = (hw_dst_fmt == FMT6_10_10_10_2_UNORM_DEST)
+                     ? FMT6_16_16_16_16_FLOAT
+                     : hw_dst_fmt;
+ 
+                 NmA740LinearMipLayout mip_layout{};
+-                st = nm_a740_compute_linear_mip_layout_ex(
+-                    mp.width0, mp.height0, mp.pixel_format,
+-                    mp.mip_levels, mp.array_layers, mp.pitch0, &mip_layout);
+-                if (st != NM_EMIT_OK) return st;
+-                if (mp.total_size_bytes < mip_layout.total_bo_bytes) {
+-                    return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++                NmA740Ubwc4Layout ubwc_layout{};
++                if (ubwc_mipgen) {
++                    st = nm_a740_compute_ubwc4_layout(
++                        mp.width0, mp.height0, mp.pixel_format, 1u,
++                        mp.mip_levels, mp.array_layers, &ubwc_layout);
++                    if (st != NM_EMIT_OK) return st;
++                    if (mp.pitch0 != 0u && mp.pitch0 != ubwc_layout.pixel_pitch) {
++                        return NM_EMIT_ERR_INVALID_ALIGNMENT;
++                    }
++                    if (mp.total_size_bytes < ubwc_layout.total_bo_bytes) {
++                        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++                    }
++                } else {
++                    st = nm_a740_compute_linear_mip_layout_ex(
++                        mp.width0, mp.height0, mp.pixel_format,
++                        mp.mip_levels, mp.array_layers, mp.pitch0, &mip_layout);
++                    if (st != NM_EMIT_OK) return st;
++                    if (mp.total_size_bytes < mip_layout.total_bo_bytes) {
++                        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++                    }
+                 }
+ 
+                 bool attached_once = false;
+@@ -6948,10 +6986,55 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         const uint32_t src_h = std::max(1u, mp.height0 >> lvl);
+                         const uint32_t dst_w = std::max(1u, mp.width0 >> (lvl + 1u));
+                         const uint32_t dst_h = std::max(1u, mp.height0 >> (lvl + 1u));
+-                        const uint64_t src_va = layer_base + mip_layout.level_offset[lvl];
+-                        const uint64_t dst_va = layer_base + mip_layout.level_offset[lvl + 1u];
+-                        const uint32_t src_pitch = mip_layout.level_pitch[lvl];
+-                        const uint32_t dst_pitch = mip_layout.level_pitch[lvl + 1u];
++                        // Per-level A2D addressing. Linear: the former level_offset/level_pitch
++                        // with zero flags (stream-identical). UBWC (gen8): Mesa fdl6_view per
++                        // level -- pixel VA = pixel plane + slices[lvl].offset, flag VA =
++                        // flag plane + ubwc_slices[lvl].offset, tile mode/flags per
++                        // fdl_tile_mode/fdl_ubwc_enabled(level), tiled levels swap WZYX.
++                        uint64_t src_va = layer_base + mip_layout.level_offset[lvl];
++                        uint64_t dst_va = layer_base + mip_layout.level_offset[lvl + 1u];
++                        uint32_t src_pitch = mip_layout.level_pitch[lvl];
++                        uint32_t dst_pitch = mip_layout.level_pitch[lvl + 1u];
++                        enum a6xx_tile_mode src_tile = TILE6_LINEAR;
++                        enum a6xx_tile_mode dst_tile = TILE6_LINEAR;
++                        bool src_ubwc = false;
++                        bool dst_ubwc = false;
++                        uint32_t src_flag_words[3] = {0u, 0u, 0u};
++                        uint32_t dst_flag_words[3] = {0u, 0u, 0u};
++                        enum a3xx_color_swap lvl_src_sw = sw;
++                        enum a3xx_color_swap lvl_dst_sw = sw;
++                        if (ubwc_mipgen) {
++                            const uint64_t pixel_base = mp.base_va + ubwc_layout.pixel_offset +
++                                static_cast<uint64_t>(layer) * static_cast<uint64_t>(ubwc_layout.pixel_layer_size);
++                            const uint64_t flag_base = mp.base_va +
++                                static_cast<uint64_t>(layer) * static_cast<uint64_t>(ubwc_layout.flag_layer_size);
++                            const bool src_linear = ubwc_layout.level_linear[lvl] != 0u;
++                            const bool dst_linear = ubwc_layout.level_linear[lvl + 1u] != 0u;
++                            src_tile = src_linear ? TILE6_LINEAR : TILE6_3;
++                            dst_tile = dst_linear ? TILE6_LINEAR : TILE6_3;
++                            src_ubwc = !src_linear;
++                            dst_ubwc = !dst_linear;
++                            src_va = pixel_base + ubwc_layout.level_pixel_offset[lvl];
++                            dst_va = pixel_base + ubwc_layout.level_pixel_offset[lvl + 1u];
++                            src_pitch = ubwc_layout.level_pitch[lvl];
++                            dst_pitch = ubwc_layout.level_pitch[lvl + 1u];
++                            lvl_src_sw = src_linear ? sw : WZYX;
++                            lvl_dst_sw = dst_linear ? sw : WZYX;
++                            if (src_ubwc) {
++                                const uint64_t fva = flag_base + ubwc_layout.level_flag_offset[lvl];
++                                src_flag_words[0] = static_cast<uint32_t>(fva & 0xFFFFFFFFu);
++                                src_flag_words[1] = static_cast<uint32_t>((fva >> 32u) & 0xFFFFFFFFu);
++                                src_flag_words[2] = ubwc_layout.level_flag_pitch_reg_val[lvl];
++                            }
++                            if (dst_ubwc) {
++                                const uint64_t fva = flag_base + ubwc_layout.level_flag_offset[lvl + 1u];
++                                dst_flag_words[0] = static_cast<uint32_t>(fva & 0xFFFFFFFFu);
++                                dst_flag_words[1] = static_cast<uint32_t>((fva >> 32u) & 0xFFFFFFFFu);
++                                dst_flag_words[2] = ubwc_layout.level_flag_pitch_reg_val[lvl + 1u];
++                            }
++                        }
++                        const enum a6xx_format lvl_hw_src_fmt =
++                            map_a2d_src_fmt(mp.pixel_format, src_tile, hw_dst_fmt, lvl_src_sw);
+ 
+                         const uint32_t marker = pack_set_marker(RM6_BLIT2DSCALE);
+                         st = writer.emit_pkt7(CP_SET_MARKER, &marker, 1);
+@@ -6981,10 +7064,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         // TPL1 A2D source with bilinear FILTER=true!
+                         const auto src_info = TPL1_A2D_SRC_TEXTURE_INFO(
+                             NM_PM4_CHIP,
+-                            .color_format = hw_src_fmt,
+-                            .tile_mode = TILE6_LINEAR,
+-                            .color_swap = src_sw,
+-                            .flags = false,
++                            .color_format = lvl_hw_src_fmt,
++                            .tile_mode = src_tile,
++                            .color_swap = lvl_src_sw,
++                            .flags = src_ubwc,
+                             .srgb = srgb,
+                             .samples = MSAA_ONE,
+                             .filter = true,
+@@ -7004,15 +7087,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         if (st != NM_EMIT_OK) return st;
+ 
+                         const uint32_t src_flag_reg = __TPL1_A2D_SRC_TEXTURE_FLAG_BASE<NM_PM4_CHIP>({}).reg;
+-                        const uint32_t zero_flags[3] = {0u, 0u, 0u};
+-                        st = writer.emit_pkt4(src_flag_reg, zero_flags, 3);
++                        st = writer.emit_pkt4(src_flag_reg, src_flag_words, 3);
+                         if (st != NM_EMIT_OK) return st;
+ 
+                         const auto dst_info = A6XX_RB_A2D_DEST_BUFFER_INFO(
+                             .color_format = hw_dst_fmt,
+-                            .tile_mode = TILE6_LINEAR,
+-                            .color_swap = sw,
+-                            .flags = false,
++                            .tile_mode = dst_tile,
++                            .color_swap = lvl_dst_sw,
++                            .flags = dst_ubwc,
+                             .srgb = srgb,
+                         );
+                         const auto dst_pitch_r = A6XX_RB_A2D_DEST_BUFFER_PITCH(.rb_a2d_dest_buffer_pitch = dst_pitch);
+@@ -7025,7 +7107,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         st = writer.emit_pkt4(dst_info.reg, dst_regs, 4);
+                         if (st != NM_EMIT_OK) return st;
+ 
+-                        st = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, zero_flags, 3);
++                        st = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flag_words, 3);
+                         if (st != NM_EMIT_OK) return st;
+ 
+                         const auto tl = GRAS_A2D_DEST_TL(NM_PM4_CHIP, .x = 0, .y = 0);
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index 2390721..1dd88fc 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -1947,6 +1947,101 @@ void test_ubwc_mip(bool enabled) {
+         CHECK(nm_chip_pack_texture_descriptor(NM_ADRENO840_CHIP_ID, &tp, a8w) == NM_EMIT_OK,
+               "A840 route pack %ux%u mips=%u", c.w, c.h, c.mips);
+     }
++    // NM-P1 rank 16-mipgen: the A2D scaled-blit chain over a UBWC mipmapped texture.
++    // A840 (env on) emits one CP_BLIT per level pair addressing the fdl6 per-level pixel and
++    // flag VAs; A740 and NM_A840_UBWC_MIP=0 reject honestly. Linear mipgen stream is covered
++    // by the existing chain examples (byte-identical .rd in hosttest).
++    {
++        constexpr uint32_t kA840 = 0x44050a31u, kA740 = 0x43050a01u;
++        constexpr uint64_t kTexVa = 0x0000000110000000ULL;
++        struct MipCase { uint32_t w, h, mips; };
++        for (const MipCase &mc : {MipCase{256, 256, 4}, MipCase{64, 64, 4}}) {
++            NmA740Ubwc4Layout L{};
++            const NmEmitStatus lst = nm_a740_compute_ubwc4_layout(mc.w, mc.h, NM_FMT_BGRA8_UNORM, 1, mc.mips, 1, &L);
++            if (!enabled) {
++                CHECK(lst == NM_EMIT_ERR_UNSUPPORTED_FEATURE, "mipgen-off layout %ux%u", mc.w, mc.h);
++            } else {
++                CHECK(lst == NM_EMIT_OK, "mipgen-on layout %ux%u", mc.w, mc.h);
++            }
++            std::vector<NmResourceDescriptor> ress = {
++                make_res(9, NM_RES_TEXTURE_2D, kTexVa, L.total_bo_bytes, NM_FMT_BGRA8_UNORM, mc.w, mc.h, L.pixel_pitch)};
++            ress[0].layout = NM_LAYOUT_UBWC_4;
++            ress[0].visibility.capability_flags |= NM_VIS_UBWC_APPROVED_BY_BACKEND;
++            NmMipmapGenPayload mp{};
++            mp.base_va = kTexVa;
++            mp.total_size_bytes = L.total_bo_bytes;
++            mp.width0 = mc.w;
++            mp.height0 = mc.h;
++            mp.pitch0 = L.pixel_pitch;
++            mp.layer_size_bytes = L.pixel_layer_size;
++            mp.pixel_format = NM_FMT_BGRA8_UNORM;
++            mp.layout = NM_LAYOUT_UBWC_4;
++            mp.mip_levels = (uint16_t)mc.mips;
++            mp.array_layers = 1;
++            mp.pitchalign_shift = L.pitchalign_rel + 6;
++            std::vector<uint8_t> payload(sizeof(mp));
++            std::memcpy(payload.data(), &mp, sizeof(mp));
++            NmCommandRecord c{};
++            c.opcode = NM_CMD_BLIT_GENERATE_MIPMAPS;
++            c.resource_start = 0;
++            c.resource_count = 1;
++            c.payload_offset = 0;
++            c.payload_bytes = (uint32_t)sizeof(mp);
++            c.inline_args[0] = kTexVa;
++            c.inline_args[1] = mc.mips;
++            const std::vector<NmCommandRecord> cmds = {c};
++            const std::vector<NmRelocEntry> rels = {NmRelocEntry{0, 0, 0, kTexVa, 3, 0}};
++            const std::vector<uint8_t> batch = build_batch(cmds, ress, rels, payload);
++            for (uint32_t chip : {kA840, kA740}) {
++                const bool gen8 = chip == kA840;
++                std::vector<uint32_t> words;
++                const NmEmitStatus st = emit(chip, gen8, batch, &words);
++                const bool want_ok = enabled && gen8;
++                if (!want_ok) {
++                    CHECK(st == NM_EMIT_ERR_UNSUPPORTED_FEATURE,
++                          "mipgen %s %ux%u mips=%u: rc=%d want UNSUPPORTED", gen8 ? "A840" : "A740", mc.w, mc.h,
++                          mc.mips, (int)st);
++                    continue;
++                }
++                CHECK(st == NM_EMIT_OK && !words.empty(), "mipgen A840 %ux%u: emit rc=%d [%s]", mc.w, mc.h,
++                      (int)st, nm_pm4_a8xx_last_error_detail());
++                if (st != NM_EMIT_OK) continue;
++                auto has_lo = [&](uint64_t va) {
++                    const uint32_t lo = (uint32_t)(va & 0xFFFFFFFFu);
++                    for (uint32_t w : words) if (w == lo) return true;
++                    return false;
++                };
++                uint32_t blits = 0;
++                for (size_t i = 0; i < words.size();) {
++                    const uint32_t w = words[i];
++                    if ((w >> 28) == 7u) {
++                        if (((w >> 16) & 0x7Fu) == CP_BLIT) ++blits;
++                        i += 1u + (w & 0x7FFFu);
++                    } else if ((w >> 28) == 4u) {
++                        i += 1u + (w & 0x7Fu);
++                    } else {
++                        ++i;
++                    }
++                }
++                CHECK(blits == mc.mips - 1, "mipgen A840 %ux%u: %u CP_BLITs want %u", mc.w, mc.h, blits,
++                      mc.mips - 1);
++                for (uint32_t lvl = 0; lvl + 1u < mc.mips; ++lvl) {
++                    const uint64_t src_pix = kTexVa + L.pixel_offset + L.level_pixel_offset[lvl];
++                    const uint64_t dst_pix = kTexVa + L.pixel_offset + L.level_pixel_offset[lvl + 1u];
++                    CHECK(has_lo(src_pix), "mipgen A840 %ux%u lvl%u src pixel VA in stream", mc.w, mc.h, lvl);
++                    CHECK(has_lo(dst_pix), "mipgen A840 %ux%u lvl%u dst pixel VA in stream", mc.w, mc.h, lvl);
++                    if (!L.level_linear[lvl]) {
++                        CHECK(has_lo(kTexVa + L.level_flag_offset[lvl]),
++                              "mipgen A840 %ux%u lvl%u src flag VA in stream", mc.w, mc.h, lvl);
++                    }
++                    if (!L.level_linear[lvl + 1u]) {
++                        CHECK(has_lo(kTexVa + L.level_flag_offset[lvl + 1u]),
++                              "mipgen A840 %ux%u lvl%u dst flag VA in stream", mc.w, mc.h, lvl);
++                    }
++                }
++            }
++        }
++    }
+     if (!enabled) {
+         NmA740Ubwc4Layout L{};
+         CHECK(nm_a740_compute_ubwc4_layout(256, 256, NM_FMT_BGRA8_UNORM, 1, 1, 1, &L) == NM_EMIT_OK,
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index aef9602..18c8bcd 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -26269,13 +26269,19 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+     if (mips <= 1) return;
+     const BOOL isDepth = nm_v2_is_depth_stencil_format(tex->_nmPixelFormat);
+     const BOOL isBc = (nm_v2_is_bc_format(tex->_nmPixelFormat) != 0u);
+-    // Contract 7 strict honesty: reject UBWC/tiled/MSAA/depth/BC mipmap generation honestly.
+-    if (tex->_res.token_id == 0 || tex->_layout != NM_LAYOUT_LINEAR || !tex->_hasMipLayout ||
+-        isDepth || isBc || (tex->_desc && tex->_desc.sampleCount > 1)) {
++    // NM-P1 (rank 16-mipgen, after rank 14): gen8 UBWC mipmapped textures generate through
++    // the same A2D chain (emitter walks the fdl6 per-mip tables). Tiled/MSAA/depth/BC and
++    // non-gen8 UBWC stay honestly rejected; the Linear path is unchanged.
++    const BOOL ubwcMipgenOk = tex->_layout == NM_LAYOUT_UBWC_4 &&
++        nm_v2_a840_ubwc_mip_enabled(nm_v2_device_chip_id(_device)) &&
++        !(tex->_desc && tex->_desc.sampleCount > 1) &&
++        !(tex->_desc && tex->_desc.textureType == MTLTextureType3D);
++    if (tex->_res.token_id == 0 || isDepth || isBc || (tex->_desc && tex->_desc.sampleCount > 1) ||
++        (!ubwcMipgenOk && (tex->_layout != NM_LAYOUT_LINEAR || !tex->_hasMipLayout))) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(
+                 NM_V2_ERR_UNSUPPORTED,
+-                @"generateMipmapsForTexture requires a 1x Linear color texture with mipmapLevelCount > 1");
++                @"generateMipmapsForTexture requires a 1x Linear (or gen8 UBWC) color texture with mipmapLevelCount > 1");
+         }
+         return;
+     }
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index b6f069b..29b28df 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -540,6 +540,15 @@ enum PlannedOp {
+     } = 38966,
+ }
+ 
++/// NM_A840_UBWC_MIP (read once, default on): UBWC mipgen in the planner. The C++ layout
++/// (`nm_a740_ubwc_mip_enabled`), the emitter and ObjC creation read the same variable.
++fn ubwc_mip_planner_enabled() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| {
++        !matches!(std::env::var("NM_A840_UBWC_MIP").as_deref(), Ok("0"))
++    })
++}
++
+ /// Per-command-buffer arena plan built on the encoding thread with ZERO per-draw FFI (Contract 4).
+ #[derive(Debug)]
+ pub struct CommandPlan {
+@@ -6566,27 +6575,63 @@ impl CommandPlan {
+                 } => {
+                     let tex_idx = ensure_res(texture, &mut resources, res_index_by_id)?;
+                     let desc = resources[tex_idx as usize];
+-                    // Contract 7: reject UBWC/tiled/depth mipmap generation honestly.
+-                    if desc.layout != ImageLayout::Linear as u16
+-                        || desc.pixel_format == PixelFormat::Depth16Unorm as u16
++                    let is_depth_fmt = desc.pixel_format == PixelFormat::Depth16Unorm as u16
+                         || desc.pixel_format == PixelFormat::Depth32Float as u16
+                         || desc.pixel_format == PixelFormat::Stencil8 as u16
+-                        || desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16
++                        || desc.pixel_format == PixelFormat::Depth32FloatStencil8 as u16;
++                    // NM-P1 (rank 16-mipgen, after rank 14): UBWC mipmapped textures may
++                    // generate on gen8 behind NM_A840_UBWC_MIP (default on); the emitter's
++                    // A2D scaled-blit chain then walks the fdl6 per-mip tables (tiled
++                    // levels with their flag slices, linear-fallback levels linear).
++                    // Tiled/depth and non-gen8 requests stay honestly rejected.
++                    let ubwc_mipgen = desc.layout == ImageLayout::Ubwc4 as u16
++                        && !is_depth_fmt
++                        && native_metal_schema::is_gen8_adreno_chip(self.chip_id)
++                        && ubwc_mip_planner_enabled();
++                    if is_depth_fmt
++                        || (desc.layout != ImageLayout::Linear as u16 && !ubwc_mipgen)
+                     {
+                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                     }
+                     // C1-P0.3: Honor registered linear texture's actual stride_bytes as pitch0.
+-                    let Some(mip_layout) = compute_linear_mip_layout_with_pitch0(
+-                        desc.width,
+-                        desc.height,
+-                        desc.pixel_format,
+-                        mip_levels,
+-                        array_layers,
+-                        desc.stride_bytes,
+-                    ) else {
+-                        return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
++                    let (pitch0, layer_size_bytes, total_needed, pitchalign_shift) = if ubwc_mipgen {
++                        let Some(u) = crate::layout::compute_ubwc4_layout(
++                            desc.width,
++                            desc.height,
++                            desc.pixel_format,
++                            1,
++                            mip_levels,
++                            array_layers,
++                        )
++                        .filter(|u| u.pixel_pitch == desc.stride_bytes)
++                        else {
++                            return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
++                        };
++                        (
++                            u.pixel_pitch,
++                            u.pixel_layer_size,
++                            u.total_bo_bytes,
++                            u.pitchalign_rel + 6,
++                        )
++                    } else {
++                        let Some(mip_layout) = compute_linear_mip_layout_with_pitch0(
++                            desc.width,
++                            desc.height,
++                            desc.pixel_format,
++                            mip_levels,
++                            array_layers,
++                            desc.stride_bytes,
++                        ) else {
++                            return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
++                        };
++                        (
++                            mip_layout.level_pitch[0],
++                            mip_layout.layer_size_bytes,
++                            mip_layout.total_bo_bytes,
++                            mip_layout.pitchalign_shift,
++                        )
+                     };
+-                    if desc.gpu_addr.size_bytes < mip_layout.total_bo_bytes {
++                    if desc.gpu_addr.size_bytes < total_needed {
+                         return Err(EmitStatus::BoundsOverflow.into());
+                     }
+                     emit_barrier_if_needed(
+@@ -6603,13 +6648,13 @@ impl CommandPlan {
+                         total_size_bytes: desc.gpu_addr.size_bytes,
+                         width0: desc.width,
+                         height0: desc.height,
+-                        pitch0: mip_layout.level_pitch[0],
+-                        layer_size_bytes: mip_layout.layer_size_bytes,
++                        pitch0,
++                        layer_size_bytes,
+                         pixel_format: desc.pixel_format,
+                         layout: desc.layout,
+                         mip_levels: mip_levels as u16,
+                         array_layers: array_layers as u16,
+-                        pitchalign_shift: mip_layout.pitchalign_shift,
++                        pitchalign_shift,
+                         flags: 0,
+                     };
+                     while payload.len() % 8 != 0 {
+diff --git a/rust/metal-plan/src/lib.rs b/rust/metal-plan/src/lib.rs
+index e6fb222..27ae7b7 100644
+--- a/rust/metal-plan/src/lib.rs
++++ b/rust/metal-plan/src/lib.rs
+@@ -2538,6 +2538,37 @@ mod tests {
+             Err(PlanError::Emit(EmitStatus::UnsupportedFeature))
+         ));
+ 
++        // NM-P1 (rank 16-mipgen): gen8 UBWC mipmapped texture generates mipmaps; A740 rejects.
++        let mip_ubwc_l = compute_ubwc4_layout(128, 128, PixelFormat::Bgra8Unorm as u16, 1, 3, 1).unwrap();
++        let mip_ubwc_tex = reg
++            .register_resource(
++                mk_tex(
++                    922,
++                    ADRENO740_VA_START + 0x5021_0000,
++                    mip_ubwc_l.total_bo_bytes,
++                    128,
++                    128,
++                    mip_ubwc_l.pixel_pitch,
++                    PixelFormat::Bgra8Unorm,
++                    ImageLayout::Ubwc4,
++                    visibility_flags::UBWC_APPROVED_BY_BACKEND | visibility_flags::GMEM_APPROVED_BY_BACKEND,
++                ),
++                None,
++                None,
++            )
++            .unwrap();
++        let mut p_ubwc_gen8 = CommandPlan::new(9021, BackendKind::XnuAdreno, 0, flags_all);
++        p_ubwc_gen8.set_chip_id(native_metal_schema::ADRENO840_CHIP_ID);
++        p_ubwc_gen8.blit_generate_mipmaps(mip_ubwc_tex, 3, 1).unwrap();
++        let frozen_mip = p_ubwc_gen8.freeze_to_batch(&reg, &mut cache, 1).unwrap();
++        assert!(frozen_mip.command_count >= 1);
++        let mut p_ubwc_a7 = CommandPlan::new(9022, BackendKind::XnuAdreno, 0, flags_all);
++        p_ubwc_a7.blit_generate_mipmaps(mip_ubwc_tex, 3, 1).unwrap();
++        assert!(matches!(
++            p_ubwc_a7.freeze_to_batch(&reg, &mut cache, 1),
++            Err(PlanError::Emit(EmitStatus::UnsupportedFeature))
++        ));
++
+         // Negative 2: Misaligned indirect offsets rejected immediately!
+         let mut p_bad_ind = CommandPlan::new(903, BackendKind::XnuAdreno, 0, flags_all);
+         assert!(p_bad_ind
+-- 
+2.43.0
+
