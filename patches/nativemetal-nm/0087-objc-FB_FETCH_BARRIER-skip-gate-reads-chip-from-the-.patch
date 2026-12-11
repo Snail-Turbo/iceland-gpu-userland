@@ -1,0 +1,26 @@
+From 036c7d8e3b2d2ff6d6e7b1e6dd883ea3b2ac5d3b Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 02:24:00 +0200
+Subject: [PATCH] objc: FB_FETCH_BARRIER skip gate reads chip from the command
+ buffer's device (CI 48679953483 fix)
+
+---
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 7fb455f..5589525 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -29809,7 +29809,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+     }
+ 
+     if (_pipeline->_fsFbFetchMask != 0u &&
+-        (!nm_v2_a840_fb_skip_first_enabled(nm_v2_device_chip_id(_device)) || _hasDrawnInPass)) {
++        (!nm_v2_a840_fb_skip_first_enabled(nm_v2_device_chip_id(_cmdBuf->_device)) || _hasDrawnInPass)) {
+         bnd.flags |= NM_V2_DRAW_BUNDLE_FB_FETCH_BARRIER;
+     }
+ 
+-- 
+2.43.0
+
