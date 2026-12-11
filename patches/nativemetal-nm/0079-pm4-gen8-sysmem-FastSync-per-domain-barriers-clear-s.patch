@@ -1,0 +1,668 @@
+From 3e2e516e77fc2041cb3976fda59ea77230e0812e Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 01:05:09 +0200
+Subject: [PATCH 1/8] pm4/gen8: sysmem FastSync per-domain barriers + clear
+ syncs behind NM_A840_FASTSYNC (PR71 rank 1)
+
+Port PR #71 ff59e20 sysmem FastSync method to the A840 barrier, re-emitted
+for gen8 following the pinned Turnip tu_flush_for_access shape
+(mesa-host2 tu_cmd_buffer.cc:5880, chip-templated): Fast Path B (CCU-only
+src/dst with a shared stage => CP_WAIT_FOR_IDLE only), per-domain
+want_ccu_clean/inv_{color,depth,blit} from (src,dst) stages and the gen8
+dirty-domain model, UCHE CACHE_CLEAN only for shader-stage sources (never
+CACHE_FLUSH7, gen8 one-wait order kept). src/dst stages now reach the gen8
+barrier instead of being dropped at emit_a740_barrier_ex.
+
+Sysmem A2D clears use the Turnip clear shape: emit_a840_sysmem_pre_ds_clear_sync
+(CCU_CLEAN_DEPTH + CCU_INVALIDATE_DEPTH before a DS clear when CCU depth is
+dirty, WFI-only otherwise) and emit_a840_sysmem_clear_sync (CCU_CLEAN_COLOR,
++CCU_CLEAN_DEPTH/CCU_INVALIDATE_DEPTH for DS, CCU_INVALIDATE_COLOR for colour,
+single WFI, zero CACHE_CLEAN/CACHE_INVALIDATE7), plus the WFI skip before
+RB_CCU_CNTL when the clear sync already waited.
+
+Gated by NM_A840_FASTSYNC (default on gen8; =0 restores the stage-blind
+A840 barrier and the pre-P3 clear sequence byte-identical) and
+NATIVE_METAL_DISABLE_FAST_CCU_BARRIER / NATIVE_METAL_DISABLE_FAST_CLEAR_SYNC
+(PR71 parity). A7XX streams unchanged.
+
+Host proof: a8xx_perf_rules_test gains a sysmem colour+depth CLEAR case
+(clear-sync slice decoded: clean colour + inv colour/depth, no cache events,
+one WFI; pre-DS pair) and differential COLOR->COLOR / COLOR->FRAGMENT stage
+barrier cases. hosttest PASS 109/0 both ways; chain .rd byte-identical to
+the 64d8985 baseline with NM_A840_FASTSYNC=0 (both chips), A840-only diffs
+with it on; cffdump unknown counts unchanged; protect-check clean.
+On-device barrier correctness is NOT verified by this host proof.
+---
+ cpp/pm4-a740/include/pm4_a740/ib_writer.hpp |  24 ++
+ cpp/pm4-a740/src/ib_writer.cpp              | 324 ++++++++++++++++++++
+ cpp/pm4-a740/src/sysmem_3d.cpp              |  43 ++-
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp | 110 ++++++-
+ 4 files changed, 490 insertions(+), 11 deletions(-)
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index 0f40235..598a2bb 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -283,6 +283,11 @@ public:
+         else (void)domains;
+     }
+     [[nodiscard]] uint32_t dirty_domains() const { return dirty_domains_; }
++    [[nodiscard]] bool barrier_wfi_done() const { return barrier_wfi_done_; }
++    // NM-P3 item 1: true only on the A840 instance when both the built-in FastSync and the
++    // NM_A840_FASTSYNC per-domain refinement (default on) are active. Gates the sysmem clear syncs
++    // in sysmem_3d.cpp; A7XX and NM_A840_FASTSYNC=0 keep the pre-P3 streams byte-identical.
++    [[nodiscard]] bool a840_fastsync_active() const;
+     [[nodiscard]] bool is_pure_uche_dirty() const {
+         return !nm::kPm4Gen8 && dirty_domains_ == NM_DIRTY_UCHE_WRITE;
+     }
+@@ -295,6 +300,14 @@ public:
+     NmEmitStatus emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
+     NmEmitStatus emit_a740_barrier_ex(bool flush_writes, bool invalidate_reads, bool clean_ccu,
+                                       uint32_t src_stages, uint32_t dst_stages, uint32_t resource_hints);
++    // NM-P3 item 1 (PR #71 ff59e20 sysmem FastSync shape, gen8): Turnip tu_clear_blit SYSMEM A2D
++    // clear syncs. pre_ds: clean+invalidate CCU_DEPTH before an A2D depth/stencil clear (WFI-only
++    // when CCU depth is not dirty); clear_sync: CCU_CLEAN_COLOR (+CCU_CLEAN_DEPTH and the cleared
++    // domains' CCU_INVALIDATEs) behind a single WFI, zero CACHE_CLEAN / CACHE_INVALIDATE7.
++    // Defined on both instances; on A7XX they fall back to emit_a740_barrier and are never called
++    // (sysmem_3d.cpp gates on a840_fastsync_active()).
++    NmEmitStatus emit_a840_sysmem_pre_ds_clear_sync();
++    NmEmitStatus emit_a840_sysmem_clear_sync(bool color_cleared, bool ds_cleared);
+     // Mesa Turnip UCHE-coherent compute->compute barrier: WFI + CP_CCHE_INVALIDATE only
+     // (preserves NM_DIRTY_UCHE_WRITE so any later CCU/indirect/blit/end-of-CB boundary flushes to DRAM).
+     NmEmitStatus emit_a740_uche_coherent_barrier();
+@@ -384,6 +397,13 @@ private:
+     // emit_a740_barrier on the Adreno 840 with FastSync (built in since iceland 0046): same decisions, the cleans
+     // limited to dirty domains, cleans and invalidates behind one CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE.
+     NmEmitStatus emit_a840_fast_sync_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
++    // NM-P3 item 1: PR #71 ff59e20 per-domain refinement of the A840 barrier (Fast Path B WFI-only
++    // for CCU->CCU stage pairs; per-domain want_ccu_clean/inv_{color,depth,blit}; UCHE clean only
++    // for shader-stage sources), re-emitted for gen8 (CACHE_CLEAN, never CACHE_FLUSH7; the gen8
++    // one-wait order). Taken only when a840_fastsync_active(); NM_A840_FASTSYNC=0 keeps the
++    // stage-blind emit_a840_fast_sync_barrier stream above byte-identical.
++    NmEmitStatus emit_a840_fastsync_barrier_ex(bool flush_writes, bool invalidate_reads, bool clean_ccu,
++                                               uint32_t src_stages, uint32_t dst_stages, uint32_t resource_hints);
+ #endif
+     void reset_barrier_state() {
+         barrier_uche_flushed_ = false;
+@@ -674,6 +694,10 @@ extern std::atomic<uint64_t> g_pm4_a840_fast_sync_barriers;
+ // iceland I76S (0046): FastSync on the Adreno 840, built in; off with NATIVE_METAL_DISABLE_FAST_SYNC=1 or the boot
+ // word nm-fast-sync=0 (ib_writer.cpp). Read once per process.
+ bool a840_fast_sync_enabled();
++// NM-P3 item 1: the per-domain FastSync refinement above. Default on for gen8; NM_A840_FASTSYNC=0
++// (read once per process) restores the stage-blind A840 barrier stream byte-identical. Independent
++// of a840_fast_sync_enabled() (NATIVE_METAL_DISABLE_FAST_SYNC / boot word), which still wins.
++bool a840_fastsync_enabled();
+ #endif
+ // iceland FBF (0038): the single-prim mode of a sysmem pass whose draws read its attachments (sysmem_3d.cpp;
+ // NATIVE_METAL_FB_FETCH_SPM=1 on the Adreno 840 picks FLUSH_PER_OVERLAP).
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index 9c542eb..45ad51b 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -85,6 +85,17 @@ bool a840_fast_sync_enabled() {
+     return enabled;
+ }
+ 
++// NM-P3 item 1: NM_A840_FASTSYNC gate for the per-domain refinement (PR #71 ff59e20 method,
++// Turnip tu_flush_for_access pin shape). Default on; NM_A840_FASTSYNC=0 restores the
++// stage-blind emit_a840_fast_sync_barrier stream byte-identical. Read once per process.
++bool a840_fastsync_enabled() {
++    static const bool enabled = []() {
++        const char *e = std::getenv("NM_A840_FASTSYNC");
++        return !(e && e[0] == '0');
++    }();
++    return enabled;
++}
++
+ namespace {
+ 
+ // The cache domains a type-7 packet may leave dirty. Draws write colour and depth through the CCUs and buffers
+@@ -925,7 +936,316 @@ NmEmitStatus IbWriter::emit_a840_fast_sync_barrier(bool flush_writes, bool inval
+     g_pm4_a840_fast_sync_barriers.fetch_add(1ULL, std::memory_order_relaxed);
+     return NM_EMIT_OK;
+ }
++
++// NM-P3 item 1: PR #71 ff59e20 sysmem FastSync, re-emitted for gen8. Method after Turnip's
++// tu_flush_for_access (mesa-host2 pin tu_cmd_buffer.cc:5880, chip-templated): a src WRITE
++// schedules that domain's clean plus ALL_INVALIDATE minus that domain's invalidate; a dst
++// READ/WRITE schedules that domain's invalidate plus ALL_CLEAN minus its clean — i.e. cleans
++// and invalidates are per-domain functions of (src,dst) stages, not stage-blind. PR #71's
++// Fast Path B (src and dst both CCU-only with a shared stage: both passes hit the same sysmem
++// CCU partition coherently, WFI only) and its per-domain want_* refinement are ported here.
++// Gen8 deltas from the A750 form, as in emit_a840_fast_sync_barrier: UCHE cleans with
++// CACHE_CLEAN (never CACHE_FLUSH7) and only when UCHE is dirty, dirty tracking is the gen8
++// a840_pkt7_dirty_domains model, and the event order is the gen8 one-wait order above.
++// NATIVE_METAL_DISABLE_FAST_CCU_BARRIER (PR #71 parity) drops only the fast_ccu refinement:
++// the per-domain dirty/filtered form stays, which is still not the stage-blind stream —
++// NM_A840_FASTSYNC=0 is the byte-identical restore.
++NmEmitStatus IbWriter::emit_a840_fastsync_barrier_ex(bool flush_writes, bool invalidate_reads, bool clean_ccu,
++                                                     uint32_t src_stages, uint32_t dst_stages,
++                                                     uint32_t resource_hints) {
++    static const bool sDisableFastCcuBarrier = []() {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_FAST_CCU_BARRIER");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    const bool fast_ccu = !sDisableFastCcuBarrier;
++    const uint32_t kCcuStages = NM_STAGE_COLOR_OUTPUT | NM_STAGE_DEPTH_STENCIL;
++    const uint32_t kShaderStages = NM_STAGE_COMPUTE | NM_STAGE_VERTEX | NM_STAGE_FRAGMENT;
++    const bool src_has_shader = (src_stages == 0u) || ((src_stages & kShaderStages) != 0u);
++    const bool src_has_non_ccu = (src_stages == 0u) || ((src_stages & ~kCcuStages) != 0u);
++    const bool dst_has_non_ccu = (dst_stages == 0u) || ((dst_stages & ~kCcuStages) != 0u);
++
++    // Fast Path B: same-domain CCU -> CCU across consecutive sysmem passes sharing the CCU
++    // partition — WFI only (zero CCU_CLEAN, zero CCU_INVALIDATE, zero UCHE).
++    if (fast_ccu && src_stages != 0u && dst_stages != 0u && !src_has_non_ccu && !dst_has_non_ccu &&
++        (src_stages & dst_stages) != 0u) {
++        if (barrier_wfi_done_) {
++            return NM_EMIT_OK;
++        }
++        struct ScopedBarrierEmit {
++            bool &flag;
++            explicit ScopedBarrierEmit(bool &f) : flag(f) { flag = true; }
++            ~ScopedBarrierEmit() { flag = false; }
++        } scoped_guard(in_barrier_emit_);
++        NmEmitStatus st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++        if (st != NM_EMIT_OK) return st;
++        barrier_wfi_done_ = true;
++        g_pm4_a840_fast_sync_barriers.fetch_add(1ULL, std::memory_order_relaxed);
++        return NM_EMIT_OK;
++    }
++
++    // Refine clean_ccu using actual dirty cache domains (as the A7XX path below).
++    const bool has_dirty_ccu_color = (dirty_domains_ & NM_DIRTY_CCU_COLOR) != 0u;
++    const bool has_dirty_ccu_depth = (dirty_domains_ & NM_DIRTY_CCU_DEPTH) != 0u;
++    const bool has_dirty_blit = (dirty_domains_ & NM_DIRTY_BLIT_CACHE) != 0u;
++    const bool stages_exclude_ccu =
++        (src_stages != 0u && dst_stages != 0u) &&
++        ((src_stages & (NM_STAGE_COLOR_OUTPUT | NM_STAGE_DEPTH_STENCIL | NM_STAGE_BLIT)) == 0u) &&
++        ((dst_stages & (NM_STAGE_COLOR_OUTPUT | NM_STAGE_DEPTH_STENCIL | NM_STAGE_BLIT)) == 0u);
++    const bool eff_clean_ccu =
++        clean_ccu && (!stages_exclude_ccu && (has_dirty_ccu_color || has_dirty_ccu_depth || has_dirty_blit));
++
++    const bool want_ccu_clean_color =
++        eff_clean_ccu && has_dirty_ccu_color && !barrier_ccu_flushed_ &&
++        (!fast_ccu ||
++         (dst_has_non_ccu &&
++          (src_stages == 0u || (src_stages & (NM_STAGE_COLOR_OUTPUT | NM_STAGE_BLIT)) != 0u)));
++    const bool want_ccu_clean_depth =
++        eff_clean_ccu && has_dirty_ccu_depth && !barrier_ccu_flushed_ &&
++        (!fast_ccu ||
++         (dst_has_non_ccu &&
++          (src_stages == 0u || (src_stages & (NM_STAGE_DEPTH_STENCIL | NM_STAGE_BLIT)) != 0u)));
++    const bool want_ccu_clean_blit =
++        eff_clean_ccu && has_dirty_blit && !barrier_ccu_flushed_ &&
++        (!fast_ccu ||
++         (dst_has_non_ccu &&
++          (src_stages == 0u || (src_stages & NM_STAGE_BLIT) != 0u)));
++    const bool want_ccu_clean = want_ccu_clean_color || want_ccu_clean_depth || want_ccu_clean_blit;
++    // UCHE clean only when a shader stage (or generic src==0) wrote UCHE/storage images —
++    // never on a pure COLOR/DEPTH -> FRAGMENT transition (Turnip ubwc_coherency_quirk shape).
++    const bool want_uche_clean =
++        flush_writes && !barrier_uche_flushed_ &&
++        (fast_ccu
++             ? (src_has_shader &&
++                (((dirty_domains_ & (NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE)) != 0u) ||
++                 ((resource_hints & 1u) != 0u)))
++             : (((dirty_domains_ & (NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE)) != 0u) ||
++                ((resource_hints & 1u) != 0u)));
++    const bool did_clean = want_ccu_clean || want_uche_clean;
++    // CCU invalidate per domain: only when the destination accesses that CCU domain after a
++    // non-CCU producer (e.g. COMPUTE/BLIT -> COLOR/DEPTH), never when FRAGMENT merely samples.
++    const bool dst_wants_ccu_color =
++        (dst_stages == 0u) || ((dst_stages & (NM_STAGE_COLOR_OUTPUT | NM_STAGE_BLIT)) != 0u);
++    const bool dst_wants_ccu_depth =
++        (dst_stages == 0u) || ((dst_stages & (NM_STAGE_DEPTH_STENCIL | NM_STAGE_BLIT)) != 0u);
++    const bool want_ccu_inv_color =
++        invalidate_reads &&
++        (fast_ccu
++             ? (dst_wants_ccu_color && src_has_non_ccu && (did_clean || !barrier_ccu_invalidated_))
++             : (eff_clean_ccu && has_dirty_ccu_color && (did_clean || !barrier_ccu_invalidated_)));
++    const bool want_ccu_inv_depth =
++        invalidate_reads &&
++        (fast_ccu
++             ? (dst_wants_ccu_depth &&
++                (src_has_non_ccu || (dst_stages & NM_STAGE_BLIT) != 0u) &&
++                (did_clean || !barrier_ccu_invalidated_))
++             : (eff_clean_ccu && has_dirty_ccu_depth && (did_clean || !barrier_ccu_invalidated_)));
++    const bool want_ccu_inv = want_ccu_inv_color || want_ccu_inv_depth;
++    const bool want_uche_inv =
++        (invalidate_reads && (!fast_ccu || dst_has_non_ccu)) && (did_clean || !barrier_uche_invalidated_);
++    if (!did_clean && !want_ccu_inv && !want_uche_inv && barrier_wfi_done_) {
++        return NM_EMIT_OK;
++    }
++
++    struct ScopedBarrierEmit {
++        bool &flag;
++        explicit ScopedBarrierEmit(bool &f) : flag(f) { flag = true; }
++        ~ScopedBarrierEmit() { flag = false; }
++    } scoped_guard(in_barrier_emit_);
++
++    const auto emit_ev = [&](enum vgt_event_type ev) -> NmEmitStatus {
++        const auto ev0 = CP_EVENT_WRITE7_0(
++            .event = ev,
++            .write_src = EV_WRITE_USER_32B,
++            .write_dst = EV_DST_RAM,
++        );
++        const uint32_t w0 = static_cast<uint32_t>(ev0.value);
++        return emit_pkt7(CP_EVENT_WRITE7, &w0, 1);
++    };
++
++    NmEmitStatus st = NM_EMIT_OK;
++    if (want_ccu_clean_color) {
++        st = emit_ev(CCU_CLEAN_COLOR);
++        if (st != NM_EMIT_OK) return st;
++    }
++    if (want_ccu_clean_depth) {
++        st = emit_ev(CCU_CLEAN_DEPTH);
++        if (st != NM_EMIT_OK) return st;
++    }
++    if (want_ccu_inv_color) {
++        st = emit_ev(CCU_INVALIDATE_COLOR);
++        if (st != NM_EMIT_OK) return st;
++    }
++    if (want_ccu_inv_depth) {
++        st = emit_ev(CCU_INVALIDATE_DEPTH);
++        if (st != NM_EMIT_OK) return st;
++    }
++    if (want_uche_clean && (dirty_domains_ & NM_DIRTY_UCHE_WRITE) != 0u) {
++        st = emit_ev(CACHE_CLEAN);
++        if (st != NM_EMIT_OK) return st;
++    }
++    if (want_uche_inv) {
++        st = emit_ev(CACHE_INVALIDATE7);
++        if (st != NM_EMIT_OK) return st;
++    }
++    bool emitted_resolve_clean = false;
++    if (want_ccu_clean_blit) {
++        st = emit_ev(CCU_RESOLVE_CLEAN);
++        if (st != NM_EMIT_OK) return st;
++        emitted_resolve_clean = true;
++    } else if (want_uche_clean && has_dirty_blit && (!fast_ccu || src_stages == 0u)) {
++        st = emit_ev(CCU_RESOLVE_CLEAN);
++        if (st != NM_EMIT_OK) return st;
++        emitted_resolve_clean = true;
++    }
++    st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
++    if (st != NM_EMIT_OK) return st;
++    st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++    if (st != NM_EMIT_OK) return st;
++
++    if (want_ccu_clean_color) dirty_domains_ &= ~NM_DIRTY_CCU_COLOR;
++    if (want_ccu_clean_depth) dirty_domains_ &= ~NM_DIRTY_CCU_DEPTH;
++    if (want_ccu_clean_blit || emitted_resolve_clean) dirty_domains_ &= ~NM_DIRTY_BLIT_CACHE;
++    if (want_ccu_clean &&
++        (dirty_domains_ & (NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH | NM_DIRTY_BLIT_CACHE)) == 0u) {
++        barrier_ccu_flushed_ = true;
++    }
++    if (want_uche_clean) {
++        barrier_uche_flushed_ = true;
++        dirty_domains_ &= ~(NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE | NM_DIRTY_CP_MEM_WRITE);
++    }
++    if (want_uche_inv) {
++        dirty_domains_ &= ~NM_DIRTY_CP_MEM_WRITE;
++    }
++    barrier_ccu_invalidated_ =
++        (want_ccu_inv_color && want_ccu_inv_depth) ? true : (did_clean ? false : barrier_ccu_invalidated_);
++    barrier_uche_invalidated_ = want_uche_inv ? true : (did_clean ? false : barrier_uche_invalidated_);
++    barrier_cche_invalidated_ = want_uche_inv ? true : (did_clean ? false : barrier_cche_invalidated_);
++    barrier_wfi_done_ = true;
++    g_pm4_a840_fast_sync_barriers.fetch_add(1ULL, std::memory_order_relaxed);
++    return NM_EMIT_OK;
++}
++#endif
++
++bool IbWriter::a840_fastsync_active() const {
++#if NM_PM4_GEN8
++    return is_a840() && a840_fast_sync_enabled() && a840_fastsync_enabled();
++#else
++    return false;
++#endif
++}
++
++NmEmitStatus IbWriter::emit_a840_sysmem_pre_ds_clear_sync() {
++#if NM_PM4_GEN8
++    // A2D clears write depth/stencil through CCU color, not CCU depth. If a preceding sysmem
++    // pass left dirty lines in CCU depth, clean & invalidate CCU depth first so they cannot
++    // later evict and clobber the freshly cleared depth tiles (PR #71 shape). WFI-only when
++    // CCU depth is not dirty (and the WFI was not already satisfied).
++    if ((dirty_domains_ & NM_DIRTY_CCU_DEPTH) == 0u) {
++        if (!barrier_wfi_done_) {
++            struct ScopedBarrierEmit {
++                bool &flag;
++                explicit ScopedBarrierEmit(bool &f) : flag(f) { flag = true; }
++                ~ScopedBarrierEmit() { flag = false; }
++            } scoped_guard(in_barrier_emit_);
++            NmEmitStatus st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++            if (st != NM_EMIT_OK) return st;
++            barrier_wfi_done_ = true;
++        }
++        return NM_EMIT_OK;
++    }
++    struct ScopedBarrierEmit {
++        bool &flag;
++        explicit ScopedBarrierEmit(bool &f) : flag(f) { flag = true; }
++        ~ScopedBarrierEmit() { flag = false; }
++    } scoped_guard(in_barrier_emit_);
++    const auto emit_ev = [&](enum vgt_event_type ev) -> NmEmitStatus {
++        const auto ev0 = CP_EVENT_WRITE7_0(
++            .event = ev,
++            .write_src = EV_WRITE_USER_32B,
++            .write_dst = EV_DST_RAM,
++        );
++        const uint32_t w0 = static_cast<uint32_t>(ev0.value);
++        return emit_pkt7(CP_EVENT_WRITE7, &w0, 1);
++    };
++    NmEmitStatus st = emit_ev(CCU_CLEAN_DEPTH);
++    if (st != NM_EMIT_OK) return st;
++    st = emit_ev(CCU_INVALIDATE_DEPTH);
++    if (st != NM_EMIT_OK) return st;
++    st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++    if (st != NM_EMIT_OK) return st;
++    dirty_domains_ &= ~NM_DIRTY_CCU_DEPTH;
++    barrier_wfi_done_ = true;
++    return NM_EMIT_OK;
++#else
++    (void)this;
++    return emit_a740_barrier(true, true, true);
++#endif
++}
++
++NmEmitStatus IbWriter::emit_a840_sysmem_clear_sync(bool color_cleared, bool ds_cleared) {
++#if NM_PM4_GEN8
++    static const bool sDisableFastClearSync = []() {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_FAST_CLEAR_SYNC");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    if (sDisableFastClearSync || fast_sync_disabled()) {
++        // Pre-P3 sysmem clear sync, verbatim: CCU_CLEAN_DEPTH for a DS clear, then the full barrier.
++        if (ds_cleared) {
++            const auto ev_z = CP_EVENT_WRITE7_0(
++                .event = CCU_CLEAN_DEPTH, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
++            const uint32_t wz = static_cast<uint32_t>(ev_z.value);
++            NmEmitStatus st = emit_pkt7(CP_EVENT_WRITE7, &wz, 1);
++            if (st != NM_EMIT_OK) return st;
++        }
++        return emit_a740_barrier(true, true, true);
++    }
++    // Turnip tu_clear_blit.cc SYSMEM A2D clear sync (pin shape): A2D writes through CCU color.
++    // Flush CCU color (+ CCU depth if ds_cleared) and invalidate ONLY the cleared CCU
++    // domain(s) behind a single WFI. Zero CACHE_CLEAN and zero CACHE_INVALIDATE7, so L2 UCHE
++    // textures/shaders/VBs and untouched CCU domains stay hot.
++    struct ScopedBarrierEmit {
++        bool &flag;
++        explicit ScopedBarrierEmit(bool &f) : flag(f) { flag = true; }
++        ~ScopedBarrierEmit() { flag = false; }
++    } scoped_guard(in_barrier_emit_);
++    const auto emit_ev = [&](enum vgt_event_type ev) -> NmEmitStatus {
++        const auto ev0 = CP_EVENT_WRITE7_0(
++            .event = ev,
++            .write_src = EV_WRITE_USER_32B,
++            .write_dst = EV_DST_RAM,
++        );
++        const uint32_t w0 = static_cast<uint32_t>(ev0.value);
++        return emit_pkt7(CP_EVENT_WRITE7, &w0, 1);
++    };
++    NmEmitStatus st = emit_ev(CCU_CLEAN_COLOR);
++    if (st != NM_EMIT_OK) return st;
++    if (ds_cleared) {
++        st = emit_ev(CCU_CLEAN_DEPTH);
++        if (st != NM_EMIT_OK) return st;
++        st = emit_ev(CCU_INVALIDATE_DEPTH);
++        if (st != NM_EMIT_OK) return st;
++    }
++    if (color_cleared) {
++        st = emit_ev(CCU_INVALIDATE_COLOR);
++        if (st != NM_EMIT_OK) return st;
++    }
++    st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++    if (st != NM_EMIT_OK) return st;
++    dirty_domains_ &= ~(NM_DIRTY_CCU_COLOR | NM_DIRTY_BLIT_CACHE);
++    if (ds_cleared) {
++        dirty_domains_ &= ~NM_DIRTY_CCU_DEPTH;
++    }
++    // Keep barrier_uche_invalidated_ = false so a subsequent TPL1 read of a clear-only pass
++    // still invalidates stale UCHE lines on the next read barrier (PR #71 shape).
++    barrier_uche_invalidated_ = false;
++    barrier_wfi_done_ = true;
++    return NM_EMIT_OK;
++#else
++    (void)color_cleared;
++    (void)ds_cleared;
++    return emit_a740_barrier(true, true, true);
+ #endif
++}
+ 
+ NmEmitStatus IbWriter::emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu) {
+     return emit_a740_barrier_ex(flush_writes, invalidate_reads, clean_ccu, 0u, 0u, 0u);
+@@ -993,6 +1313,10 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
+                                             uint32_t resource_hints) {
+ #if NM_PM4_GEN8
+     if (is_a840() && a840_fast_sync_enabled()) {
++        if (a840_fastsync_enabled()) {
++            return emit_a840_fastsync_barrier_ex(flush_writes, invalidate_reads, clean_ccu,
++                                                 src_stages, dst_stages, resource_hints);
++        }
+         return emit_a840_fast_sync_barrier(flush_writes, invalidate_reads, clean_ccu);
+     }
+ #endif
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index 0989802..9a1f245 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -1035,12 +1035,19 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+     // 1. Emit A2D clear for any color attachment with NM_LOAD_ACTION_CLEAR before RM6_DIRECT_RENDER
+     //    (exact pattern from golden 07_api_boundary__pid2909__sub1.txt:775-890 & 07_api_boundary__pid2909__sub9.txt:1958-2026).
+     bool emitted_clear = false;
++    bool emitted_color_clear = false;
++    const bool fastsync_new = writer.a840_fastsync_active();
+     for (uint32_t i = 0; i < pl.color_count; ++i) {
+         const auto &att = pl.colors[i];
+         if (att.pixel_format == NM_FMT_NONE || att.load_action != NM_LOAD_ACTION_CLEAR) {
+             continue;
+         }
++        if (fastsync_new && !emitted_clear && !writer.barrier_wfi_done()) {
++            NmEmitStatus wst = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++            if (wst != NM_EMIT_OK) return wst;
++        }
+         emitted_clear = true;
++        emitted_color_clear = true;
+         enum a3xx_color_swap sw{};
+         enum adreno_2d_ifmt ifmt{};
+         bool srgb = false;
+@@ -1144,6 +1151,14 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+     // (Mesa tu_clear_blit.cc aspect_write_mask: depth=0x7, stencil=0x8, both=0xF).
+     const bool ds_is_d24s8_clear = pl.has_depth_stencil &&
+         (pl.depth_stencil.pixel_format == NM_FMT_DEPTH24_STENCIL8);
++    const bool will_z_clear =
++        pl.has_depth_stencil && !ds_is_s8_only && pl.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR;
++    const bool will_s_clear =
++        pl.has_depth_stencil && ds_has_stencil && ds_s_load == NM_LOAD_ACTION_CLEAR;
++    if (fastsync_new && (will_z_clear || will_s_clear)) {
++        NmEmitStatus pre_st = writer.emit_a840_sysmem_pre_ds_clear_sync();
++        if (pre_st != NM_EMIT_OK) return pre_st;
++    }
+     if (pl.has_depth_stencil && !ds_is_s8_only &&
+         (pl.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR ||
+          (ds_is_d24s8_clear && ds_s_load == NM_LOAD_ACTION_CLEAR))) {
+@@ -1318,14 +1333,20 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         if (st != NM_EMIT_OK) return st;
+     }
+     if (emitted_clear) {
+-        if (emitted_ds_clear) {
+-            const auto ev_z = CP_EVENT_WRITE7_0(
+-                .event = CCU_CLEAN_DEPTH, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
+-            const uint32_t wz = static_cast<uint32_t>(ev_z.value);
+-            NmEmitStatus st = writer.emit_pkt7(CP_EVENT_WRITE7, &wz, 1);
+-            if (st != NM_EMIT_OK) return st;
++        NmEmitStatus st = NM_EMIT_OK;
++        if (fastsync_new) {
++            st = writer.emit_a840_sysmem_clear_sync(emitted_color_clear, emitted_ds_clear);
++        } else {
++            if (emitted_ds_clear) {
++                const auto ev_z = CP_EVENT_WRITE7_0(
++                    .event = CCU_CLEAN_DEPTH, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
++                const uint32_t wz = static_cast<uint32_t>(ev_z.value);
++                st = writer.emit_pkt7(CP_EVENT_WRITE7, &wz, 1);
++            }
++            if (st == NM_EMIT_OK) {
++                st = writer.emit_a740_barrier(true, true, true);
++            }
+         }
+-        NmEmitStatus st = writer.emit_a740_barrier(true, true, true);
+         if (st != NM_EMIT_OK) return st;
+     }
+ 
+@@ -1339,8 +1360,12 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+     );
+     // A7XX RB_CCU_CNTL (0x8e07) is a non-context static reg requiring WFI + PKT4, NEVER CRB
+     // (Mesa tu_cmd_buffer.cc:2169-2189, golden sub1.txt:500, #214.1).
+-    NmEmitStatus st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+-    if (st != NM_EMIT_OK) return st;
++    // NM-P3 item 1: with the gen8 FastSync clear syncs the WFI is already satisfied.
++    NmEmitStatus st = NM_EMIT_OK;
++    if (!(fastsync_new && writer.barrier_wfi_done())) {
++        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++        if (st != NM_EMIT_OK) return st;
++    }
+     if constexpr (!nm::kPm4Gen8) {  // gen8: RB_CCU_CNTL is not programmed (tu6_init_static_regs<A8XX>)
+         st = writer.emit_reg32(ccu_cntl);
+         if (st != NM_EMIT_OK) return st;
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index 4053e81..b930c64 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -177,8 +177,8 @@ std::vector<uint8_t> build_batch(const std::vector<NmCommandRecord> &cmds, const
+     hdr.total_bytes = off;
+     std::vector<uint8_t> out(off, 0);
+     std::memcpy(out.data(), &hdr, sizeof(hdr));
+-    std::memcpy(out.data() + hdr.commands_offset, cmds.data(), hdr.commands_bytes);
+-    std::memcpy(out.data() + hdr.resources_offset, ress.data(), hdr.resources_bytes);
++    if (!cmds.empty()) std::memcpy(out.data() + hdr.commands_offset, cmds.data(), hdr.commands_bytes);
++    if (!ress.empty()) std::memcpy(out.data() + hdr.resources_offset, ress.data(), hdr.resources_bytes);
+     if (!rels.empty()) std::memcpy(out.data() + hdr.relocs_offset, rels.data(), hdr.relocs_bytes);
+     if (!payload.empty()) std::memcpy(out.data() + hdr.payload_offset, payload.data(), hdr.payload_bytes);
+     const uint32_t crc = nm_command_batch_compute_checksum(out.data(), out.size());
+@@ -668,7 +668,12 @@ void test_fast_sync(bool on) {
+         {"A840 GMEM 1024x768", kA840, {NM_RENDER_MODE_GMEM, 1024, 768, 5, NM_LOAD_ACTION_CLEAR}},
+         {"A830 sysmem 256x256", kA830, {NM_RENDER_MODE_SYSMEM, 256, 256, 1, NM_LOAD_ACTION_LOAD}},
+         {"A830 GMEM 1024x768", kA830, {NM_RENDER_MODE_GMEM, 1024, 768, 5, NM_LOAD_ACTION_CLEAR}},
++        // NM-P3 item 1: sysmem colour+depth CLEAR pass (exercises the gen8 FastSync clear syncs).
++        {"A840 sysmem clear CD", kA840, {NM_RENDER_MODE_SYSMEM, 256, 256, 1, NM_LOAD_ACTION_CLEAR, false, true}},
+     };
++    const char *fs_env = std::getenv("NM_A840_FASTSYNC");
++    const bool fastsync_new =
++        on && !(fs_env && fs_env[0] == '0'); // per-domain refinement (item 1), A840 cases only below
+     for (const auto &k : cases) {
+         nm_pm4_a8xx_reset_pass_emit_stats();
+         std::vector<uint32_t> words;
+@@ -701,6 +706,107 @@ void test_fast_sync(bool on) {
+         std::printf("%-28s words=%u wait_for_idle=%u one-wait=%u two-wait=%u a840_fsync=%llu\n", k.name,
+                     static_cast<unsigned>(words.size()), wfi, one_wait, two_wait,
+                     static_cast<unsigned long long>(counted));
++        if (fastsync_new && k.chip == kA840 && std::strcmp(k.name, "A840 sysmem clear CD") == 0) {
++            // Item 1 clear sync slice: a CCU_CLEAN_COLOR whose run to the next CP_WAIT_FOR_IDLE
++            // holds CCU_INVALIDATE_COLOR (and the depth pair) with no CACHE_CLEAN /
++            // CACHE_INVALIDATE7 in between — the Turnip sysmem clear shape.
++            bool slice = false;
++            for (size_t i = 0; i < ops.size() && !slice; ++i) {
++                if (ops[i].opcode != CP_EVENT_WRITE7 || ops[i].event != CCU_CLEAN_COLOR) continue;
++                bool inv_color = false, inv_depth = false, cache_ev = false;
++                for (size_t j = i + 1u; j < ops.size(); ++j) {
++                    if (ops[j].opcode == CP_WAIT_FOR_IDLE) break;
++                    if (ops[j].opcode != CP_EVENT_WRITE7) continue;
++                    if (ops[j].event == CCU_INVALIDATE_COLOR) inv_color = true;
++                    if (ops[j].event == CCU_INVALIDATE_DEPTH) inv_depth = true;
++                    if (ops[j].event == CACHE_CLEAN || ops[j].event == CACHE_INVALIDATE7) cache_ev = true;
++                }
++                slice = inv_color && inv_depth && !cache_ev;
++            }
++            // Pre-DS-clear sync: a CCU_CLEAN_DEPTH + CCU_INVALIDATE_DEPTH pair before the DS A2D
++            // clear's CP_BLIT, i.e. such a pair ending in CP_WAIT_FOR_IDLE exists in the stream.
++            bool pre_ds = false;
++            for (size_t i = 0; i + 2u < ops.size() && !pre_ds; ++i) {
++                pre_ds = ops[i].opcode == CP_EVENT_WRITE7 && ops[i].event == CCU_CLEAN_DEPTH &&
++                         ops[i + 1u].opcode == CP_EVENT_WRITE7 && ops[i + 1u].event == CCU_INVALIDATE_DEPTH &&
++                         ops[i + 2u].opcode == CP_WAIT_FOR_IDLE;
++            }
++            CHECK(slice, "%s: no Turnip-shape clear-sync slice (clean colour + inv colour/depth, no cache events, one WFI)",
++                  k.name);
++            CHECK(pre_ds, "%s: no pre-DS-clear sync pair (CCU_CLEAN_DEPTH, CCU_INVALIDATE_DEPTH, WFI)", k.name);
++        }
++        if (!fastsync_new && k.chip == kA840 && std::strcmp(k.name, "A840 sysmem clear CD") == 0) {
++            // NM_A840_FASTSYNC=0 / FastSync off: the pre-P3 full barrier after the clears must
++            // still carry CACHE_INVALIDATE7 (the stream the switch-off run diffs byte-identical).
++            bool has_uche_inv = false;
++            for (const Op &op : ops) {
++                if (op.opcode == CP_EVENT_WRITE7 && op.event == CACHE_INVALIDATE7) has_uche_inv = true;
++            }
++            CHECK(has_uche_inv, "%s: switch-off stream lost the full-barrier CACHE_INVALIDATE7", k.name);
++        }
++    }
++    // Item 1 stage-aware barriers on the A840: COLOR->COLOR is Fast Path B (WFI only, zero CCU
++    // invalidate, zero CACHE_CLEAN) and COLOR->FRAGMENT gets per-domain treatment (no CCU
++    // invalidate, no UCHE clean). With NM_A840_FASTSYNC=0 (or FastSync off) COLOR->COLOR emits
++    // the full cleans and invalidates. Differential vs an empty batch, whose preamble/restore
++    // barrier events are the constant background both sides share.
++    {
++        struct EvCounts {
++            int inv_color = 0, inv_depth = 0, cache_clean = 0, wfi = 0;
++        };
++        auto emit_counts = [&](const std::vector<NmCommandRecord> &cmds, EvCounts &out) {
++            const std::vector<uint8_t> batch = build_batch(cmds, {}, {}, std::vector<uint8_t>{0});
++            std::vector<uint32_t> words;
++            const NmEmitStatus st = emit(kA840, true, batch, &words);
++            CHECK(st == NM_EMIT_OK && !words.empty(), "stage barriers: emit rc=%d [%s]", static_cast<int>(st),
++                  nm_pm4_a8xx_last_error_detail());
++            for (const Op &op : decode_pkt7(words)) {
++                if (op.opcode == CP_WAIT_FOR_IDLE) ++out.wfi;
++                if (op.opcode != CP_EVENT_WRITE7) continue;
++                if (op.event == CCU_INVALIDATE_COLOR) ++out.inv_color;
++                if (op.event == CCU_INVALIDATE_DEPTH) ++out.inv_depth;
++                if (op.event == CACHE_CLEAN) ++out.cache_clean;
++            }
++        };
++        auto barrier_cmd = [](uint32_t src, uint32_t dst) {
++            NmCommandRecord c{};
++            c.opcode = NM_CMD_BARRIER;
++            c.flags = NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
++            c.inline_args[0] = src;
++            c.inline_args[1] = dst;
++            c.inline_args[2] = 0;
++            return c;
++        };
++        // Reference: a stage-less (0,0) barrier batch carries the same preamble/restore
++        // background plus one full barrier. The stage-aware batches must come in strictly
++        // under it on CCU invalidates when the refinement is on, and match it when off.
++        EvCounts full{};
++        emit_counts({barrier_cmd(0u, 0u)}, full);
++        const struct {
++            const char *name;
++            uint32_t src, dst;
++        } pairs[] = {
++            {"COLOR->COLOR (FastPathB)", NM_STAGE_COLOR_OUTPUT, NM_STAGE_COLOR_OUTPUT},
++            {"COLOR->FRAGMENT", NM_STAGE_COLOR_OUTPUT, NM_STAGE_FRAGMENT},
++        };
++        for (const auto &pr : pairs) {
++            EvCounts got{};
++            emit_counts({barrier_cmd(pr.src, pr.dst)}, got);
++            const int d_inv_c = got.inv_color - full.inv_color, d_inv_d = got.inv_depth - full.inv_depth,
++                      d_clean = got.cache_clean - full.cache_clean;
++            if (fastsync_new) {
++                CHECK(d_inv_c < 0 && d_inv_d < 0 && d_clean <= 0 && got.wfi >= 1,
++                      "stage barriers %s: want fewer CCU inv than the stage-less barrier (d_inv_color=%d "
++                      "d_inv_depth=%d d_cache_clean=%d wfi=%d)",
++                      pr.name, d_inv_c, d_inv_d, d_clean, got.wfi);
++            } else if (pr.dst == NM_STAGE_COLOR_OUTPUT) {
++                CHECK(d_inv_c >= 0,
++                      "stage barriers %s: switch-off stream must keep the full CCU_INVALIDATE_COLOR (delta %d)",
++                      pr.name, d_inv_c);
++            }
++            std::printf("%-28s d_inv_color=%d d_inv_depth=%d d_cache_clean=%d wfi=%d\n", pr.name, d_inv_c, d_inv_d,
++                        d_clean, got.wfi);
++        }
+     }
+ }
+ 
+-- 
+2.43.0
+

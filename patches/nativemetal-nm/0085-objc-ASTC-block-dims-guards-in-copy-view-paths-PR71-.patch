@@ -1,0 +1,52 @@
+From e75763c6746d6062528df468de0507039e59dc9b Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 01:16:57 +0200
+Subject: [PATCH 7/8] objc: ASTC block-dims guards in copy/view paths (PR71
+ rank 10, correctness)
+
+Equal-bytes-per-block is not enough for block-compressed formats: ASTC
+5x4 and 8x8 are both 16 B/block, so a bpp-only check let copyFromTexture
+(fast GPU-staged and slow paths) and newTextureView accept mismatched
+block dims and silently corrupt. Add nm_v2_block_width/height equality
+at all three sites (PR #71 3298298). Inert for every equal-format case
+(dims equal by construction); no switch. Helpers already exist in tree.
+CI-gated.
+---
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 190212c..7fb455f 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -14159,6 +14159,8 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+     }
+     if (!isX32Stencil8View && !isD32PlaneView && !isX24Stencil8View &&
+         (nm_v2_block_size_bytes(viewFmt) != nm_v2_block_size_bytes(parentFmt) ||
++         nm_v2_block_width(viewFmt) != nm_v2_block_width(parentFmt) ||
++         nm_v2_block_height(viewFmt) != nm_v2_block_height(parentFmt) ||
+          nm_v2_is_bc_format(viewFmt) != nm_v2_is_bc_format(parentFmt))) {
+         nm_v2_oslog_err("newTextureView:%lu -> nil (bpp_mismatch view=%u parent=%u)",
+                         (unsigned long)pixelFormat, (unsigned)viewFmt, (unsigned)parentFmt);
+@@ -25019,7 +25021,9 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
+         const uint16_t sFmt = s->_nmPixelFormat ? s->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)s->_desc.pixelFormat);
+         const uint16_t dFmt = d->_nmPixelFormat ? d->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)d->_desc.pixelFormat);
+         const uint32_t bpp = nm_v2_bytes_per_pixel(sFmt);
+-        if (bpp == 0 || bpp != nm_v2_bytes_per_pixel(dFmt)) {
++        if (bpp == 0 || bpp != nm_v2_bytes_per_pixel(dFmt) ||
++            nm_v2_block_width(sFmt) != nm_v2_block_width(dFmt) ||
++            nm_v2_block_height(sFmt) != nm_v2_block_height(dFmt)) {
+             NMV2_LOCK(_cmdBuf) {
+                 _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"copyFromTexture mismatched or unsupported pixelFormat");
+             }
+@@ -25205,6 +25209,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
+         const uint32_t bw = nm_v2_block_width(sFmtFast);
+         const uint32_t bh = nm_v2_block_height(sFmtFast);
+         if (srcOk && dstOk && bpp > 0 && bpp == nm_v2_block_size_bytes(dFmtFast) &&
++            bw == nm_v2_block_width(dFmtFast) && bh == nm_v2_block_height(dFmtFast) &&
+             srcOff < s->_res.size_bytes && dstOff < d->_res.size_bytes) {
+             const uint64_t copyBx = ((uint64_t)sourceSize.width + bw - 1u) / bw;
+             const uint64_t copyBy = ((uint64_t)sourceSize.height + bh - 1u) / bh;
+-- 
+2.43.0
+

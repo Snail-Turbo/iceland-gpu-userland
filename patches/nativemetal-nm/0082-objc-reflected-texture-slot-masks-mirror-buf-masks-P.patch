@@ -1,0 +1,192 @@
+From 26008ce770c5925cfce1c46dee9db4863dc6a26c Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 01:16:04 +0200
+Subject: [PATCH 4/8] objc: reflected texture-slot masks mirror buf masks (PR71
+ rank 5)
+
+PR #71 3298298 reflected tex masks, chip-neutral, applied at every site
+the buffer masks occupy:
+- NMV2Function gains _usedTexSlotMaskLo/Hi, zeroed in
+  nm_v2_compile_air_function_ex and set for reflected texture bindings
+  (metal_index) and bindless sampler-prefetch texture slots
+  (NM_A740_SLOT_TEXTURE_BASE..+kNMV2MaxTextureSlots); cloned in the
+  function clone path.
+- NMV2RenderPipelineState gains _usedTexSlotMaskLo/Hi + per-stage
+  _vs/_fsUsedTexSlotMaskLo/Hi, composed at PSO creation gated exactly
+  like _usedBufSlotMask in ours (hasBindingReflection && !argbuf &&
+  !usesBufferVaTable, else all-ones).
+- setRenderPipelineState: per-stage tex-mask changes dirty the bindless
+  stage, mirroring the buf-mask comparisons.
+- _flushDrawStateAndCommitDraw: vs/fsReflTexLo/Hi locals (all-ones when
+  nm_v2_disable_bindless_skip()) ANDed into the VS, FS and combined
+  prepareStageBindless texture mask arguments.
+
+A7XX streams unchanged (masks are descriptor-write skips only when
+reflection is present; no-reflection pipelines keep all-ones).
+Host proof: PM4 streams unaffected (.mm not in host build; verified by
+the cumulative hosttest at branch level). CI-gated: macOS build +
+nmv2_objc_runtime_test. A tex-mask content fixture (analogue of
+test_r12_vfd) was not added blind: it needs descriptor-slice content
+inspection the buf fixture does not use; left as CI follow-up.
+---
+ .../NativeAdrenoMetalV2.mm                    | 60 +++++++++++++++++--
+ 1 file changed, 56 insertions(+), 4 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index ed78587..6c9b903 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -9724,6 +9724,8 @@ static constexpr uint32_t kNMV2MaxComputeBufferSlots = 31;
+     uint32_t _uboSlotMask;
+     uint32_t _usedBufSlotMask;
+     uint32_t _rwBufSlotMask;
++    uint64_t _usedTexSlotMaskLo;
++    uint64_t _usedTexSlotMaskHi;
+     uint64_t _rwTexSlotMaskLo;
+     uint64_t _rwTexSlotMaskHi;
+     uint32_t _fbFetchMask;
+@@ -9977,6 +9979,12 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
+     uint32_t _usedBufSlotMask;
+     uint32_t _vsUsedBufSlotMask;
+     uint32_t _fsUsedBufSlotMask;
++    uint64_t _usedTexSlotMaskLo;
++    uint64_t _usedTexSlotMaskHi;
++    uint64_t _vsUsedTexSlotMaskLo;
++    uint64_t _vsUsedTexSlotMaskHi;
++    uint64_t _fsUsedTexSlotMaskLo;
++    uint64_t _fsUsedTexSlotMaskHi;
+     uint32_t _vsUboSlotMask;
+     uint32_t _vsRwBufSlotMask;
+     uint64_t _vsRwTexSlotMaskLo;
+@@ -17105,6 +17113,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         fn->_uboSlotMask = 0;
+         fn->_usedBufSlotMask = 0;
+         fn->_rwBufSlotMask = 0;
++        fn->_usedTexSlotMaskLo = 0;
++        fn->_usedTexSlotMaskHi = 0;
+         fn->_rwTexSlotMaskLo = 0;
+         fn->_rwTexSlotMaskHi = 0;
+         fn->_fbFetchMask = r.fb_fetch_mask;
+@@ -17161,6 +17171,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                 // texture.read() takes air.get_read_sampler, which air-to-nir places at sampler slot 160
+                 // without a binding entry of its own.
+                 noteReflectedSlot(NM_A740_SLOT_SAMPLER_BASE);
++                if (b.metal_index < 64u) fn->_usedTexSlotMaskLo |= (1ULL << b.metal_index);
++                else fn->_usedTexSlotMaskHi |= (1ULL << (b.metal_index - 64u));
+                 if (b.access & NM_AIR_ACCESS_WRITE) {
+                     if (b.metal_index < 64u) fn->_rwTexSlotMaskLo |= (1ULL << b.metal_index);
+                     else fn->_rwTexSlotMaskHi |= (1ULL << (b.metal_index - 64u));
+@@ -17185,6 +17197,12 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                 if (sp.bindless != 0u) {
+                     noteReflectedSlot(sp.tex_bindless_id);
+                     noteReflectedSlot(sp.samp_bindless_id);
++                    if (sp.tex_bindless_id >= NM_A740_SLOT_TEXTURE_BASE &&
++                        sp.tex_bindless_id < NM_A740_SLOT_TEXTURE_BASE + kNMV2MaxTextureSlots) {
++                        const uint32_t ti = sp.tex_bindless_id - NM_A740_SLOT_TEXTURE_BASE;
++                        if (ti < 64u) fn->_usedTexSlotMaskLo |= (1ULL << ti);
++                        else fn->_usedTexSlotMaskHi |= (1ULL << (ti - 64u));
++                    }
+                 }
+                 fn->_fsPrefetch.cmds[i].src = sp.src;
+                 fn->_fsPrefetch.cmds[i].samp_id = sp.samp_id;
+@@ -18477,6 +18495,8 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
+     fn->_uboSlotMask = src->_uboSlotMask;
+     fn->_usedBufSlotMask = src->_usedBufSlotMask;
+     fn->_rwBufSlotMask = src->_rwBufSlotMask;
++    fn->_usedTexSlotMaskLo = src->_usedTexSlotMaskLo;
++    fn->_usedTexSlotMaskHi = src->_usedTexSlotMaskHi;
+     fn->_rwTexSlotMaskLo = src->_rwTexSlotMaskLo;
+     fn->_rwTexSlotMaskHi = src->_rwTexSlotMaskHi;
+     fn->_fbFetchMask = src->_fbFetchMask;
+@@ -28438,6 +28458,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+         (pso->_vsHasReflectedSlotMask &&
+          !nm_v2_slot_mask_covers(_lastVsBindlessPso->_vsReflectedSlotMask, pso->_vsReflectedSlotMask)) ||
+         _lastVsBindlessPso->_vsUsedBufSlotMask != pso->_vsUsedBufSlotMask ||
++        _lastVsBindlessPso->_vsUsedTexSlotMaskLo != pso->_vsUsedTexSlotMaskLo ||
++        _lastVsBindlessPso->_vsUsedTexSlotMaskHi != pso->_vsUsedTexSlotMaskHi ||
+         _lastVsBindlessPso->_vsUboSlotMask != pso->_vsUboSlotMask ||
+         _lastVsBindlessPso->_vsRwBufSlotMask != pso->_vsRwBufSlotMask ||
+         _lastVsBindlessPso->_vsRwTexSlotMaskLo != pso->_vsRwTexSlotMaskLo ||
+@@ -28457,6 +28479,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+         (pso->_fsHasReflectedSlotMask &&
+          !nm_v2_slot_mask_covers(_lastFsBindlessPso->_fsReflectedSlotMask, pso->_fsReflectedSlotMask)) ||
+         _lastFsBindlessPso->_fsUsedBufSlotMask != pso->_fsUsedBufSlotMask ||
++        _lastFsBindlessPso->_fsUsedTexSlotMaskLo != pso->_fsUsedTexSlotMaskLo ||
++        _lastFsBindlessPso->_fsUsedTexSlotMaskHi != pso->_fsUsedTexSlotMaskHi ||
+         _lastFsBindlessPso->_fsUboSlotMask != pso->_fsUboSlotMask ||
+         _lastFsBindlessPso->_fsRwBufSlotMask != pso->_fsRwBufSlotMask ||
+         _lastFsBindlessPso->_fsRwTexSlotMaskLo != pso->_fsRwTexSlotMaskLo ||
+@@ -29196,6 +29220,16 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+         ? 0xFFFFFFFFu : (_pipeline->_fsUsesDescSet1 ? _pipeline->_vsUsedBufSlotMask : _pipeline->_usedBufSlotMask);
+     const uint32_t fsReflBufMask = nm_v2_disable_bindless_skip()
+         ? 0xFFFFFFFFu : (_pipeline->_fsUsesDescSet1 ? _pipeline->_fsUsedBufSlotMask : _pipeline->_usedBufSlotMask);
++    // NM-P3 item 4: reflected texture masks mirror the buffer masks above (~0 when the
++    // bindless-skip is disabled or the pipeline has no usable reflection).
++    const uint64_t vsReflTexLo = nm_v2_disable_bindless_skip()
++        ? ~0ULL : (_pipeline->_fsUsesDescSet1 ? _pipeline->_vsUsedTexSlotMaskLo : _pipeline->_usedTexSlotMaskLo);
++    const uint64_t vsReflTexHi = nm_v2_disable_bindless_skip()
++        ? ~0ULL : (_pipeline->_fsUsesDescSet1 ? _pipeline->_vsUsedTexSlotMaskHi : _pipeline->_usedTexSlotMaskHi);
++    const uint64_t fsReflTexLo = nm_v2_disable_bindless_skip()
++        ? ~0ULL : (_pipeline->_fsUsesDescSet1 ? _pipeline->_fsUsedTexSlotMaskLo : _pipeline->_usedTexSlotMaskLo);
++    const uint64_t fsReflTexHi = nm_v2_disable_bindless_skip()
++        ? ~0ULL : (_pipeline->_fsUsesDescSet1 ? _pipeline->_fsUsedTexSlotMaskHi : _pipeline->_usedTexSlotMaskHi);
+     const BOOL needVsBindless = nm_v2_disable_bindless_skip() || _vsBindlessDirty || !_hasEmittedVsBindless || ((_vsDirtyBufMask & vsReflBufMask) != 0u);
+     const BOOL needFsBindless = nm_v2_disable_bindless_skip() || _fsBindlessDirty || !_hasEmittedFsBindless || ((_fsDirtyBufMask & fsReflBufMask) != 0u);
+     BOOL preparedVsBindless = NO;
+@@ -29565,7 +29599,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+                                           _pipeline->_vsHasReflectedSlotMask, _pipeline->_vsReflectedSlotMask,
+                                           _pipeline->_vsMaxBindlessSlot, _pipeline->_vsUboSlotMask, _pipeline->_vsRwBufSlotMask,
+                                           _pipeline->_vsRwTexSlotMaskLo, _pipeline->_vsRwTexSlotMaskHi,
+-                                          (_vsBufMask & vsReflBufMask), _vsTexMaskLo, _vsTexMaskHi, _vsSampMask,
++                                          (_vsBufMask & vsReflBufMask), (_vsTexMaskLo & vsReflTexLo), (_vsTexMaskHi & vsReflTexHi), _vsSampMask,
+                                           _slots->vertexBuffers, _slots->vertexTransientBuffers,
+                                           _slots->vertexOffsets, _slots->vertexSizes,
+                                           nullptr, nullptr, nullptr, nullptr,
+@@ -29582,7 +29616,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+                                           _pipeline->_fsHasReflectedSlotMask, _pipeline->_fsReflectedSlotMask,
+                                           _pipeline->_fsMaxBindlessSlot, _pipeline->_fsUboSlotMask, _pipeline->_fsRwBufSlotMask,
+                                           _pipeline->_fsRwTexSlotMaskLo, _pipeline->_fsRwTexSlotMaskHi,
+-                                          (_fsBufMask & fsReflBufMask), _fsTexMaskLo, _fsTexMaskHi, _fsSampMask,
++                                          (_fsBufMask & fsReflBufMask), (_fsTexMaskLo & fsReflTexLo), (_fsTexMaskHi & fsReflTexHi), _fsSampMask,
+                                           _slots->fragmentBuffers, _slots->fragmentTransientBuffers,
+                                           _slots->fragmentOffsets, _slots->fragmentSizes,
+                                           nullptr, nullptr, nullptr, nullptr,
+@@ -29599,8 +29633,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+                                       _pipeline->_hasReflectedSlotMask, _pipeline->_reflectedSlotMask,
+                                       _pipeline->_maxBindlessSlot, _pipeline->_uboSlotMask, _pipeline->_rwBufSlotMask,
+                                       _pipeline->_rwTexSlotMaskLo, _pipeline->_rwTexSlotMaskHi,
+-                                      ((_fsBufMask | _vsBufMask) & (nm_v2_disable_bindless_skip() ? 0xFFFFFFFFu : _pipeline->_usedBufSlotMask)), (_fsTexMaskLo | _vsTexMaskLo),
+-                                      (_fsTexMaskHi | _vsTexMaskHi), (uint16_t)(_fsSampMask | _vsSampMask),
++                                      ((_fsBufMask | _vsBufMask) & (nm_v2_disable_bindless_skip() ? 0xFFFFFFFFu : _pipeline->_usedBufSlotMask)),
++                                      ((_fsTexMaskLo | _vsTexMaskLo) & (nm_v2_disable_bindless_skip() ? ~0ULL : _pipeline->_usedTexSlotMaskLo)),
++                                      ((_fsTexMaskHi | _vsTexMaskHi) & (nm_v2_disable_bindless_skip() ? ~0ULL : _pipeline->_usedTexSlotMaskHi)), (uint16_t)(_fsSampMask | _vsSampMask),
+                                       _slots->fragmentBuffers, _slots->fragmentTransientBuffers,
+                                       _slots->fragmentOffsets, _slots->fragmentSizes,
+                                       _slots->vertexBuffers, _slots->vertexTransientBuffers,
+@@ -37396,6 +37431,23 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+         (fsFn->_hasBindingReflection && !fsFn->_usesArgbufSlots && !fsFn->_usesBufferVaTable)
+             ? fsFn->_usedBufSlotMask : 0xFFFFFFFFu;
+     pso->_usedBufSlotMask = pso->_vsUsedBufSlotMask | pso->_fsUsedBufSlotMask;
++    // NM-P3 item 4 (PR #71 rank 5): reflected texture-slot masks, gated exactly like the
++    // buffer masks above (ours also requires !usesBufferVaTable) so no-reflection and
++    // argbuf/va-table pipelines keep the all-ones mask and write every bound texture.
++    pso->_vsUsedTexSlotMaskLo =
++        (vsFn->_hasBindingReflection && !vsFn->_usesArgbufSlots && !vsFn->_usesBufferVaTable)
++            ? vsFn->_usedTexSlotMaskLo : ~0ULL;
++    pso->_vsUsedTexSlotMaskHi =
++        (vsFn->_hasBindingReflection && !vsFn->_usesArgbufSlots && !vsFn->_usesBufferVaTable)
++            ? vsFn->_usedTexSlotMaskHi : ~0ULL;
++    pso->_fsUsedTexSlotMaskLo =
++        (fsFn->_hasBindingReflection && !fsFn->_usesArgbufSlots && !fsFn->_usesBufferVaTable)
++            ? fsFn->_usedTexSlotMaskLo : ~0ULL;
++    pso->_fsUsedTexSlotMaskHi =
++        (fsFn->_hasBindingReflection && !fsFn->_usesArgbufSlots && !fsFn->_usesBufferVaTable)
++            ? fsFn->_usedTexSlotMaskHi : ~0ULL;
++    pso->_usedTexSlotMaskLo = pso->_vsUsedTexSlotMaskLo | pso->_fsUsedTexSlotMaskLo;
++    pso->_usedTexSlotMaskHi = pso->_vsUsedTexSlotMaskHi | pso->_fsUsedTexSlotMaskHi;
+     pso->_vsUboSlotMask = vsFn->_uboSlotMask;
+     pso->_vsRwBufSlotMask = vsFn->_rwBufSlotMask;
+     pso->_vsRwTexSlotMaskLo = vsFn->_rwTexSlotMaskLo;
+-- 
+2.43.0
+

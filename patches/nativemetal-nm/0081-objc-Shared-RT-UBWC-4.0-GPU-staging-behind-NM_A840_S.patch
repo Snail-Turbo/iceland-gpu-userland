@@ -1,0 +1,210 @@
+From b20f6dad2a87bb356640e66579c16ceec827683b Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 01:15:07 +0200
+Subject: [PATCH 3/8] objc: Shared-RT UBWC 4.0 + GPU staging behind
+ NM_A840_SHARED_UBWC (PR71 rank 4)
+
+PR #71 3298298 Shared-RT UBWC, adapted to the gen8 gates already in tree
+and behind NM_A840_SHARED_UBWC (default on gen8 via the NM_V2_A840_FEATURE
+macro; =0 restores forced-linear creation and the CPU-path refusals;
+A7XX unchanged):
+
+- newTextureWithDescriptor: Shared colour textures with RenderTarget (or
+  ShaderWrite) usage and Shared depth/stencil textures are UBWC 4.0
+  eligible on gen8, keeping ubwcTexOk/ubwcDepthOk and the gen8
+  mipmapped-UBWC Private/Memoryless-only exclusion.
+- Heap colour layout: Shared heap render targets pass the storage gate
+  (wantUbwc still requires isRt there).
+- storageMode: reports Shared for Shared UBWC textures (gen8, switch-gated)
+  instead of forcing Private.
+- replaceRegion: UBWC 4.0 uploads widen into the existing TILED_6_3 GPU
+  staging block (its Private/Memoryless/purged/level-0 guards unchanged);
+  switch off keeps the old early refusal, never the CPU memcpy path.
+- getBytes: UBWC 4.0 readback stages through a synchronous blit into a
+  <=256MiB Shared staging buffer (level0/slice0, non-compressed, not
+  D32F+S8; PR #71 shape). TILED_6_3 readback refusal unchanged.
+
+Host proof: PM4 hosttest PASS 109/0 and chain .rd unchanged (the .mm is
+not in the host build). The .mm changes are CI-gated (macOS build +
+nmv2 objc runtime tests) and NOT compiled here; on-device behaviour is
+unverified. Heap depth Shared UBWC not widened (device DS only).
+---
+ .../NativeAdrenoMetalV2.mm                    | 111 +++++++++++++++++-
+ 1 file changed, 105 insertions(+), 6 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index cf358a6..ed78587 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1033,6 +1033,11 @@ NM_V2_A840_FEATURE_ENV(etc2, "NM_A840_ETC2")
+ NM_V2_A840_FEATURE_ENV(xr10, "NM_A840_XR10")
+ NM_V2_A840_FEATURE_ENV(ubwc_depth, "NM_A840_UBWC_DEPTH")
+ NM_V2_A840_FEATURE_ENV(ubwc_tex, "NM_A840_UBWC_TEX")
++// NM-P3 item 3 (PR #71 rank 4): Shared render-target (and depth/stencil) textures may take
++// UBWC 4.0 on gen8 instead of being forced linear; replaceRegion:/getBytes: stage through
++// the GPU blit for them. =0 restores the forced-linear creation gates and the CPU-path
++// refusals. A7XX unchanged (gen8-only macro).
++NM_V2_A840_FEATURE_ENV(shared_ubwc, "NM_A840_SHARED_UBWC")
+ // iceland NM-P1 (rank 14): mipmapped UBWC textures on gen8 (C++ layout reads the same
+ // variable; nm_a740_ubwc_mip_enabled). =0 restores the mips==1-only creation gates below.
+ NM_V2_A840_FEATURE_ENV(ubwc_mip, "NM_A840_UBWC_MIP")
+@@ -13057,6 +13062,12 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+     if (_desc) {
+         if (_desc.storageMode == MTLStorageModeMemoryless) return MTLStorageModeMemoryless;
+         if (_desc.storageMode == MTLStorageModePrivate) return MTLStorageModePrivate;
++        // NM-P3 item 3: a Shared texture keeps reporting Shared even in UBWC 4.0 (the CPU
++        // staging paths key on this); gen8 switch-gated, A7XX reporting unchanged.
++        if (_desc.storageMode == MTLStorageModeShared &&
++            nm_v2_a840_shared_ubwc_enabled(nm_v2_device_chip_id(_device))) {
++            return MTLStorageModeShared;
++        }
+     }
+     return (_layout == NM_LAYOUT_UBWC_4 || _layout == NM_LAYOUT_TILED_6_3 || (_desc && _desc.sampleCount > 1))
+         ? MTLStorageModePrivate
+@@ -13587,10 +13598,18 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+             withBytes:(const void *)pixelBytes
+           bytesPerRow:(NSUInteger)bytesPerRow
+         bytesPerImage:(NSUInteger)bytesPerImage {
+-    if (_isImmutableGpuRo || _layout == NM_LAYOUT_UBWC_4 || (_desc && _desc.sampleCount > 1)) {
++    if (_isImmutableGpuRo || (_desc && _desc.sampleCount > 1)) {
++        return;
++    }
++    // NM-P3 item 3: UBWC 4.0 uploads stage through the GPU blit below, exactly like TILED_6_3
++    // (the block's own guards still refuse Private/Memoryless/purged/non-level-0 cases, so a
++    // Private UBWC texture keeps the old no-op). Switch off keeps the old early refusal and
++    // never falls into the direct-CPU memcpy path under a UBWC flag plane.
++    const BOOL sharedUbwc = nm_v2_a840_shared_ubwc_enabled(nm_v2_device_chip_id(_device));
++    if (_layout == NM_LAYOUT_UBWC_4 && !sharedUbwc) {
+         return;
+     }
+-    if (_layout == NM_LAYOUT_TILED_6_3) {
++    if (_layout == NM_LAYOUT_TILED_6_3 || _layout == NM_LAYOUT_UBWC_4) {
+         BOOL purged = NO;
+         NMV2_LOCK_RAW(_purgeLock) { purged = (_backingPurged || _res.token_id == 0); }
+         if (purged || !_desc || _desc.storageMode == MTLStorageModePrivate ||
+@@ -13821,7 +13840,69 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+       fromRegion:(MTLRegion)region
+      mipmapLevel:(NSUInteger)level
+            slice:(NSUInteger)slice {
+-    if (_layout == NM_LAYOUT_UBWC_4 || _layout == NM_LAYOUT_TILED_6_3 || (_desc && _desc.sampleCount > 1)) {
++    if ((_desc && _desc.sampleCount > 1) || _layout == NM_LAYOUT_TILED_6_3) {
++        return;
++    }
++    if (_layout == NM_LAYOUT_UBWC_4) {
++        // NM-P3 item 3 (PR #71 shape): UBWC readback stages through a synchronous blit into a
++        // <=256MiB Shared staging buffer (level 0 / slice 0 only, non-compressed, never
++        // Depth32Float+Stencil8), so no CPU path ever memcpys a UBWC flag plane. Switch off
++        // (or any guard) keeps the old silent refusal.
++        if (!nm_v2_a840_shared_ubwc_enabled(nm_v2_device_chip_id(_device))) {
++            return;
++        }
++        BOOL purged = NO;
++        NMV2_LOCK_RAW(_purgeLock) { purged = (_backingPurged || _res.token_id == 0); }
++        if (purged || !_desc || _desc.storageMode == MTLStorageModePrivate ||
++            _desc.storageMode == MTLStorageModeMemoryless || !pixelBytes ||
++            level != 0 || slice != 0 || region.origin.z != 0 || region.size.depth != 1 ||
++            region.size.width == 0 || region.size.height == 0 ||
++            region.origin.x > _desc.width || region.size.width > _desc.width - region.origin.x ||
++            region.origin.y > _desc.height || region.size.height > _desc.height - region.origin.y ||
++            _nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
++            return;
++        }
++        const uint16_t fmt = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
++        NMV2FormatBlockInfo tbi{};
++        if (!nm_v2_get_format_block_info(fmt, &tbi) || tbi.isCompressed || tbi.bytesPerBlock == 0u) return;
++        if ((uint64_t)region.size.width > (UINT64_MAX / (uint64_t)tbi.bytesPerBlock)) return;
++        const uint64_t rowBytes = (uint64_t)region.size.width * (uint64_t)tbi.bytesPerBlock;
++        if (rowBytes == 0 || rowBytes > (uint64_t)NSUIntegerMax || rowBytes > UINT64_MAX - 63ULL) return;
++        if (bytesPerRow != 0 && (uint64_t)bytesPerRow < rowBytes) return;
++        const NSUInteger dstBpr = bytesPerRow ? bytesPerRow : (NSUInteger)rowBytes;
++        const uint64_t stageBpr = (rowBytes + 63ULL) & ~63ULL;
++        if (stageBpr == 0 || (uint64_t)region.size.height > (UINT64_MAX / stageBpr)) return;
++        const uint64_t stageBytes = stageBpr * (uint64_t)region.size.height;
++        id<MTLDevice> devObj = _device;
++        if (!devObj || stageBytes == 0 || stageBytes > (256ULL * 1024ULL * 1024ULL)) return;
++        id<MTLBuffer> stage = [devObj newBufferWithLength:(NSUInteger)stageBytes options:MTLResourceStorageModeShared];
++        if (!stage || !stage.contents) return;
++        NMV2DeviceState *st = nm_v2_state(devObj);
++        id<MTLCommandQueue> q = st ? [st _internalUploadQueueForDevice:devObj]
++                                   : [devObj newCommandQueueWithMaxCommandBufferCount:1];
++        id<MTLCommandBuffer> cb = q ? [q commandBuffer] : nil;
++        id<MTLBlitCommandEncoder> blit = cb ? [cb blitCommandEncoder] : nil;
++        if (!q || !cb || !blit) return;
++        [blit copyFromTexture:(id<MTLTexture>)self
++                  sourceSlice:0
++                  sourceLevel:0
++                 sourceOrigin:region.origin
++                   sourceSize:region.size
++                     toBuffer:stage
++            destinationOffset:0
++       destinationBytesPerRow:(NSUInteger)stageBpr
++     destinationBytesPerImage:(NSUInteger)stageBytes
++                      options:MTLBlitOptionNone];
++        [blit endEncoding];
++        [cb commit];
++        [cb waitUntilCompleted];
++        if (cb.status == MTLCommandBufferStatusCompleted && cb.error == nil) {
++            const uint8_t *srcBytes = (const uint8_t *)stage.contents;
++            uint8_t *dstBytes = (uint8_t *)pixelBytes;
++            for (NSUInteger y = 0; y < region.size.height; ++y) {
++                memcpy(dstBytes + y * dstBpr, srcBytes + y * stageBpr, (size_t)rowBytes);
++            }
++        }
+         return;
+     }
+     if (!_res.cpu_ptr || !pixelBytes || region.size.width == 0 || region.size.height == 0 ||
+@@ -14801,11 +14882,19 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+     if (sDisableHeapTiled || is3D || !mipUbwcOk || slices != 1 || sampleCount != 1) {
+         return NM_LAYOUT_LINEAR;
+     }
++    // NM-P3 item 3: Shared heap render targets take UBWC 4.0 on gen8 behind
++    // NM_A840_SHARED_UBWC (mirrors the device path above; wantUbwc below already
++    // requires isRt for the storage clause to fire).
++    const BOOL sharedRtAllowed =
++        nm_v2_a840_shared_ubwc_enabled(chip_id) &&
++        desc.storageMode == MTLStorageModeShared &&
++        (desc.usage & MTLTextureUsageRenderTarget) != 0;
+     if ((desc.textureType != MTLTextureType2D &&
+          desc.textureType != MTLTextureType2DMultisample &&
+          !(desc.textureType == MTLTextureType2DArray && slices == 1) &&
+          !(desc.textureType == MTLTextureType2DMultisampleArray && slices == 1)) ||
+-        (desc.storageMode != MTLStorageModePrivate && desc.storageMode != MTLStorageModeMemoryless) ||
++        ((desc.storageMode != MTLStorageModePrivate && desc.storageMode != MTLStorageModeMemoryless) &&
++         !sharedRtAllowed) ||
+         desc.width < 16 || desc.height < 16 ||
+         nm_v2_is_bc_format(fmt) != 0u) {
+         return NM_LAYOUT_LINEAR;
+@@ -32443,6 +32532,14 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+         (desc.usage & MTLTextureUsageRenderTarget) == 0 &&
+         nm_v2_a840_ubwc_mip_enabled(st->_devInfo.chip_id) && ubwcTexOk &&
+         (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless);
++    // NM-P3 item 3: Shared render-target / storage-write colour (and Shared depth/stencil)
++    // textures take UBWC 4.0 on gen8 behind NM_A840_SHARED_UBWC instead of forced linear.
++    // The gen8 mipmapped-UBWC exclusion above still applies (ubwcMipEligible requires
++    // Private/Memoryless), so a Shared mipmapped RT stays linear.
++    const BOOL isSharedRtUbwc =
++        nm_v2_a840_shared_ubwc_enabled(st->_devInfo.chip_id) &&
++        desc.storageMode == MTLStorageModeShared &&
++        (((desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0) || isDepthStencil);
+     const BOOL ubwcEligible =
+         !sDisableUbwc &&
+         nm_v2_chip_uses_ubwc4(st->_devInfo.chip_id) &&
+@@ -32451,11 +32548,13 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+         desc.width >= NM_A740_UBWC_MIN_WIDTH &&
+         ((isDepthStencil && nm_v2_is_depth_ubwc_format(fmt) &&
+           ubwcDepthOk &&
+-          (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless)) ||
++          (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless ||
++           isSharedRtUbwc)) ||
+          (!isDepthStencil && sampleCount == 1 &&
+           (ubwcTexOk ||
+            (desc.usage & MTLTextureUsageRenderTarget) != 0) &&
+-          (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless)));
++          (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless ||
++           isSharedRtUbwc)));
+     if (ubwcEligible &&
+         nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                      (uint32_t)sampleCount, (uint32_t)mips, 1, &ubwc) == NM_EMIT_OK) {
+-- 
+2.43.0
+

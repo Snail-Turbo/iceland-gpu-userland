@@ -1,0 +1,178 @@
+From e278704efbab9b4bd7faaf2c4ce78976460bbc29 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 01:12:57 +0200
+Subject: [PATCH 2/8] pm4/gen8: proven-case sysmem pass-end skip + pre-resolve
+ stage barriers (PR71 rank 2, narrowed)
+
+Sequenced after the item 1 FastSync refinement, behind the same
+NM_A840_FASTSYNC switch (writer.a840_fastsync_active()).
+
+Landed, proven parts:
+- emit_sysmem_render_pass_end skips its barrier only when item 1 per-domain
+  dirty tracking proves nothing is dirty (no CCU colour/depth/blit, no UCHE
+  write): every write of the pass was already cleaned by an earlier sync and
+  the data is in RAM for any later reader (CPU readback included).
+- PR #71 pre-resolve stage barriers in the sysmem END_PASS epilogue:
+  barrier_ex(COLOR_OUTPUT->BLIT) before the colour MSAA resolves and
+  barrier_ex(DEPTH_STENCIL->BLIT) before the depth/stencil resolves, so the
+  resolve path is covered by its own sync whether or not the pass-end
+  barrier ran. They coalesce against a pass-end barrier that already ran.
+
+BLOCKED (evidence, not taken): upstream PR #71 drops the pass-end barrier
+unconditionally. Measured here: dirty_domains()==0x3f (ALL) at every sysmem
+pass end, including zero-draw LOAD passes, because sysmem pass begin emits
+an LRZ EVENT_WRITE7 that the gen8 dirty model conservatively marks ALL.
+With current tracking the proven state is reachable only after an in-pass
+clean; an unconditional skip would need per-pass write tracking plus a
+consumer audit (same-IB TPL1/A2D/CPU consumers that emit no barrier of
+their own) that host PM4 proof cannot cover. The OQ epilogue was audited:
+it emits its own WAIT_MEM_WRITES + WFI before reading the scratch.
+
+Host proof: perf test shape = 1-draw sysmem pass + internal stage-less
+barrier; stream carries exactly one CCU_CLEAN_COLOR with the refinement on
+(skip fired) and the same count with NM_A840_FASTSYNC=0 (stage-blind barrier
+coalesces; off byte-identity is the .rd diff). hosttest PASS 109/0 both
+ways; chain .rd identical to the 64d8985 baseline with the switch off,
+unchanged vs item 1 with it on (pre-resolve barriers coalesce in the chain
+batches). On-device correctness unverified.
+---
+ cpp/pm4-a740/src/emitter.cpp                | 15 ++++++++
+ cpp/pm4-a740/src/sysmem_3d.cpp              | 24 +++++++++++--
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp | 39 ++++++++++++++++++++-
+ 3 files changed, 75 insertions(+), 3 deletions(-)
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 4ad3b29..6d11343 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -5111,6 +5111,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     if (st != NM_EMIT_OK) return st;
+                 }
+                 if (active_sysmem_resolve_mask != 0u) {
++                    // NM-P3 item 2 (PR #71 shape): the A2D resolve reads the RB colour writes
++                    // through TPL1, so flush/invalidate stage-aware before it. Coalesces to the
++                    // pass-end barrier's work when that barrier ran; covers the proven pass-end
++                    // skip case (item 1 dirty tracking) where it did not.
++                    if (writer.a840_fastsync_active()) {
++                        st = writer.emit_a740_barrier_ex(true, true, true,
++                                                         NM_STAGE_COLOR_OUTPUT, NM_STAGE_BLIT, 1u);
++                        if (st != NM_EMIT_OK) return st;
++                    }
+                     for (uint32_t i = 0; i < 8u; ++i) {
+                         if ((active_sysmem_resolve_mask & (1u << i)) == 0u) continue;
+                         st = emit_sysmem_msaa_resolve(writer, active_sysmem_src[i], active_sysmem_dst[i],
+@@ -5121,6 +5130,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     active_sysmem_resolve_mask = 0u;
+                 }
+                 // iceland NM-B7 (row 14): sysmem depth/stencil MSAA resolve epilogue.
++                if (writer.a840_fastsync_active() &&
++                    (active_sysmem_has_ds_resolve || active_sysmem_has_stencil_resolve)) {
++                    st = writer.emit_a740_barrier_ex(true, true, true,
++                                                     NM_STAGE_DEPTH_STENCIL, NM_STAGE_BLIT, 1u);
++                    if (st != NM_EMIT_OK) return st;
++                }
+                 if (active_sysmem_has_ds_resolve) {
+                     st = emit_sysmem_ds_msaa_resolve(writer, active_sysmem_ds_src, active_sysmem_ds_dst,
+                                                      active_sysmem_w, active_sysmem_h,
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index 9a1f245..f79f4f4 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -1721,8 +1721,28 @@ NmEmitStatus emit_sysmem_render_pass_end(IbWriter &writer) {
+     // Full CCU color/depth + A7XX blit cache clean + A750 CACHE_CLEAN + WFI + UCHE/CCU invalidate
+     // so Sysmem RT writes are 100% visible to subsequent TPL1/compute/A2D/CPU reads.
+     // NEVER emit RM6_BIN_END_OF_DRAWS on Sysmem (HW-binning GMEM only)!
+-    NmEmitStatus st = writer.emit_a740_barrier(true, true, true);
+-    if (st != NM_EMIT_OK) return st;
++    //
++    // NM-P3 item 2 (PR #71 rank 2, narrowed to the proven case): upstream drops this barrier
++    // unconditionally and lets inter-pass barriers, the pre-resolve barrier and the segment
++    // close carry the sync (Turnip tu6_sysmem_render_end emits resolves + epilogue, no flush).
++    // That full drop is NOT taken here: in this emitter the pass-end barrier is also the sync
++    // for same-IB consumers that emit no barrier of their own (CPU readback after the fence,
++    // a following pass whose first access is TPL1/A2D without a planner barrier), and no host
++    // proof covers every such sequence. The skip is therefore taken only when item 1's
++    // per-domain dirty tracking proves there is nothing to clean: no CCU colour/depth/blit
++    // and no UCHE write is dirty, i.e. every write of this pass was already cleaned by an
++    // earlier sync (clear sync, framebuffer-fetch drain, or a coalesced barrier) and the
++    // data is in RAM for any later reader. The OQ epilogue emits its own waits and the MSAA
++    // resolves now get their own stage-aware barrier_ex in the emitter (item 2), so neither
++    // consumer depends on this barrier in the proven case either.
++    NmEmitStatus st = NM_EMIT_OK;
++    const uint32_t dirty_ccu_uche = writer.dirty_domains() &
++        (IbWriter::NM_DIRTY_CCU_COLOR | IbWriter::NM_DIRTY_CCU_DEPTH | IbWriter::NM_DIRTY_BLIT_CACHE |
++         IbWriter::NM_DIRTY_UCHE_WRITE);
++    if (!(writer.a840_fastsync_active() && dirty_ccu_uche == 0u)) {
++        st = writer.emit_a740_barrier(true, true, true);
++        if (st != NM_EMIT_OK) return st;
++    }
+ 
+     const uint32_t skip_ib2_off = 0u;
+     st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_ib2_off, 1);
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index b930c64..90295a1 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -297,7 +297,8 @@ struct Pass {
+ struct ScissorRect {
+     uint32_t x, y, w, h;
+ };
+-std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const ScissorRect *sc = nullptr) {
++std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const ScissorRect *sc = nullptr,
++                                bool internal_barrier = false) {
+     Pipe p = blend_pipe();
+     if (k.depth) { // opaque: a blending draw that writes depth turns LRZ write off for the pass
+         p.pl.blend_enable = 0;
+@@ -482,6 +483,17 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
+         c.inline_args[2] = 1ULL;
+         cmds.push_back(c);
+     }
++    if (internal_barrier) {
++        // Item 2 test shape: a stage-less barrier inside the pass, after the draws. It cleans
++        // every dirty domain, so at END_PASS the dirty model reads zero and the pass-end
++        // barrier is provably redundant (with the refinement on).
++        NmCommandRecord c{};
++        c.opcode = NM_CMD_BARRIER;
++        c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS | NM_CMD_FLAG_REQUIRES_CACHE_FLUSH |
++                  NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
++        c.pass_id = 1;
++        cmds.push_back(c);
++    }
+     {
+         NmCommandRecord c{};
+         c.opcode = NM_CMD_END_PASS;
+@@ -808,6 +820,31 @@ void test_fast_sync(bool on) {
+                         d_clean, got.wfi);
+         }
+     }
++    // Item 2: pass-end barrier skip only when nothing is dirty. Shape: a 1-draw LOAD sysmem
++    // pass with a stage-less NM_CMD_BARRIER after the draw. The internal barrier cleans every
++    // dirty domain, so at END_PASS the dirty model reads zero and the pass-end barrier is
++    // redundant: with the refinement on the stream carries exactly one CCU_CLEAN_COLOR (the
++    // internal barrier; the segment-close restore also finds nothing dirty). A plain
++    // zero-draw pass does NOT
++    // reach the proven state: sysmem pass begin's LRZ EVENT_WRITE7 marks the gen8 dirty model
++    // ALL (measured dirty=0x3f at every pass end) — see the item 2 commit message.
++    {
++        const Pass p{NM_RENDER_MODE_SYSMEM, 256, 256, 1, NM_LOAD_ACTION_LOAD};
++        std::vector<uint32_t> words;
++        const NmEmitStatus st = emit(kA840, true, make_batch(p, true, nullptr, true), &words);
++        CHECK(st == NM_EMIT_OK && !words.empty(), "pass-end skip: emit rc=%d [%s]", static_cast<int>(st),
++              nm_pm4_a8xx_last_error_detail());
++        unsigned cc = 0;
++        for (const Op &op : decode_pkt7(words)) {
++            if (op.opcode == CP_EVENT_WRITE7 && op.event == CCU_CLEAN_COLOR) ++cc;
++        }
++        // Both ways cc==1: with the refinement the pass-end barrier is skipped outright; with
++        // NM_A840_FASTSYNC=0 the stage-blind barrier coalesces against the internal barrier's
++        // flushed/invalidated state and emits nothing. The switch-off byte-identity proof is
++        // the chain .rd diff (hosttest run), not this count.
++        CHECK(cc == 1u, "pass-end skip: internally-cleaned pass must not re-clean at pass end (cc=%u)", cc);
++        std::printf("%-28s cc_clean_total=%u\n", "A840 pass-end skip", cc);
++    }
+ }
+ 
+ // Register writes of an IB1 stream, in order: type-4 packets and CP_CONTEXT_REG_BUNCH pairs.
+-- 
+2.43.0
+

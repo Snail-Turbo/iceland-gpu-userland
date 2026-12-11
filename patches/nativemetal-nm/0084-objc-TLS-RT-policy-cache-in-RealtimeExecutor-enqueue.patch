@@ -1,0 +1,53 @@
+From 29ab9a86a48ad64ea28045bd9689e9952c15d916 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 01:16:48 +0200
+Subject: [PATCH 6/8] objc: TLS RT-policy cache in RealtimeExecutor::enqueue
+ (PR71 rank 9)
+
+PR #71 form: per-calling-thread thread_local cache; probe
+currentThreadRtPolicy() until an RT policy is observed or 4 probes pass,
+then reuse. Saves up to 3 thread_policy_get Mach RPCs per
+WindowServer submit/completion enqueue. Known upstream tradeoff: a
+thread gaining an RT policy after 4 probes keeps sampling as kNone.
+NM_A840_RT_POLICY_CACHE=0 opts out to probe-every-enqueue. CI-gated.
+---
+ .../NativeAdrenoMetalV2.mm                    | 20 ++++++++++++++++++-
+ 1 file changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index c5b65f8..190212c 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -239,10 +239,28 @@ public:
+         if (!block) return;
+         dispatch_block_t copied = [block copy];
+         // Sample the caller's policy only for RT executors until offered a time-constraint one.
++        // NM-P3 item 5b (PR #71 rank 9): cache per calling thread once an RT policy is observed
++        // (or after 4 probes for normal threads) so WindowServer does not issue up to 3
++        // thread_policy_get Mach RPCs on every submit/completion enqueue. Tradeoff (upstream's):
++        // a thread that gains an RT policy only after 4 probes is sampled as kNone. NM_A840_RT_POLICY_CACHE=0 opts out.
+         ThreadRtPolicy callerPolicy{};
+         if (adoptRtPolicy_ &&
+             offeredKind_.load(std::memory_order_acquire) < ThreadRtPolicy::kTimeConstraint) {
+-            callerPolicy = currentThreadRtPolicy();
++            static const bool sUsePolicyCache = []() {
++                const char *e = getenv("NM_A840_RT_POLICY_CACHE");
++                return !(e && e[0] == '0');
++            }();
++            if (sUsePolicyCache) {
++                thread_local uint8_t sPolicyProbes = 0;
++                thread_local ThreadRtPolicy sCachedPolicy{};
++                if (sCachedPolicy.kind == ThreadRtPolicy::kNone && sPolicyProbes < 4) {
++                    sCachedPolicy = currentThreadRtPolicy();
++                    ++sPolicyProbes;
++                }
++                callerPolicy = sCachedPolicy;
++            } else {
++                callerPolicy = currentThreadRtPolicy();
++            }
+         }
+         NMV2_LOCK_RAW(lock_) {
+             if (stopping_) return;
+-- 
+2.43.0
+

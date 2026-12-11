@@ -1,0 +1,47 @@
+From f4d824b07e429188a12975399a64983695397991 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 01:16:41 +0200
+Subject: [PATCH 5/8] objc: first-draw FB_FETCH_BARRIER skip behind
+ NM_A840_FB_SKIP_FIRST (PR71 rank 8)
+
+Site verified in ours: _flushDrawStateAndCommitDraw set
+NM_V2_DRAW_BUNDLE_FB_FETCH_BARRIER unconditionally whenever
+_pipeline->_fsFbFetchMask != 0. With the skip, the flag (and the C++
+fb-fetch drain it buys) is only set once _hasDrawnInPass: the drain
+orders this draw against earlier draws of the same pass writing the
+attachments it samples, and on the first draw there are none (load/clear
+contents are synced by the pass-begin path). =0 (NM_A840_FB_SKIP_FIRST)
+restores the unconditional flag; A7XX unchanged (gen8 feature macro).
+
+CI-gated (.mm not in host build); hosttest streams unaffected.
+---
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 6c9b903..c5b65f8 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1038,6 +1038,9 @@ NM_V2_A840_FEATURE_ENV(ubwc_tex, "NM_A840_UBWC_TEX")
+ // the GPU blit for them. =0 restores the forced-linear creation gates and the CPU-path
+ // refusals. A7XX unchanged (gen8-only macro).
+ NM_V2_A840_FEATURE_ENV(shared_ubwc, "NM_A840_SHARED_UBWC")
++// NM-P3 item 5a (PR #71 rank 8): the first draw of a pass needs no framebuffer-fetch drain
++// (nothing in this pass has written the attachments yet); =0 restores the unconditional flag.
++NM_V2_A840_FEATURE_ENV(fb_skip_first, "NM_A840_FB_SKIP_FIRST")
+ // iceland NM-P1 (rank 14): mipmapped UBWC textures on gen8 (C++ layout reads the same
+ // variable; nm_a740_ubwc_mip_enabled). =0 restores the mips==1-only creation gates below.
+ NM_V2_A840_FEATURE_ENV(ubwc_mip, "NM_A840_UBWC_MIP")
+@@ -29782,7 +29785,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+         preparedVertexBuffers = YES;
+     }
+ 
+-    if (_pipeline->_fsFbFetchMask != 0u) {
++    if (_pipeline->_fsFbFetchMask != 0u &&
++        (!nm_v2_a840_fb_skip_first_enabled(nm_v2_device_chip_id(_device)) || _hasDrawnInPass)) {
+         bnd.flags |= NM_V2_DRAW_BUNDLE_FB_FETCH_BARRIER;
+     }
+ 
+-- 
+2.43.0
+
