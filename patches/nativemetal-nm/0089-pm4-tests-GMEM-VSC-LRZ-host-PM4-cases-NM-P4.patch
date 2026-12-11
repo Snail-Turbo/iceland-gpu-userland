@@ -1,0 +1,302 @@
+From b48fdd0c981c492b3996e7e87ee73a11496ee76b Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 01:48:05 +0200
+Subject: [PATCH 2/2] pm4/tests: GMEM+VSC LRZ host PM4 cases (NM-P4)
+
+New gmemlrz-on/gmemlrz-off modes in a8xx_perf_rules_test: multi-tile GMEM depth CLEAR (LRZ image + LRZ_CLEAR before binning start, binning IB2 enable+write, LRZ_FLUSH_INVALIDATE before VSC_BINNING_END, tile IB2 enable-only, slot kept LESS) and LOAD cross-pass reuse (no clear, still kept); 1-tile, STENCIL8, fb-fetch, MSAA4x and LOAD-miss passes and the A740 case keep the no-tracker stream; NM_A840_GMEM_LRZ=0 keeps every case byte-identical to no-tracker. Pass.samples/fb_fetch fixture fields added (1x behaviour unchanged).
+---
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp | 195 +++++++++++++++++++-
+ 1 file changed, 189 insertions(+), 6 deletions(-)
+
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index 90295a1..042b4cc 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -75,6 +75,8 @@
+ //   ubwc-mip-on only the NM-P1 mipmapped-UBWC cases run, with no NM_A840_UBWC_MIP in the environment
+ //   ubwc-mip-off only those cases run, with only NM_A840_UBWC_MIP=0 set (the former mips>1 refusal)
+ //   lrzdir-off only the NM_A840_LRZ_DIR cases run, with no NM_A840_LRZ_DIR in the environment (default off)
++//   gmemlrz-on only the NM_P4 GMEM+VSC LRZ cases run, with no NM_A840_GMEM_LRZ in the environment (default on)
++//   gmemlrz-off only those cases run, with only NM_A840_GMEM_LRZ=0 set (the pre-P4 GMEM stream)
+ // The switches are read once per process, so the states are separate runs.
+ //
+ // Framebuffer-fetch drain (iceland 0038; lenzhang/UniXNU-xiaomipad8pro Turnip patch 0007, MIT): in an A840 sysmem
+@@ -289,6 +291,8 @@ struct Pass {
+     bool depth_ubwc = false;                  // the depth target is a UBWC surface (NM_A840_UBWC_DEPTH shape)
+     uint32_t depth_store = NM_STORE_ACTION_STORE; // depth attachment store action (NM_A840_LRZ_DIR cases)
+     uint32_t depth_compare_after_first = 0;   // when set, draws after the first test with this compare func
++    bool fb_fetch = false;                    // pipeline reads colour attachment 0 (fs_flags mask bit 0; NM-P4 cases)
++    uint32_t samples = 1;                     // pass sample count (NM-P4 MSAA case)
+ };
+ 
+ // BEGIN_PASS, BIND_RENDER_PIPELINE, SET_VIEWPORT_SCISSOR (only with `scissor`: viewport w x h, scissor `sc` or, when
+@@ -304,16 +308,22 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
+         p.pl.blend_enable = 0;
+         p.mrt.mrts[0].blend_enable = 0;
+     }
++    if (k.fb_fetch) p.pl.fs_flags |= (1u << 8); // fb-fetch mask: pipeline reads attachment 0
++    if (k.samples > 1u) p.pl.sample_count = k.samples;
+     const uint32_t tw = k.tw ? k.tw : k.w, th = k.th ? k.th : k.h;
+     uint32_t stride = tw * 4u;
+     uint64_t color_bytes = static_cast<uint64_t>(stride) * th;
+     uint64_t layer_bytes = color_bytes;
+     if (k.ubwc) {
+         NmA740Ubwc4Layout u{};
+-        CHECK(nm_a740_compute_ubwc4_layout(tw, th, NM_FMT_BGRA8_UNORM, 1, 1, 1, &u) == NM_EMIT_OK, "UBWC layout");
++        CHECK(nm_a740_compute_ubwc4_layout(tw, th, NM_FMT_BGRA8_UNORM, k.samples, 1, 1, &u) == NM_EMIT_OK, "UBWC layout");
+         stride = u.pixel_pitch;
+         color_bytes = u.total_bo_bytes;
+         layer_bytes = u.pixel_layer_size;
++    } else if (k.samples > 1u) {
++        stride *= k.samples;
++        color_bytes = static_cast<uint64_t>(stride) * th;
++        layer_bytes = color_bytes;
+     }
+     std::vector<NmResourceDescriptor> ress = {
+         make_res(1, NM_RES_TEXTURE_2D, kColorVa, color_bytes, NM_FMT_BGRA8_UNORM, tw, th, stride),
+@@ -327,13 +337,13 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
+     const uint16_t depth_fmt = static_cast<uint16_t>(k.depth_fmt);
+     if (k.depth) {
+         if (k.depth_ubwc) {
+-            CHECK(nm_a740_compute_ubwc4_layout(tw, th, depth_fmt, 1, 1, 1, &du) == NM_EMIT_OK, "UBWC depth layout");
++            CHECK(nm_a740_compute_ubwc4_layout(tw, th, depth_fmt, k.samples, 1, 1, &du) == NM_EMIT_OK, "UBWC depth layout");
+             ress.push_back(make_res(4, NM_RES_TEXTURE_2D, kDepthVa, du.total_bo_bytes, depth_fmt, tw, th,
+                                     du.pixel_pitch));
+             ress.back().layout = NM_LAYOUT_UBWC_4;
+             ress.back().visibility.capability_flags |= NM_VIS_UBWC_APPROVED_BY_BACKEND;
+         } else {
+-            CHECK(nm_a740_compute_tiled63_layout(tw, th, depth_fmt, 1, 1, &dl) == NM_EMIT_OK, "depth layout");
++            CHECK(nm_a740_compute_tiled63_layout(tw, th, depth_fmt, k.samples, 1, &dl) == NM_EMIT_OK, "depth layout");
+             ress.push_back(make_res(4, NM_RES_TEXTURE_2D, kDepthVa, dl.total_bo_bytes, depth_fmt, tw, th,
+                                     dl.pixel_pitch));
+             ress.back().layout = NM_LAYOUT_TILED_6_3;
+@@ -352,7 +362,7 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
+     NmRenderPassBeginPayload rp{};
+     rp.render_mode = k.mode;
+     rp.color_count = 1;
+-    rp.sample_count = 1;
++    rp.sample_count = k.samples;
+     rp.render_width = k.w;
+     rp.render_height = k.h;
+     rp.colors[0].va = kColorVa;
+@@ -365,6 +375,7 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
+     rp.colors[0].layout = k.ubwc ? NM_LAYOUT_UBWC_4 : NM_LAYOUT_LINEAR;
+     rp.colors[0].load_action = k.load;
+     rp.colors[0].store_action = NM_STORE_ACTION_STORE;
++    if (k.samples > 1u) rp.colors[0].sample_count = k.samples;
+     if (k.depth) {
+         rp.has_depth_stencil = 1;
+         rp.depth_stencil.va = kDepthVa;
+@@ -377,6 +388,7 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
+         rp.depth_stencil.layout = k.depth_ubwc ? NM_LAYOUT_UBWC_4 : NM_LAYOUT_TILED_6_3;
+         rp.depth_stencil.load_action = k.depth_load ? NM_LOAD_ACTION_LOAD : NM_LOAD_ACTION_CLEAR;
+         rp.depth_stencil.store_action = k.depth_store;
++        if (k.samples > 1u) rp.depth_stencil.sample_count = k.samples;
+         rp.depth_stencil.clear_value[0] = 0x3F800000u; // 1.0
+         if (depth_fmt == NM_FMT_DEPTH24_STENCIL8 && !k.depth_load) {
+             // Combined attachment: stencil actions ride the packed plane (load CLEAR, store STORE).
+@@ -1010,6 +1022,159 @@ void test_lrz(bool lrz_on) {
+                 s.flushes, static_cast<unsigned long long>(nm_pm4_a8xx_get_a840_lrz_passes()));
+ }
+ 
++// NM_A840_GMEM_LRZ (NM-P4, PR #71 rank 3; default ON gen8, =0 restores the pre-P4 GMEM stream):
++// a multi-tile GMEM+VSC depth pass programs the tracker LRZ image before the binning pass, the
++// binning IB2 writes LRZ (enable+write), LRZ_FLUSH_INVALIDATE lands before VSC_BINNING_END, the
++// tile IB2 reads LRZ only (enable, no write), and a STORE slot stays valid for a LOAD reuse pass.
++// 1-tile, STENCIL8, fb-fetch, MSAA and LOAD-miss passes and every A740 pass keep the stream they
++// get without the LRZ tracker config. Modes: gmemlrz-on (no switch), gmemlrz-off (NM_A840_GMEM_LRZ=0).
++void test_gmem_lrz(bool on, const char *rd_dir = nullptr) {
++    constexpr uint32_t kA840 = 0x44050a31u, kA740 = 0x43050a01u;
++    constexpr uint64_t kVscVa2 = 0x0000000126000000ULL;
++    struct GOut {
++        NmEmitStatus st = NM_EMIT_ERR_INVALID_ARGUMENT;
++        std::vector<uint32_t> ib1, ib2;
++    };
++    auto emit_g = [&](uint32_t chip, bool gen8, const std::vector<uint8_t> &batch, LrzScratch *lrz,
++                      const char *rd_path = nullptr) {
++        GOut out;
++        NmPm4EmitConfig cfg = live_cfg(chip);
++        cfg.vsc_bo_va = kVscVa2;
++        cfg.vsc_bo_bytes = 8u * 1024u * 1024u;
++        if (lrz) {
++            cfg.lrz_scratch_va = kLrzVa;
++            cfg.lrz_scratch_bytes = lrz->bytes;
++            cfg.lrz_tracker = &lrz->tracker;
++        }
++        NmPm4SegmentedResult r{};
++        out.st = gen8 ? nm_pm4_a8xx_emit_batch_inprocess(batch.data(), batch.size(), kAsGen, &cfg, &r)
++                      : nm_pm4_a740_emit_batch_inprocess(batch.data(), batch.size(), kAsGen, &cfg, &r);
++        if (out.st == NM_EMIT_OK && r.words) {
++            out.ib1.assign(r.words, r.words + r.word_count);
++            if (r.ib2_words && r.ib2_word_count > 0u) out.ib2.assign(r.ib2_words, r.ib2_words + r.ib2_word_count);
++            if (rd_path) {
++                const NmEmitStatus wst = gen8 ? nm_pm4_a8xx_write_rd(&r, 0x0000000105000000ULL, rd_path)
++                                              : nm_pm4_a740_write_rd(&r, 0x0000000105000000ULL, rd_path);
++                CHECK(wst == NM_EMIT_OK, "write_rd %s rc=%d", rd_path, static_cast<int>(wst));
++            }
++        }
++        if (gen8) nm_pm4_a8xx_result_free(&r); else nm_pm4_a740_result_free(&r);
++        return out;
++    };
++    // Index of the first pkt7 event `ev` in `words` (-1 when absent), and LRZ CNTL write classes in IB2.
++    auto ev_index = [](const std::vector<uint32_t> &words, uint32_t ev) {
++        const std::vector<Op> ops = decode_pkt7(words);
++        for (size_t i = 0; i < ops.size(); ++i) {
++            if (ops[i].opcode == CP_EVENT_WRITE7 && ops[i].event == ev) return static_cast<int>(i);
++        }
++        return -1;
++    };
++    auto cntl_classes = [](const std::vector<uint32_t> &ib2, unsigned &write_n, unsigned &read_n) {
++        write_n = read_n = 0;
++        for (const auto &r : reg_writes(ib2)) {
++            if (r.first != kRegLrzCntl) continue;
++            const bool en = (r.second & A8XX_GRAS_LRZ_CNTL_ENABLE) != 0u;
++            const bool wr = (r.second & A8XX_GRAS_LRZ_CNTL_LRZ_WRITE) != 0u;
++            if (en && wr) ++write_n;
++            else if (en) ++read_n;
++        }
++    };
++    struct GCase {
++        const char *name;
++        uint32_t chip;
++        bool gen8;
++        Pass pass;
++        bool eligible; // with the defaults (gen8 on): GMEM LRZ programs the pass
++    };
++    const uint32_t G = NM_RENDER_MODE_GMEM, C = NM_LOAD_ACTION_CLEAR;
++    // 3392x2400 is multi-tile on gen8 (1024x768 fits one A840 GMEM tile); all cases scissored so
++    // no A840 sysmem rule takes them. The fb-fetch case stays at 2048x1536 (few tiles, so the
++    // pre-VSC fb-fetch demotion does not take it to sysmem).
++    const GCase cases[] = {
++        {"A840 GMEM depth CLEAR mt", kA840, true, {G, 3392, 2400, 20, C, false, true}, true},
++        {"A840 GMEM depth LOAD miss", kA840, true, {G, 3392, 2400, 20, C, false, true, true}, false},
++        {"A840 GMEM depth 1tile", kA840, true, {G, 256, 256, 20, C, false, true}, false},
++        {"A840 GMEM STENCIL8 mt", kA840, true,
++         {G, 3392, 2400, 20, C, false, true, false, 0, 0, NM_FMT_STENCIL8}, false},
++        {"A840 GMEM fb-fetch mt", kA840, true,
++         {G, 2048, 1536, 20, C, false, true, false, 0, 0, NM_FMT_DEPTH32_FLOAT, false, NM_STORE_ACTION_STORE, 0, true}, false},
++        {"A840 GMEM MSAA4x mt", kA840, true,
++         {G, 3392, 2400, 20, C, false, true, false, 0, 0, NM_FMT_DEPTH32_FLOAT, false, NM_STORE_ACTION_STORE, 0, false, 4}, false},
++        {"A740 GMEM depth CLEAR mt", kA740, false, {G, 1024, 768, 20, C, false, true}, false},
++    };
++    for (const auto &k : cases) {
++        const std::vector<uint8_t> batch = make_batch(k.pass, true);
++        const bool is_clear_case = std::strcmp(k.name, "A840 GMEM depth CLEAR mt") == 0;
++        const std::string plain_rd = rd_dir && is_clear_case ? std::string(rd_dir) + "/a840-gmemlrz-plain.rd" : "";
++        const std::string got_rd = rd_dir && is_clear_case ? std::string(rd_dir) + "/a840-gmemlrz-clear.rd" : "";
++        const GOut plain = emit_g(k.chip, k.gen8, batch, nullptr, plain_rd.empty() ? nullptr : plain_rd.c_str());
++        CHECK(plain.st == NM_EMIT_OK && !plain.ib1.empty(), "%s: plain emit rc=%d [%s]", k.name,
++              static_cast<int>(plain.st), k.gen8 ? nm_pm4_a8xx_last_error_detail() : nm_pm4_a740_last_error_detail());
++        nm_pm4_a8xx_reset_pass_emit_stats();
++        LrzScratch lrz(4u << 20);
++        const GOut got = emit_g(k.chip, k.gen8, batch, &lrz, got_rd.empty() ? nullptr : got_rd.c_str());
++        CHECK(got.st == NM_EMIT_OK && !got.ib1.empty(), "%s: emit rc=%d [%s]", k.name, static_cast<int>(got.st),
++              k.gen8 ? nm_pm4_a8xx_last_error_detail() : nm_pm4_a740_last_error_detail());
++        NmPm4PassEmitStats ps{};
++        if (k.gen8) nm_pm4_a8xx_get_pass_emit_stats(&ps); else nm_pm4_a740_get_pass_emit_stats(&ps);
++        const bool want = on && k.eligible;
++        const bool same = got.ib1 == plain.ib1 && got.ib2 == plain.ib2;
++        const LrzStream s(got.ib1);
++        unsigned wr = 0, rd = 0;
++        cntl_classes(got.ib2, wr, rd);
++        const int i_clear = ev_index(got.ib1, LRZ_CLEAR);
++        const int i_flush = ev_index(got.ib1, LRZ_FLUSH_INVALIDATE);
++        const int i_bstart = ev_index(got.ib1, VSC_BINNING_START);
++        const int i_bend = ev_index(got.ib1, VSC_BINNING_END);
++        if (want) {
++            CHECK(!same && ps.gmem_emitted == 1u && ps.sysmem_emitted == 0u,
++                  "%s: gmem=%llu sysmem=%llu same_as_plain=%d, want a GMEM LRZ stream", k.name,
++                  static_cast<unsigned long long>(ps.gmem_emitted),
++                  static_cast<unsigned long long>(ps.sysmem_emitted), same ? 1 : 0);
++            CHECK(s.has_image(kLrzVa, 0x0011d005u, 97280u, 291840u),
++                  "%s: LRZ image regs (3392x2400 A840 layout) missing, pitch=0x%08x slice=%u cb=%u", k.name,
++                  s.last(kRegLrzPitch), s.last(kRegLrzSlicePitch), s.last(kRegLrzCbCntl));
++            CHECK(i_clear >= 0 && i_bstart > i_clear && i_bend > i_flush && i_flush >= 0,
++                  "%s: event order clear=%d bin_start=%d flush=%d bin_end=%d, want clear<bin_start and "
++                  "flush<bin_end", k.name, i_clear, i_bstart, i_flush, i_bend);
++            CHECK(wr >= 1u && rd >= 1u,
++                  "%s: IB2 LRZ CNTL write-class=%u read-class=%u, want binning writes and tile reads", k.name, wr, rd);
++            CHECK(lrz.tracker.slots[0].valid == 1u && lrz.tracker.slots[0].depth_va == kDepthVa &&
++                      lrz.tracker.slots[0].prev_dir == 1u,
++                  "%s: slot0 valid=%u va=%llx dir=%u, want kept LESS slot", k.name, lrz.tracker.slots[0].valid,
++                  static_cast<unsigned long long>(lrz.tracker.slots[0].depth_va), lrz.tracker.slots[0].prev_dir);
++            if (std::strcmp(k.name, "A840 GMEM depth CLEAR mt") == 0) {
++                // Cross-pass LOAD reuse on the same tracker: same image, no LRZ_CLEAR, still kept.
++                Pass lp = k.pass;
++                lp.depth_load = true;
++                lp.load = NM_LOAD_ACTION_LOAD;
++                const GOut got2 = emit_g(k.chip, k.gen8, make_batch(lp, true), &lrz);
++                const LrzStream s2(got2.ib1);
++                unsigned wr2 = 0, rd2 = 0;
++                cntl_classes(got2.ib2, wr2, rd2);
++                const int f2 = ev_index(got2.ib1, LRZ_FLUSH_INVALIDATE), b2 = ev_index(got2.ib1, VSC_BINNING_END);
++                CHECK(got2.st == NM_EMIT_OK && s2.clears == 0u &&
++                          s2.has_image(kLrzVa, 0x0011d005u, 97280u, 291840u) && f2 >= 0 && b2 > f2 && wr2 >= 1u &&
++                          rd2 >= 1u && lrz.tracker.slots[0].valid == 1u,
++                      "GMEM LOAD reuse: rc=%d clears=%u flush=%d bin_end=%d wr=%u rd=%u slot_valid=%u, want "
++                      "reuse without clear", static_cast<int>(got2.st), s2.clears, f2, b2, wr2, rd2,
++                      lrz.tracker.slots[0].valid);
++                std::printf("%-30s reuse clears=%u flush=%d wr=%u rd=%u slot_valid=%u\n", "A840 GMEM depth LOAD reuse",
++                            s2.clears, f2, wr2, rd2, lrz.tracker.slots[0].valid);
++            }
++        } else {
++            CHECK(same, "%s: stream %s the no-tracker stream (on=%d eligible=%d)", k.name,
++                  same ? "equals" : "DIFFERS from", on ? 1 : 0, k.eligible ? 1 : 0);
++            CHECK(s.clears == 0u && !s.wrote(kRegLrzBase, static_cast<uint32_t>(kLrzVa)),
++                  "%s: no LRZ image may be programmed (clears=%u)", k.name, s.clears);
++        }
++        std::printf("%-30s gmem=%llu sysmem=%llu same=%d clears=%u flush=%u wr=%u rd=%u base_wrote=%d\n", k.name,
++                    static_cast<unsigned long long>(ps.gmem_emitted),
++                    static_cast<unsigned long long>(ps.sysmem_emitted), same ? 1 : 0, s.clears, s.flushes, wr, rd,
++                    s.wrote(kRegLrzBase, static_cast<uint32_t>(kLrzVa)) ? 1 : 0);
++    }
++}
++
+ // NM_A840_DSRESOLVE (iceland NM-B7, row 14; default ON gen8, =0 rejects): a sysmem MSAA
+ // Depth32Float pass with a depth resolve target ends with an A2D scale blit whose SRC info
+ // carries samples=4x and samples_average=0 (sample 0, Mesa tu_clear_blit.cc:6041) and whose
+@@ -2292,14 +2457,15 @@ int main(int argc, char **argv) {
+                                          "fsync-on",  "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm",
+                                          "first-off", "first-2",    "vsc-on",    "vsc-off", "narrow-on", "narrow-off",
+                                          "lrzdir-on", "lrzdir-off", "perfctr-on", "perfctr-off", "dsres-on", "dsres-off",
+-                                         "ubwc-mip-on", "ubwc-mip-off", "prof-on", "prof-off"};
++                                         "ubwc-mip-on", "ubwc-mip-off", "prof-on", "prof-off", "gmemlrz-on",
++                                         "gmemlrz-off"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+         std::fprintf(stderr,
+                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+                      "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
+-                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off [batch-dir]\n",
++                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off [batch-dir]\n",
+                      argv[0]);
+         return 2;
+     }
+@@ -2432,6 +2598,23 @@ int main(int argc, char **argv) {
+                                 "A740 unchanged");
+         return 0;
+     }
++    // NM-P4: gmemlrz-on/gmemlrz-off run only the GMEM+VSC LRZ cases (caller sets NM_A840_GMEM_LRZ=0
++    // for gmemlrz-off; the switch is read once per process).
++    const bool gmemlrz_on = std::strcmp(argv[1], "gmemlrz-on") == 0;
++    const bool gmemlrz_off = std::strcmp(argv[1], "gmemlrz-off") == 0;
++    if (gmemlrz_on || gmemlrz_off) {
++        test_gmem_lrz(gmemlrz_on, argc == 3 ? argv[2] : nullptr);
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: GMEM+VSC LRZ %s: %s\n", argv[1],
++                    gmemlrz_on ? "A840 multi-tile GMEM depth passes populate LRZ in binning (flush before "
++                                 "VSC_BINNING_END), tiles read it, LOAD reuses the kept slot; 1-tile/STENCIL8/"
++                                 "fb-fetch/MSAA/LOAD-miss and A740 keep the no-tracker stream"
++                               : "NM_A840_GMEM_LRZ=0: every case keeps the no-tracker stream byte-identically");
++        return 0;
++    }
+     const bool comp_off = std::strcmp(argv[1], "comp-off") == 0;
+     const bool lrz_off = std::strcmp(argv[1], "lrz-off") == 0;
+     const bool clear_off = std::strcmp(argv[1], "clear-off") == 0;
+-- 
+2.43.0
+
