@@ -1,0 +1,68 @@
+From bd5481b19540bdc74d6f514ecf46602e400e2a02 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 09:35:27 +0200
+Subject: [PATCH] ffi/telemetry: export status-page fast-path hit counters
+ (NMNATIVE)
+
+Append status_page_poll_hits/status_page_wait_hits to NmV2TelemetrySnapshot (Rust + FFI.h, append-only) and surface them in nmTelemetrySnapshot. The backend already counts RO status-page fast waits (try_fast_wait_fence) but exported nothing, so device logs could not prove status-page use. Pure observability: zero when the kernel Query STATUS_PAGE flag is clear. Host: cargo check -p native-metal-v2-ffi OK; lib tests 39 pass / 4 fail identical to pristine base.
+---
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm | 2 ++
+ objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h     | 3 +++
+ rust/native-metal-v2-ffi/src/lib.rs             | 7 +++++++
+ 3 files changed, 12 insertions(+)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index e4c0533..f6285dd 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -32366,6 +32366,8 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
+         @"gmem_fused_pass_count": @(snap.gmem_fused_pass_count),
+         @"active_resources": @(snap.active_resources),
+         @"inflight_batches": @(snap.inflight_batches),
++        @"status_page_poll_hits": @(snap.status_page_poll_hits),
++        @"status_page_wait_hits": @(snap.status_page_wait_hits),
+         @"direct_import_count": @(st->_diagDirectIoSurfaceImports.load(std::memory_order_relaxed)),
+         @"shadow_import_attempt_count": @(st->_diagShadowImportAttempts.load(std::memory_order_relaxed)),
+         @"shadow_import_fail_count": @(st->_diagShadowImportFails.load(std::memory_order_relaxed)),
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index 41e80f5..e99f4de 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -85,6 +85,9 @@ typedef struct NmV2TelemetrySnapshot {
+     uint64_t gmem_fused_pass_count;
+     uint32_t active_resources;
+     uint32_t inflight_batches;
++    /* NMNATIVE (append-only): RO status-page fast-path hits from the backend. */
++    uint64_t status_page_poll_hits;
++    uint64_t status_page_wait_hits;
+ } NmV2TelemetrySnapshot;
+ 
+ int32_t nm_v2_device_create(uint32_t accelerator_port, NmV2Device **out_dev);
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 4544f3a..ed3eb89 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -555,6 +555,11 @@ pub struct NmV2TelemetrySnapshot {
+     pub gmem_fused_pass_count: u64,
+     pub active_resources: u32,
+     pub inflight_batches: u32,
++    // NMNATIVE (append-only): RO status-page fast-path hits counted by the backend
++    // (backend-xnu-adreno status_page_poll_hits / status_page_wait_hits). Zero while
++    // the kernel does not offer the status page (Query STATUS_PAGE flag clear).
++    pub status_page_poll_hits: u64,
++    pub status_page_wait_hits: u64,
+ }
+ 
+ #[derive(Debug, Default, Clone, Copy)]
+@@ -1499,6 +1504,8 @@ pub extern "C" fn nm_v2_device_get_telemetry(
+                 gmem_fused_pass_count: t.gmem_fused_pass_count,
+                 active_resources: acc.active_resource_count as u32,
+                 inflight_batches: g.lifecycle.inflight_count() as u32,
++                status_page_poll_hits: g.backend.status_page_poll_hits,
++                status_page_wait_hits: g.backend.status_page_wait_hits,
+             };
+         }
+         NM_V2_OK
+-- 
+2.43.0
+
