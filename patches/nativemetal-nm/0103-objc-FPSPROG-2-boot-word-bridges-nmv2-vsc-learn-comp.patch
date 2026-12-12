@@ -1,0 +1,77 @@
+From 97d004be23bfb43b8a8c8dacbd88a010ef3ff324 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 14:28:04 +0200
+Subject: [PATCH 3/3] objc: FPSPROG-2 boot-word bridges + nmv2-vsc
+ learn/compvsc fields
+
+nm-compositor-vsc=0 -> NM_A840_COMPOSITOR_VSC=0 and nm-autotune-learn=1 -> NM_A840_AUTOTUNE_LEARN=1 at dylib load (FPSPROG bridge shape; gesture lines fit the short words, env forms unchanged). nmv2-vsc line gains appended learn/learn_on/compvsc_on fields (f22 prefix regexes still match). .mm is CI-gated (not host-compilable here).
+---
+ .../NativeAdrenoMetalV2.mm                    | 40 ++++++++++++++++++-
+ 1 file changed, 38 insertions(+), 2 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 362a341..e4c0533 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2905,6 +2905,32 @@ __attribute__((constructor)) static void nm_v2_fewdraw_demote_bridge(void) {
+     if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_A840_FEWDRAW_DEMOTE", "nm-fewdraw-demote=0"))
+         setenv("NATIVE_METAL_DISABLE_A840_FEWDRAW_DEMOTE", "1", 0);
+ }
++// FPSPROG-2 (12 Dec 2026): device spellings for the two emitter switches of this lane, same bridge
++// shape as above (the gesture lines fit the short boot words, not the exec_env spellings):
++// nm-compositor-vsc=0 -> NM_A840_COMPOSITOR_VSC=0 (compositor VSC exception off, DESKFPS#2;
++// the NMX reader covers env=1 / word=0 exactly), nm-autotune-learn=1 -> NM_A840_AUTOTUNE_LEARN=1
++// (phase-1 cost-model demote on; whole-word scan because the switch is default-off). Both env
++// forms keep working unchanged (exec_env or a shell), translated here at dylib load before any
++// pass is emitted; nmv2-vsc below logs the resulting states.
++static bool nm_v2_boot_word_present(const char *word) {
++    char args[2048];
++    size_t len = sizeof(args) - 1;
++    if (sysctlbyname("kern.bootargs", args, &len, nullptr, 0) != 0) return false;
++    args[(len < sizeof(args)) ? len : (sizeof(args) - 1)] = '\0';
++    const size_t wordLen = strlen(word);
++    for (const char *w = strstr(args, word); w; w = strstr(w + 1, word)) {
++        const bool startsWord = (w == args) || (w[-1] == ' ');
++        const char after = w[wordLen];
++        if (startsWord && (after == '\0' || after == ' ')) return true;
++    }
++    return false;
++}
++__attribute__((constructor)) static void nm_v2_fps2_bridges(void) {
++    if (!nm_v2_nmx_switch_on("NM_A840_COMPOSITOR_VSC", "nm-compositor-vsc=0"))
++        setenv("NM_A840_COMPOSITOR_VSC", "0", 0);
++    if (getenv("NM_A840_AUTOTUNE_LEARN") == nullptr && nm_v2_boot_word_present("nm-autotune-learn=1"))
++        setenv("NM_A840_AUTOTUNE_LEARN", "1", 0);
++}
+ // iceland NMX (patch 0039): on the Adreno 840 every render-encoder memory barrier is a full drain. Upstream's OPT-NM1
+ // sends a fragment -> fragment render-target barrier (RenderBox's in-encoder coverage read-back, -textureBarrier) as a
+ // framebuffer-fetch-only barrier: the pass may stay in GMEM, where only WFI + UCHE invalidate run (a shader that
+@@ -7554,13 +7580,23 @@ nmv2_ios_root_unlocked:
+             // own line at the same cadence (pass-emit/sysmem-first lines untouched: verdict regexes anchor there).
+             //   nmv2-vsc bin=<VSC-binned GMEM passes> nonbin_gmem=<GMEM passes emitted without binning>
+             //            fewdraw=<few-draw demote takes> fewdraw_on=<demote enabled in this process>
++            // FPSPROG-2: appended learn=<cost-model demote takes> learn_on=<NM_A840_AUTOTUNE_LEARN=1 in
++            // this process> compvsc_on=<compositor VSC exception enabled (default on; off with
++            // NM_A840_COMPOSITOR_VSC=0 / nm-compositor-vsc=0)>. Appended fields keep the f22 rules'
++            // prefix regexes matching.
+             if (statsGen8) {
+                 const char *fdEnv = getenv("NATIVE_METAL_DISABLE_A840_FEWDRAW_DEMOTE");
+-                os_log(nm_v2_os_log(), "nmv2-vsc bin=%llu nonbin_gmem=%llu fewdraw=%llu fewdraw_on=%u",
++                const char *lnEnv = getenv("NM_A840_AUTOTUNE_LEARN");
++                const char *cvEnv = getenv("NM_A840_COMPOSITOR_VSC");
++                os_log(nm_v2_os_log(),
++                       "nmv2-vsc bin=%llu nonbin_gmem=%llu fewdraw=%llu fewdraw_on=%u learn=%llu learn_on=%u compvsc_on=%u",
+                        (unsigned long long)nm_pm4_a8xx_get_hw_vsc_passes(),
+                        (unsigned long long)nm_pm4_a8xx_get_hw_vsc_nonvsc_gmem(),
+                        (unsigned long long)nm_pm4_a8xx_get_a840_fewdraw_sysmem(),
+-                       (fdEnv && fdEnv[0] == '1') ? 0u : 1u);
++                       (fdEnv && fdEnv[0] == '1') ? 0u : 1u,
++                       (unsigned long long)nm_pm4_a8xx_get_a840_autotune_learn_sysmem(),
++                       (lnEnv && lnEnv[0] == '1' && lnEnv[1] == '\0') ? 1u : 0u,
++                       (cvEnv && cvEnv[0] == '0') ? 0u : 1u);
+             }
+             // iceland NMPERF (0042): the commit CPU time (see recordCommitTime above).
+             const uint64_t ctN = sCommitTimeN.load(std::memory_order_relaxed);
+-- 
+2.43.0
+

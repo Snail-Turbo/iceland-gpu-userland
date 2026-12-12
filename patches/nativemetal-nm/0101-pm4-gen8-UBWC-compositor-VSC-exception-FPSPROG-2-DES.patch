@@ -1,0 +1,233 @@
+From 255f9235913dc6ed8336b269e2fe5e7331338aec Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 14:19:43 +0200
+Subject: [PATCH 1/3] pm4/gen8: UBWC compositor VSC exception (FPSPROG-2,
+ DESKFPS#2)
+
+An unscissored UBWC colour pass the GMEM stage will bin keeps GMEM instead of the compositor sysmem take: gate the take on the existing a840_vsc_gmem_candidate predicate (VSC on + BO + IB2 + tile/draw fit + pipe plan), no new rule. NM_A840_COMPOSITOR_VSC=0 restores the pre-exception stream byte for byte; no-BO/small/few-draw UBWC passes keep the compositor take (still counted in a840_comp); A7XX never consults it. Unblocks stage-combined wcomp1 (now wcomp2; needs nm-force-sysmem=0 to reach the emitter GMEM block).
+
+Host: compvsc-on/off + narrow-on/off (UBWC 20dr BO -> GMEM bin=1 comp=0 on, sysmem comp=1 off; no-BO/small stay sysmem; linear/A740 unchanged); on/off suites PASS.
+---
+ cpp/pm4-a740/src/emitter.cpp                |  31 +++++-
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp | 108 ++++++++++++++++++--
+ 2 files changed, 131 insertions(+), 8 deletions(-)
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index c8c9928..9decd4e 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -165,6 +165,27 @@ bool a840_compositor_sysmem_enabled() {
+     return on;
+ }
+ 
++// FPSPROG-2 (DESKFPS lever #2, deskfps REPORT §2.1/§4#2; stage-combined SHEET-wcomp1):
++// UBWC-compositor VSC exception. The compositor rule above is checked before the
++// sysmem-first narrowing predicate (a840_vsc_gmem_candidate in emit_batch_impl),
++// so an unscissored UBWC colour pass the GMEM stage will actually bin went to
++// sysmem even with HW VSC on. With this exception on (default), such a candidate
++// pass keeps GMEM instead: the predicate is reused exactly (VSC on + BO + IB2 +
++// tile/draw fit + pipe plan; NM_A840_VSC=0 / no BO / indirect draws keep the
++// compositor take). No new rule: compositor-rule sysmem takes are still counted
++// in a840_comp, and a candidate the GMEM stage still cannot bin falls back to
++// sysmem there (the narrowing predicate's own safety property).
++// NM_A840_COMPOSITOR_VSC (read once): default on; =0 restores the
++// pre-exception stream byte for byte. A7XX never consults it (the compositor
++// rule and the candidate are both A840-gated at the use site).
++bool a840_compositor_vsc_enabled() {
++    static const bool on = []() {
++        const char *e = std::getenv("NM_A840_COMPOSITOR_VSC");
++        return !(e && e[0] == '0');
++    }();
++    return on;
++}
++
+ // LATEFRAME (nm-a840-lateframe): few-draw GMEM demote for the passes the early
+ // rules cannot take. The early compositor/small/sysmem-first rules all require
+ // !has_scissor_cmd, and the pre-VSC fb-fetch guard (below, ~4051) only demotes
+@@ -2959,7 +2980,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     early_draw_count >= 4u && early_draw_count <= 2048u &&
+                                     ((plan.total_tiles >= 3u) || (plan.total_tiles == 2u && early_draw_count >= 16u)) &&
+                                     plan_gmem_vsc_pipes(plan, a840_vsc_probe);
+-                                if (a840_compositor_pass) {
++                                // FPSPROG-2 / DESKFPS#2: a compositor pass the GMEM stage will
++                                // bin (a840_vsc_gmem_candidate above) keeps GMEM instead of the
++                                // compositor sysmem take, unless NM_A840_COMPOSITOR_VSC=0. An
++                                // excused pass still falls through to the small-pass and
++                                // sysmem-first branches below (both keep a candidate in GMEM:
++                                // small is draws<5 at <=512x512, a 1-tile shape in practice on
++                                // the A840 binning plan, and sysmem-first leaves candidates).
++                                if (a840_compositor_pass &&
++                                    !(a840_compositor_vsc_enabled() && a840_vsc_gmem_candidate)) {
+                                     batch_a840_compositor_sysmem += 1ULL;
+                                     rp.render_mode = NM_RENDER_MODE_SYSMEM;
+                                 } else if (a840_small_pass) {
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index c7b6956..6c9bdd7 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -79,6 +79,10 @@
+ //   gmemlrz-off only those cases run, with only NM_A840_GMEM_LRZ=0 set (the pre-P4 GMEM stream)
+ //   fewdraw-on only the LATEFRAME few-draw demote cases run, with no switch set (default on)
+ //   fewdraw-off only those cases run, with only NATIVE_METAL_DISABLE_A840_FEWDRAW_DEMOTE=1 set
++//   compvsc-on only the FPSPROG-2 UBWC compositor VSC-exception cases run, with no NM_A840_COMPOSITOR_VSC
++//        in the environment (default on): a VSC-candidate UBWC pass keeps GMEM and bins
++//   compvsc-off only those cases run, with only NM_A840_COMPOSITOR_VSC=0 set (every UBWC candidate
++//        keeps the compositor sysmem take, the pre-exception stream)
+ // The switches are read once per process, so the states are separate runs.
+ //
+ // Framebuffer-fetch drain (iceland 0038; lenzhang/UniXNU-xiaomipad8pro Turnip patch 0007, MIT): in an A840 sysmem
+@@ -1888,8 +1892,10 @@ void test_vsc(bool on, const char *rd_dir) {
+ 
+ // iceland NM-A: gen8 sysmem-first narrowing. With HW VSC on (no NM_A840_VSC in the environment) and a VSC BO in
+ // the live config, an unscissored A840 pass the GMEM stage will bin (>=3 tiles and >=4 draws) stays in GMEM and
+-// bins instead of going to sysmem by sysmem-first; few-draw, small, UBWC-compositor and no-BO passes keep sysmem,
+-// and with NM_A840_VSC=0 (narrow-off) every A840 pass keeps the pre-narrowing stream. The A740 keeps its HEAD
++// bins instead of going to sysmem by sysmem-first; few-draw, small and no-BO passes keep sysmem, and a
++// VSC-candidate UBWC pass bins too (FPSPROG-2 compositor exception, NM_A840_COMPOSITOR_VSC default on;
++// compvsc-off below pins the pre-exception take). With NM_A840_VSC=0 (narrow-off) every A840 pass keeps
++// the pre-narrowing stream (the candidate is false there, compositor ones included). The A740 keeps its HEAD
+ // GMEM+VSC stream in both modes.
+ void test_vsc_narrow(bool on, const char *rd_dir) {
+     constexpr uint32_t kA840 = 0x44050a31u, kA740 = 0x43050a01u;
+@@ -1911,7 +1917,9 @@ void test_vsc_narrow(bool on, const char *rd_dir) {
+         {"A840 3392x2400 9 draws", kA840, true, {G, 3392, 2400, 9, L}, true, true, true, false, true, "narrow-a840-9.rd"},
+         {"A840 3392x2400 3 draws", kA840, true, {G, 3392, 2400, 3, L}, true, false, false, true, true, nullptr},
+         {"A840 256x256 1 draw small", kA840, true, {G, 256, 256, 1, L}, true, false, false, false, false, nullptr},
+-        {"A840 UBWC 3392x2400 20 draws", kA840, true, {G, 3392, 2400, 20, L, true}, true, false, false, false, false, nullptr},
++        {"A840 UBWC 3392x2400 20 draws", kA840, true, {G, 3392, 2400, 20, L, true}, true, true, true, false, false, "narrow-a840-ubwc.rd"},
++        {"A840 UBWC 3392x2400 20 draws no BO", kA840, true, {G, 3392, 2400, 20, L, true}, false, false, false, false, false, nullptr},
++        {"A840 UBWC 256x256 1 draw small", kA840, true, {G, 256, 256, 1, L, true}, true, false, false, false, false, nullptr},
+         {"A840 3392x2400 20 draws no BO", kA840, true, {G, 3392, 2400, 20, L}, false, false, false, true, true, nullptr},
+         {"A840 depth 3392x2400 20 draws", kA840, true, {G, 3392, 2400, 20, NM_LOAD_ACTION_CLEAR, false, true}, true,
+          true, true, false, true, "narrow-a840-depth.rd"},
+@@ -1971,6 +1979,74 @@ void test_vsc_narrow(bool on, const char *rd_dir) {
+     }
+ }
+ 
++// FPSPROG-2 (DESKFPS#2): UBWC-compositor VSC exception. An unscissored UBWC colour pass the GMEM stage
++// will bin (a840_vsc_gmem_candidate: VSC on, BO present, IB2, tile/draw fit, pipe plan) keeps GMEM and
++// bins instead of the compositor sysmem take when the exception is on (default); NM_A840_COMPOSITOR_VSC=0
++// (on=false here) restores every compositor take. Non-candidates (no BO, small/few-draw) keep sysmem in
++// both modes, counted in a840_comp; a linear candidate and the A740 keep GMEM+VSC in both modes.
++void test_compositor_vsc(bool on) {
++    constexpr uint32_t kA840 = 0x44050a31u, kA740 = 0x43050a01u;
++    const uint32_t G = NM_RENDER_MODE_GMEM, L = NM_LOAD_ACTION_LOAD;
++    struct CVCase {
++        const char *name;
++        uint32_t chip;
++        bool gen8;
++        Pass pass;
++        bool vsc_bo;
++        bool want_gmem_when_on; // exception-on expectation (off: UBWC cases keep sysmem, controls GMEM)
++        bool want_bin_when_on;
++        bool want_comp_when_off; // counted by the compositor rule with the exception off
++    };
++    const CVCase cases[] = {
++        {"A840 UBWC 3392x2400 20dr BO", kA840, true, {G, 3392, 2400, 20, L, true}, true, true, true, true},
++        {"A840 UBWC 3392x2400 20dr noBO", kA840, true, {G, 3392, 2400, 20, L, true}, false, false, false, true},
++        {"A840 UBWC 256x256 1dr small", kA840, true, {G, 256, 256, 1, L, true}, true, false, false, true},
++        {"A840 linear 3392x2400 20dr BO", kA840, true, {G, 3392, 2400, 20, L}, true, true, true, false},
++        {"A740 linear 1024x768 20dr BO", kA740, false, {G, 1024, 768, 20, L}, true, true, true, false},
++    };
++    for (const auto &k : cases) {
++        nm_pm4_a8xx_reset_pass_emit_stats();
++        nm_pm4_a740_reset_pass_emit_stats();
++        const std::vector<uint8_t> batch = make_batch(k.pass, false);
++        NmPm4EmitConfig cfg = live_cfg(k.chip);
++        if (k.vsc_bo) {
++            cfg.vsc_bo_va = kVscVa;
++            cfg.vsc_bo_bytes = 8u * 1024u * 1024u;
++        }
++        NmPm4SegmentedResult r{};
++        const NmEmitStatus st = k.gen8
++            ? nm_pm4_a8xx_emit_batch_inprocess(batch.data(), batch.size(), kAsGen, &cfg, &r)
++            : nm_pm4_a740_emit_batch_inprocess(batch.data(), batch.size(), kAsGen, &cfg, &r);
++        CHECK(st == NM_EMIT_OK && r.words && r.word_count > 0u, "%s: emit rc=%d [%s]", k.name, static_cast<int>(st),
++              k.gen8 ? nm_pm4_a8xx_last_error_detail() : nm_pm4_a740_last_error_detail());
++        if (st != NM_EMIT_OK) continue;
++        std::vector<uint32_t> ib1(r.words, r.words + r.word_count);
++        std::vector<uint32_t> ib2;
++        if (r.ib2_words && r.ib2_word_count > 0u) ib2.assign(r.ib2_words, r.ib2_words + r.ib2_word_count);
++        if (k.gen8) nm_pm4_a8xx_result_free(&r); else nm_pm4_a740_result_free(&r);
++        NmPm4PassEmitStats ps{};
++        if (k.gen8) nm_pm4_a8xx_get_pass_emit_stats(&ps); else nm_pm4_a740_get_pass_emit_stats(&ps);
++        const uint64_t comp = nm_pm4_a8xx_get_a840_compositor_sysmem();
++        const VscScan s(ib1, ib2);
++        const bool want_gmem = on ? k.want_gmem_when_on : (k.want_comp_when_off ? false : k.want_gmem_when_on);
++        const bool want_bin = on ? k.want_bin_when_on : (k.want_comp_when_off ? false : k.want_bin_when_on);
++        const bool want_comp = !on && k.want_comp_when_off;
++        // With the exception on, a non-candidate UBWC pass is still a compositor take.
++        const bool want_comp_any = want_comp || (on && !k.want_gmem_when_on && k.gen8 && k.pass.ubwc);
++        CHECK(ps.gmem_emitted == (want_gmem ? 1u : 0u) && ps.sysmem_emitted == (want_gmem ? 0u : 1u) &&
++                  comp == (want_comp_any ? 1u : 0u) && s.bin_start == (want_bin ? 1u : 0u) &&
++                  s.bin_end == (want_bin ? 1u : 0u),
++              "%s (%s): gmem=%llu sysmem=%llu comp=%llu bin_start=%u, want %s%s", k.name,
++              on ? "compvsc-on" : "compvsc-off", static_cast<unsigned long long>(ps.gmem_emitted),
++              static_cast<unsigned long long>(ps.sysmem_emitted), static_cast<unsigned long long>(comp), s.bin_start,
++              want_gmem ? "GMEM" : "sysmem", want_bin ? " with binning" : "");
++        std::printf("%-32s %s gmem=%llu sysmem=%llu comp=%llu bin=%u draws_use=%u draws_other=%u\n", k.name,
++                    on ? "compvsc-on " : "compvsc-off", static_cast<unsigned long long>(ps.gmem_emitted),
++                    static_cast<unsigned long long>(ps.sysmem_emitted), static_cast<unsigned long long>(comp),
++                    s.bin_start, s.draw_use, s.draw_not_use);
++    }
++}
++
+ // iceland FBF (0038): a 256 x 256 pass into a linear BGRA8 target: BEGIN_PASS, BIND plain, [viewport + scissor],
+ // DRAW, BIND B, DRAW, DRAW, BIND plain, DRAW, END_PASS. B reads colour attachment 0 (framebuffer fetch: fs_flags
+ // bits 8-15 = the colour mask) when `fetch`, else B is the plain pipeline again.
+@@ -2553,14 +2629,14 @@ int main(int argc, char **argv) {
+                                          "first-off", "first-2",    "vsc-on",    "vsc-off", "narrow-on", "narrow-off",
+                                          "lrzdir-on", "lrzdir-off", "perfctr-on", "perfctr-off", "dsres-on", "dsres-off",
+                                          "ubwc-mip-on", "ubwc-mip-off", "prof-on", "prof-off", "gmemlrz-on",
+-                                         "gmemlrz-off", "fewdraw-on", "fewdraw-off"};
++                                         "gmemlrz-off", "fewdraw-on", "fewdraw-off", "compvsc-on", "compvsc-off"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+         std::fprintf(stderr,
+                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+                      "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
+-                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off [batch-dir]\n",
++                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off [batch-dir]\n",
+                      argv[0]);
+         return 2;
+     }
+@@ -2687,8 +2763,9 @@ int main(int argc, char **argv) {
+             return 1;
+         }
+         std::printf("PASS: gen8 sysmem-first narrowing %s: %s\n", argv[1],
+-                    narrow_on ? "A840 passes the GMEM stage will bin stay GMEM+VSC with a VSC BO; few-draw, "
+-                                "small, UBWC-compositor and no-BO passes keep sysmem; A740 unchanged"
++                    narrow_on ? "A840 passes the GMEM stage will bin stay GMEM+VSC with a VSC BO (UBWC "
++                                "compositor candidates included, FPSPROG-2); few-draw, small and no-BO "
++                                "passes keep sysmem; A740 unchanged"
+                               : "NM_A840_VSC=0: every A840 pass keeps the pre-narrowing sysmem-first stream; "
+                                 "A740 unchanged");
+         return 0;
+@@ -2710,6 +2787,23 @@ int main(int argc, char **argv) {
+                                : "NM_A840_GMEM_LRZ=0: every case keeps the no-tracker stream byte-identically");
+         return 0;
+     }
++    // FPSPROG-2: compvsc-on/compvsc-off run only the UBWC compositor VSC-exception cases (the caller
++    // sets NM_A840_COMPOSITOR_VSC=0 for compvsc-off; read once per process). Default on gen8.
++    const bool compvsc_on = std::strcmp(argv[1], "compvsc-on") == 0;
++    const bool compvsc_off = std::strcmp(argv[1], "compvsc-off") == 0;
++    if (compvsc_on || compvsc_off) {
++        test_compositor_vsc(compvsc_on);
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: UBWC compositor VSC exception %s: %s\n", argv[1],
++                    compvsc_on ? "A840 VSC-candidate UBWC passes keep GMEM and bin (no compositor take); "
++                                 "no-BO and small UBWC passes keep the compositor sysmem take; linear/A740 unchanged"
++                               : "NM_A840_COMPOSITOR_VSC=0: every UBWC pass keeps the compositor sysmem take "
++                                 "(pre-exception stream); linear/A740 unchanged");
++        return 0;
++    }
+     // LATEFRAME: fewdraw-on/fewdraw-off run only the few-draw demote cases (the caller sets
+     // NATIVE_METAL_DISABLE_A840_FEWDRAW_DEMOTE=1 for fewdraw-off; the switch is read once per process).
+     const bool fewdraw_on = std::strcmp(argv[1], "fewdraw-on") == 0;
+-- 
+2.43.0
+
