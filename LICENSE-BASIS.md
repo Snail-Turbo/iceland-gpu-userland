@@ -1,7 +1,24 @@
 # Licence basis of the NativeMetal-derived material
 
 This note records why the patch series under `patches/nativemetal-nm/` and `patches/mesa-iceland-nm/` and the `nm`
-job of `.github/workflows/nm.yml` may be published here. Attribution and the MIT text: `NOTICE`.
+job of `.github/workflows/nm.yml` may be published here. Attribution, the MIT text and the BSD-2-Clause-Patent
+text: `NOTICE`.
+
+## NativeMetal licence change (11 Dec 2026): MIT to BSD-2-Clause-Patent
+
+UniXNU/NativeMetal changed its licence from MIT to BSD-2-Clause-Patent in `e5173ec68f2c463487a3ce1cbcab948f3ac867e2`
+(LICENSE, README.md, Cargo.toml, schema/rust/Cargo.toml) and `63cde7a7124578abee2db6201884507ca174a262` (SPDX
+headers of 116 first-party files). Both licences are permissive and allow publishing modified source and binaries
+with the copyright notice and licence text kept; BSD-2-Clause-Patent adds an express patent grant from each
+contributor. The rules here are:
+
+- Material taken from NativeMetal or a fork at a commit before `63cde7a`, or from a file whose SPDX line at the
+  source commit is MIT, stays under MIT (every patch up to and including 0104, all taken before `63cde7a`).
+- Material taken at or after `63cde7a`, or from a file whose SPDX line is `BSD-2-Clause-Patent`, is used under
+  BSD-2-Clause-Patent. Its row below names the source commit and says "BSD-2-Clause-Patent"; the notice
+  "Copyright (c) 2026, UniXNU contributors. All rights reserved." and the licence text are carried in `NOTICE`.
+- Both licences are kept side by side; neither replaces the other. The fixed public NativeMetal commit the job
+  fetches decides which licence the fetched upstream files carry; this repository still carries only patches.
 
 ## Why patch series and not vendored trees
 
