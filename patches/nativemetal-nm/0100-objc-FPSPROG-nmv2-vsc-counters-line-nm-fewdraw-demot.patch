@@ -1,0 +1,61 @@
+From 707c9170d8cdc95624a70b740255075e62d6da04 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 14:03:39 +0200
+Subject: [PATCH 3/3] objc: FPSPROG nmv2-vsc counters line +
+ nm-fewdraw-demote=0 boot-word bridge (LATEFRAME F2)
+
+Surfaces the demote commit HW-VSC bin/nonbin lifetime counters and the
+few-draw demote take count on their own nmv2-vsc log line at the
+pass-emit cadence (sysmem-first/force-sysmem lines untouched), and
+translates the boot word nm-fewdraw-demote=0 into
+NATIVE_METAL_DISABLE_A840_FEWDRAW_DEMOTE=1 at dylib load via the NMX
+kern.bootargs reader, so the 2x2 gesture A/B demote-off cells fit the
+952-byte line (the exec_env spelling costs 65 bytes). Env form unchanged.
+.mm is CI-gated (not host-compilable here); emitter/cabi unchanged.
+---
+ .../NativeAdrenoMetalV2.mm                    | 22 +++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index b4ac2d5..362a341 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2895,6 +2895,16 @@ static bool nm_v2_nmx_switch_on(const char *env, const char *offWord) {
+     }
+     return true;
+ }
++// FPSPROG (12 Dec 2026): device spelling for the emitter few-draw GMEM demote off-switch
++// (NATIVE_METAL_DISABLE_A840_FEWDRAW_DEMOTE=1, emitter.cpp a840_fewdraw_demote_enabled, LATEFRAME).
++// The boot line has no room for the 65-byte exec_env word beside the gesture words, so the word form rides the
++// NMX reader above: nm-fewdraw-demote=0 on the line does exactly what the env var does, translated here at
++// dylib load (before any pass is emitted, so the emitter static first-read sees it). The env var keeps working
++// unchanged for one process (exec_env or a shell), and nmv2-vsc below logs the resulting state.
++__attribute__((constructor)) static void nm_v2_fewdraw_demote_bridge(void) {
++    if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_A840_FEWDRAW_DEMOTE", "nm-fewdraw-demote=0"))
++        setenv("NATIVE_METAL_DISABLE_A840_FEWDRAW_DEMOTE", "1", 0);
++}
+ // iceland NMX (patch 0039): on the Adreno 840 every render-encoder memory barrier is a full drain. Upstream's OPT-NM1
+ // sends a fragment -> fragment render-target barrier (RenderBox's in-encoder coverage read-back, -textureBarrier) as a
+ // framebuffer-fetch-only barrier: the pass may stay in GMEM, where only WFI + UCHE invalidate run (a shader that
+@@ -7540,6 +7550,18 @@ nmv2_ios_root_unlocked:
+                        sf.mode, (unsigned long long)sf.passes, (unsigned long long)sf.scissor_gmem,
+                        (unsigned long long)ps.gmem_emitted, (unsigned long long)ps.sysmem_emitted, n);
+             }
++            // FPSPROG (12 Dec 2026, LATEFRAME F2): HW-VSC bin vs GMEM-replay split + few-draw demote takes, on its
++            // own line at the same cadence (pass-emit/sysmem-first lines untouched: verdict regexes anchor there).
++            //   nmv2-vsc bin=<VSC-binned GMEM passes> nonbin_gmem=<GMEM passes emitted without binning>
++            //            fewdraw=<few-draw demote takes> fewdraw_on=<demote enabled in this process>
++            if (statsGen8) {
++                const char *fdEnv = getenv("NATIVE_METAL_DISABLE_A840_FEWDRAW_DEMOTE");
++                os_log(nm_v2_os_log(), "nmv2-vsc bin=%llu nonbin_gmem=%llu fewdraw=%llu fewdraw_on=%u",
++                       (unsigned long long)nm_pm4_a8xx_get_hw_vsc_passes(),
++                       (unsigned long long)nm_pm4_a8xx_get_hw_vsc_nonvsc_gmem(),
++                       (unsigned long long)nm_pm4_a8xx_get_a840_fewdraw_sysmem(),
++                       (fdEnv && fdEnv[0] == '1') ? 0u : 1u);
++            }
+             // iceland NMPERF (0042): the commit CPU time (see recordCommitTime above).
+             const uint64_t ctN = sCommitTimeN.load(std::memory_order_relaxed);
+             os_log(nm_v2_os_log(), "nmv2-commit-time on=%u commits=%llu mean_us=%llu max_us=%llu over2ms=%llu over8ms=%llu",
+-- 
+2.43.0
+

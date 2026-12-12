@@ -1,0 +1,219 @@
+From 85e3148398cf81999f89b5bcfce488ce17deaca9 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 13:53:19 +0200
+Subject: [PATCH 2/3] pm4/tests: few-draw demote host cases (LATEFRAME)
+
+fewdraw-on/off: scissored 3392x2400 2-draw and fb-fetch 2-draw GMEM
+passes fall back to sysmem (fewdraw/fb counters); 20-draw bins and
+stays GMEM; small, corner-scissored and A830 controls keep GMEM.
+The GMEM scissor-clip cases move to 20 draws with a VSC BO: a 1-draw
+whole-target pass now takes the few-draw demote by design, and a
+BO-less 20-draw pass takes the pre-VSC high-tile demote.
+---
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp | 128 ++++++++++++++++++--
+ 1 file changed, 121 insertions(+), 7 deletions(-)
+
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index 042b4cc..c7b6956 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -77,6 +77,8 @@
+ //   lrzdir-off only the NM_A840_LRZ_DIR cases run, with no NM_A840_LRZ_DIR in the environment (default off)
+ //   gmemlrz-on only the NM_P4 GMEM+VSC LRZ cases run, with no NM_A840_GMEM_LRZ in the environment (default on)
+ //   gmemlrz-off only those cases run, with only NM_A840_GMEM_LRZ=0 set (the pre-P4 GMEM stream)
++//   fewdraw-on only the LATEFRAME few-draw demote cases run, with no switch set (default on)
++//   fewdraw-off only those cases run, with only NATIVE_METAL_DISABLE_A840_FEWDRAW_DEMOTE=1 set
+ // The switches are read once per process, so the states are separate runs.
+ //
+ // Framebuffer-fetch drain (iceland 0038; lenzhang/UniXNU-xiaomipad8pro Turnip patch 0007, MIT): in an A840 sysmem
+@@ -1624,6 +1626,8 @@ void test_clear_area(bool rules_on, bool area_on) {
+ // GMEM pass whose draw is scissored to a 64 x 64 corner replays only the tiles that touch the scissor, so it writes
+ // GRAS_SC_WINDOW_SCISSOR_BR (one per replayed tile) fewer times than the same pass scissored to the whole target. With
+ // the switch both replay every tile. Checked on the A840, linear and UBWC (the clip widens to the UBWC block).
++// LATEFRAME: 20 draws, not 1 -- a 1..3-draw pass over the whole 3392x2400 target now demotes to sysmem at the
++// GMEM stage (few-draw demote, >=3 active tiles), which is the behaviour under test in test_fewdraw_demote.
+ void test_gmem_scissor_clip(bool clip_on) {
+     constexpr uint32_t kA840 = 0x44050a31u;
+     struct {
+@@ -1632,8 +1636,8 @@ void test_gmem_scissor_clip(bool clip_on) {
+         bool gen8;
+         Pass pass;
+     } const cases[] = {
+-        {"A840 linear 3392x2400", kA840, true, {NM_RENDER_MODE_GMEM, 3392, 2400, 1, NM_LOAD_ACTION_LOAD}},
+-        {"A840 UBWC 3392x2400", kA840, true, {NM_RENDER_MODE_GMEM, 3392, 2400, 1, NM_LOAD_ACTION_LOAD, true}},
++        {"A840 linear 3392x2400", kA840, true, {NM_RENDER_MODE_GMEM, 3392, 2400, 20, NM_LOAD_ACTION_LOAD}},
++        {"A840 UBWC 3392x2400", kA840, true, {NM_RENDER_MODE_GMEM, 3392, 2400, 20, NM_LOAD_ACTION_LOAD, true}},
+     };
+     const ScissorRect corner{0u, 0u, 64u, 64u};
+     for (const auto &k : cases) {
+@@ -1643,7 +1647,16 @@ void test_gmem_scissor_clip(bool clip_on) {
+             nm_pm4_a8xx_reset_pass_emit_stats();
+             nm_pm4_a740_reset_pass_emit_stats();
+             std::vector<uint32_t> words;
+-            const NmEmitStatus st = emit(k.chip, k.gen8, make_batch(k.pass, true, i ? &corner : nullptr), &words);
++            // VSC BO in the config: with 20 draws and no BO the pre-VSC high-tile demote would
++            // sysmem the whole-target case (base_high_tile_demote); with a BO it bins and stays GMEM.
++            NmPm4EmitConfig cfg = live_cfg(k.chip);
++            cfg.vsc_bo_va = 0x0000000126000000ULL;
++            cfg.vsc_bo_bytes = 8u * 1024u * 1024u;
++            const std::vector<uint8_t> batch = make_batch(k.pass, true, i ? &corner : nullptr);
++            NmPm4SegmentedResult r{};
++            const NmEmitStatus st = nm_pm4_a8xx_emit_batch_inprocess_borrowed(batch.data(), batch.size(), kAsGen, &cfg, &r);
++            if (st == NM_EMIT_OK && r.words) words.assign(r.words, r.words + r.word_count);
++            nm_pm4_a8xx_release_borrowed();
+             CHECK(st == NM_EMIT_OK && !words.empty(), "%s: emit rc=%d [%s]", k.name, static_cast<int>(st),
+                   k.gen8 ? nm_pm4_a8xx_last_error_detail() : nm_pm4_a740_last_error_detail());
+             NmPm4PassEmitStats ps{};
+@@ -1662,6 +1675,88 @@ void test_gmem_scissor_clip(bool clip_on) {
+     }
+ }
+ 
++// LATEFRAME (nm-a840-lateframe): few-draw GMEM demote. A GMEM-asked A840 pass with 1..3 draws over >=3 active
++// tiles falls back to sysmem at the GMEM stage when the early rules cannot take it (scissored passes, and
++// fb-fetch passes with 0/1 barriers that the pre-VSC fb guard's draws>=4 clause misses). Controls that must
++// stay GMEM: >=4 draws, <3 active tiles (small target, or a 64x64 corner scissor), the A830 (chip gate), and
++// every case with NATIVE_METAL_DISABLE_A840_FEWDRAW_DEMOTE=1 (on=false here). The fb-fetch demote is counted
++// in fb_sysmem (g_fb_guard_sysmem_demoted), the non-fb demote in a840_fewdraw_sysmem; the 20-draw control
++// (VSC BO in the config) also proves the HW-VSC bin counter moves, the kept few-draw GMEM controls the
++// nonbin counter.
++void test_fewdraw_demote(bool on) {
++    constexpr uint32_t kA840 = 0x44050a31u, kA830 = NM_ADRENO830_CHIP_ID;
++    const uint32_t G = NM_RENDER_MODE_GMEM, L = NM_LOAD_ACTION_LOAD;
++    struct FDCase {
++        const char *name;
++        uint32_t chip;
++        Pass pass;
++        bool fb_fetch;
++        const ScissorRect *scissor_rect; // null: whole-target scissor
++        bool want_sysmem_when_on;
++        bool want_fb_count; // counted as fb_sysmem rather than a840_fewdraw
++        bool want_bin;      // kept GMEM and VSC-eligible (BO in cfg, >=3 tiles, >=4 draws)
++    };
++    Pass fbpass{G, 3392, 2400, 2, L};
++    const ScissorRect corner{0u, 0u, 64u, 64u};
++    const FDCase cases[] = {
++        {"A840 scis 3392x2400 2dr", kA840, {G, 3392, 2400, 2, L}, false, nullptr, true, false, false},
++        {"A840 scis 3392x2400 20dr", kA840, {G, 3392, 2400, 20, L}, false, nullptr, false, false, true},
++        {"A840 scis 256x256 2dr", kA840, {G, 256, 256, 2, L}, false, nullptr, false, false, false},
++        {"A840 scis 3392x2400 2dr corner", kA840, {G, 3392, 2400, 2, L}, false, &corner, false, false, false},
++        {"A840 scis 3392x2400 2dr fb", kA840, fbpass, true, nullptr, true, true, false},
++        {"A830 scis 3392x2400 2dr", kA830, {G, 3392, 2400, 2, L}, false, nullptr, false, false, false},
++    };
++    for (const auto &k : cases) {
++        nm_pm4_a8xx_reset_pass_emit_stats();
++        nm_pm4_a740_reset_pass_emit_stats();
++        Pass p = k.pass;
++        if (k.fb_fetch) p.fb_fetch = true;
++        const uint64_t few0 = nm_pm4_a8xx_get_a840_fewdraw_sysmem();
++        const uint64_t bin0 = nm_pm4_a8xx_get_hw_vsc_passes();
++        const uint64_t nonbin0 = nm_pm4_a8xx_get_hw_vsc_nonvsc_gmem();
++        NmPm4FbGuardStats fb0{};
++        nm_pm4_a8xx_get_fb_guard_stats(&fb0);
++        std::vector<uint32_t> words;
++        // VSC BO in the config (as the live ffi path allocates): the 20-draw control then bins
++        // instead of taking the pre-VSC high-tile demote a BO-less config would give it.
++        NmPm4EmitConfig cfg = live_cfg(k.chip);
++        cfg.vsc_bo_va = 0x0000000126000000ULL;
++        cfg.vsc_bo_bytes = 8u * 1024u * 1024u;
++        const std::vector<uint8_t> batch = make_batch(p, true, k.scissor_rect);
++        NmPm4SegmentedResult r{};
++        const NmEmitStatus st = nm_pm4_a8xx_emit_batch_inprocess_borrowed(batch.data(), batch.size(), kAsGen, &cfg, &r);
++        if (st == NM_EMIT_OK && r.words) words.assign(r.words, r.words + r.word_count);
++        nm_pm4_a8xx_release_borrowed();
++        CHECK(st == NM_EMIT_OK && !words.empty(), "%s: emit rc=%d [%s]", k.name, static_cast<int>(st),
++              nm_pm4_a8xx_last_error_detail());
++        NmPm4PassEmitStats ps{};
++        nm_pm4_a8xx_get_pass_emit_stats(&ps);
++        NmPm4FbGuardStats fb1{};
++        nm_pm4_a8xx_get_fb_guard_stats(&fb1);
++        const bool want_sysmem = on && k.want_sysmem_when_on;
++        const uint64_t few_d = nm_pm4_a8xx_get_a840_fewdraw_sysmem() - few0;
++        const uint64_t fb_d = fb1.sysmem_demoted - fb0.sysmem_demoted;
++        const uint64_t bin_d = nm_pm4_a8xx_get_hw_vsc_passes() - bin0;
++        const uint64_t nonbin_d = nm_pm4_a8xx_get_hw_vsc_nonvsc_gmem() - nonbin0;
++        const bool want_bin = !want_sysmem && k.want_bin;
++        const bool want_nonbin = !want_sysmem && !k.want_bin;
++        CHECK(ps.gmem_emitted == (want_sysmem ? 0u : 1u) && ps.sysmem_emitted == (want_sysmem ? 1u : 0u) &&
++                  few_d == (want_sysmem && !k.want_fb_count ? 1u : 0u) &&
++                  fb_d == (want_sysmem && k.want_fb_count ? 1u : 0u) &&
++                  bin_d == (want_bin ? 1u : 0u) && nonbin_d == (want_nonbin ? 1u : 0u),
++              "%s: gmem=%llu sysmem=%llu fewdraw_d=%llu fb_d=%llu bin_d=%llu nonbin_d=%llu, want %s",
++              k.name, static_cast<unsigned long long>(ps.gmem_emitted),
++              static_cast<unsigned long long>(ps.sysmem_emitted), static_cast<unsigned long long>(few_d),
++              static_cast<unsigned long long>(fb_d), static_cast<unsigned long long>(bin_d),
++              static_cast<unsigned long long>(nonbin_d), want_sysmem ? "sysmem by few-draw demote" : "GMEM");
++        std::printf("%-32s gmem=%llu sysmem=%llu fewdraw_d=%llu fb_d=%llu bin_d=%llu nonbin_d=%llu\n", k.name,
++                    static_cast<unsigned long long>(ps.gmem_emitted),
++                    static_cast<unsigned long long>(ps.sysmem_emitted), static_cast<unsigned long long>(few_d),
++                    static_cast<unsigned long long>(fb_d), static_cast<unsigned long long>(bin_d),
++                    static_cast<unsigned long long>(nonbin_d));
++    }
++}
++
+ // iceland NM-UP9: gen8 HW VSC binning (NM_A840_VSC, default on). A scissored 3392x2400 GMEM pass with
+ // 20 draws and a VSC BO in the live config: on the A840 with the switch on, the stream carries one
+ // BINNING_PASS (A8XX GRAS_SC_BIN_CNTL 0x8231 with render_mode BINNING_PASS, VPC_SO_OVERRIDE 0x9305,
+@@ -2458,14 +2553,14 @@ int main(int argc, char **argv) {
+                                          "first-off", "first-2",    "vsc-on",    "vsc-off", "narrow-on", "narrow-off",
+                                          "lrzdir-on", "lrzdir-off", "perfctr-on", "perfctr-off", "dsres-on", "dsres-off",
+                                          "ubwc-mip-on", "ubwc-mip-off", "prof-on", "prof-off", "gmemlrz-on",
+-                                         "gmemlrz-off"};
++                                         "gmemlrz-off", "fewdraw-on", "fewdraw-off"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+         std::fprintf(stderr,
+                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+                      "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
+-                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off [batch-dir]\n",
++                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off [batch-dir]\n",
+                      argv[0]);
+         return 2;
+     }
+@@ -2615,6 +2710,23 @@ int main(int argc, char **argv) {
+                                : "NM_A840_GMEM_LRZ=0: every case keeps the no-tracker stream byte-identically");
+         return 0;
+     }
++    // LATEFRAME: fewdraw-on/fewdraw-off run only the few-draw demote cases (the caller sets
++    // NATIVE_METAL_DISABLE_A840_FEWDRAW_DEMOTE=1 for fewdraw-off; the switch is read once per process).
++    const bool fewdraw_on = std::strcmp(argv[1], "fewdraw-on") == 0;
++    const bool fewdraw_off = std::strcmp(argv[1], "fewdraw-off") == 0;
++    if (fewdraw_on || fewdraw_off) {
++        test_fewdraw_demote(fewdraw_on);
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: A840 few-draw GMEM demote %s: %s\n", argv[1],
++                    fewdraw_on ? "1..3-draw A840 GMEM passes over >=3 active tiles (scissored, and fb-fetch "
++                                 "with <2 barriers) fall back to sysmem; >=4-draw, corner-scissored, small and "
++                                 "A830 passes keep GMEM (the 20-draw control bins)"
++                               : "NATIVE_METAL_DISABLE_A840_FEWDRAW_DEMOTE=1: every case keeps GMEM");
++        return 0;
++    }
+     const bool comp_off = std::strcmp(argv[1], "comp-off") == 0;
+     const bool lrz_off = std::strcmp(argv[1], "lrz-off") == 0;
+     const bool clear_off = std::strcmp(argv[1], "clear-off") == 0;
+@@ -2651,7 +2763,8 @@ int main(int argc, char **argv) {
+                         : "; GMEM passes, plain passes and the A830 never; FLUSH_PER_OVERLAP_AND_OVERWRITE kept");
+     std::printf("PASS: A840 sysmem-first %s: %s\n", argv[1],
+                 sf_mode == 1u ? "unscissored A840 passes no other rule takes go to sysmem (large, depth, 5-draw), "
+-                                "scissored ones keep GMEM and are counted; fetch passes and the A830 keep GMEM"
++                                "scissored ones keep GMEM and are counted unless few-draw over >=3 tiles "
++                                "(LATEFRAME demote); fetch passes and the A830 keep GMEM"
+                               : "off: no pass is taken by it (NATIVE_METAL_A840_SYSMEM_FIRST=0, the stream before 0041)");
+     std::printf("PASS: GMEM scissor clip %s: %s\n", argv[1],
+                 ((on || comp_off) && !clip_off) ? "a corner-scissored A840 GMEM pass replays fewer tiles"
+@@ -2664,7 +2777,8 @@ int main(int argc, char **argv) {
+     std::printf("PASS: A840 pass-mode rules %s: %s; FastSync: %s; LRZ: %s\n", argv[1],
+                 on ? "unscissored UBWC colour passes go to sysmem by the compositor rule, unscissored small few-draw "
+                      "passes by the small-pass rule, both counted; the other unscissored A840 passes by sysmem-first "
+-                     "unless it is off; scissored, A830 and A740 passes keep GMEM"
++                     "unless it is off; scissored passes keep GMEM unless few-draw over >=3 tiles (LATEFRAME "
++                     "demote); A830 and A740 passes keep GMEM"
+                    : comp_off ? "no pass is taken by the compositor rule; unscissored small few-draw passes (UBWC "
+                                 "too) go to sysmem; scissored passes keep GMEM"
+                               : "no pass is taken by an A840 rule",
+-- 
+2.43.0
+
