@@ -1,0 +1,55 @@
+From 569f7d3d0bef039d6ac5c742a346cf8ea22c289c Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 05:56:04 +0200
+Subject: [PATCH] objc: W4 argumentBuffersSupport gen8 inert Tier1 (SDK has no
+ TierNone; CI 48926760353 fix)
+
+---
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm  | 16 +++++++++-------
+ .../tests/nmv2_objc_runtime_test.mm              |  2 +-
+ 2 files changed, 10 insertions(+), 8 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 8a96c2e..b4ac2d5 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -32019,14 +32019,16 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
+ - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
+ - (MTLArgumentBuffersTier)argumentBuffersSupport {
+     // W4 (NMNATIVE R7 / A840CAP W4): ONE consistent truth on gen8. The device answers
+-    // supportsArgumentBuffers=NO / Tier2=NO / maxArgumentBufferSamplerCount=0, so the
+-    // tier must not claim Tier1 either. Tier1 lowering exists host-side (non-tier2
+-    // argbuf field resolution in air_to_nir, real handles from the basic encoder
+-    // setters) but has never been device-verified on A840 silicon; per the audit the
+-    // YES flip waits for that device test. Until then: TierNone here, loud error on
+-    // fake/null encode writes (see NMV2ArgumentEncoder). The AIR compile-flag pick
++    // supportsArgumentBuffers=NO / Tier2=NO / maxArgumentBufferSamplerCount=0. Tier1
++    // lowering exists host-side (non-tier2 argbuf field resolution in air_to_nir, real
++    // handles from the basic encoder setters) but has never been device-verified on
++    // A840 silicon; per the audit the YES flip waits for that device test. The SDK
++    // enum has no TierNone case (only Tier1/Tier2; CI 48926760353), so gen8 returns
++    // the inert Tier1 value here and the NO is carried by supportsArgumentBuffers /
++    // supportsArgumentBuffersTier2 / maxArgumentBufferSamplerCount above; loud error
++    // on fake/null encode writes (see NMV2ArgumentEncoder). The AIR compile-flag pick
+     // above only tests ==Tier2, so gen8 shader compilation is unchanged.
+-    return nm_v2_device_is_gen8(self) ? MTLArgumentBuffersTierNone : MTLArgumentBuffersTier2;
++    return nm_v2_device_is_gen8(self) ? MTLArgumentBuffersTier1 : MTLArgumentBuffersTier2;
+ }
+ - (BOOL)areRasterOrderGroupsSupported { return NO; }
+ - (BOOL)areBarycentricCoordsSupported { return nm_v2_device_is_gen8(self) ? NO : YES; }
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 4df5f70..4760d52 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -430,7 +430,7 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
+     NMV2_CAP_CHECK([dev maxArgumentBufferSamplerCount] == (gen8 ? 0u : 2048u));
+     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceReadOnlyTextureAlignmentBytes")) == 16);
+     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceTextureAlignmentBytes")) == 16);
+-    NMV2_CAP_CHECK([dev argumentBuffersSupport] == (gen8 ? MTLArgumentBuffersTierNone : MTLArgumentBuffersTier2)); // W4: consistent NO on gen8
++    NMV2_CAP_CHECK([dev argumentBuffersSupport] == (gen8 ? MTLArgumentBuffersTier1 : MTLArgumentBuffersTier2)); // W4: gen8 inert Tier1 value (no TierNone in SDK), NO carried by supportsArgumentBuffers=NO
+     NMV2_CAP_CHECK(getBool("supportsArgumentBuffersTier2") == (gen8 ? NO : YES));
+     const MTLSize sparseSz = [dev sparseTileSizeWithTextureType:MTLTextureType2D
+                                                     pixelFormat:MTLPixelFormatBGRA8Unorm
+-- 
+2.43.0
+
