@@ -1,0 +1,170 @@
+From 9520513650f89f6e91bfac9644932b9bd274dfcc Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 05:24:04 +0200
+Subject: [PATCH 5/6] objc: W4 consistent argument-buffer NO on gen8, loud fake
+ writes
+
+Decision (audit evidence): Tier1 argbuf lowering exists host-side (air_to_nir non-tier2 field resolution, basic encoder setters write real handles) but has never been device-verified on A840; A840CAP W4 makes the YES flip conditional on that device test. This lane is host-only, so the proven-consistent answer is NO everywhere on gen8: supportsArgumentBuffers=NO and Tier2=NO (unchanged), maxArgumentBufferSamplerCount=0 (unchanged), and argumentBuffersSupport Tier1 -> TierNone so the pair no longer contradicts itself. The AIR flag pick only tests ==Tier2, so gen8 compilation is unchanged; the device flip to YES is a one-line follow-up once a Tier1 argbuf shader renders on A840.
+
+ArgumentEncoder fake writes now fail loudly (nm_v2_oslog_err, rate-limited; no error channel exists on the encoder): the six exotic setters (render/compute pipeline, ICB, acceleration structure, visible/intersection function tables) log when handed a non-nil object instead of silently writing a null handle, and _writeHandle logs every misuse drop (no buffer bound, unknown slot, kind/size mismatch, out of range) instead of leaving stale contents. Legal nil-object writes (Metal null handles) stay quiet; basic buffer/texture/sampler setters keep writing real handles on all chips.
+
+Also updates two capability pins in the ObjC runtime test: argumentBuffersSupport gen8 Tier1 -> TierNone (this fix), and queryTimestampFrequency 1e9 -> 19200000 (the W1 pin, missed in 98a9a08).
+
+Host proof: .mm/test only, macOS CI-gated compile+run (Linux host cannot build the ObjC runtime test). PM4/Rust untouched.
+---
+ .../NativeAdrenoMetalV2.mm                    | 73 ++++++++++++++++---
+ .../tests/nmv2_objc_runtime_test.mm           |  4 +-
+ 2 files changed, 64 insertions(+), 13 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 1956fa5..2387f4e 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -18375,12 +18375,32 @@ static bool nm_v2_argdesc_type_size_align(MTLDataType dt,
+ }
+ 
+ - (void)_writeHandle:(uint64_t)word expectedKind:(uint32_t)kind atIndex:(NSUInteger)index {
+-    if (!_argBuffer || !_argBasePtr || index > UINT32_MAX) return;
++    // W4: a dropped handle write previously returned silently, leaving stale buffer
++    // contents the shader would read as if bound. Loud-log every misuse drop (the
++    // log is rate-limited); legal nil-object writes (word==0, kind matches) still
++    // write the null handle quietly, as Metal specifies.
++    if (!_argBuffer || !_argBasePtr || index > UINT32_MAX) {
++        nm_v2_oslog_err("argument encoder: handle write dropped (no argument buffer bound) kind=%u index=%lu",
++                        (unsigned)kind, (unsigned long)index);
++        return;
++    }
+     auto it = _slotMap.find((uint32_t)index);
+-    if (it == _slotMap.end()) return;
++    if (it == _slotMap.end()) {
++        nm_v2_oslog_err("argument encoder: handle write dropped (unknown slot) kind=%u index=%lu",
++                        (unsigned)kind, (unsigned long)index);
++        return;
++    }
+     const NMV2ArgBufSlotEntry &s = it->second;
+-    if (s.kind != kind || s.byte_size != 8u) return;
+-    if ((NSUInteger)s.byte_offset > _encodedLength || 8u > _encodedLength - (NSUInteger)s.byte_offset) return;
++    if (s.kind != kind || s.byte_size != 8u) {
++        nm_v2_oslog_err("argument encoder: handle write dropped (kind/size mismatch slotKind=%u wantKind=%u slotSize=%u) index=%lu",
++                        (unsigned)s.kind, (unsigned)kind, (unsigned)s.byte_size, (unsigned long)index);
++        return;
++    }
++    if ((NSUInteger)s.byte_offset > _encodedLength || 8u > _encodedLength - (NSUInteger)s.byte_offset) {
++        nm_v2_oslog_err("argument encoder: handle write dropped (slot out of encoded range) index=%lu",
++                        (unsigned long)index);
++        return;
++    }
+     memcpy(_argBasePtr + s.byte_offset, &word, sizeof(word));
+     (void)[_argBuffer contents];
+ }
+@@ -18462,7 +18482,15 @@ static bool nm_v2_argdesc_type_size_align(MTLDataType dt,
+ }
+ 
+ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipeline atIndex:(NSUInteger)index {
+-    (void)pipeline;
++    // W4: pipeline/VFT/ICB/acceleration-structure slots are unsupported on every chip
++    // (supportsFunctionPointers* = NO). A non-nil object silently becoming a null
++    // handle fakes the binding — log loudly (no error channel exists on the encoder;
++    // the null write stays so the buffer layout remains complete). nil is the legal
++    // Metal null-handle write and stays quiet.
++    if (pipeline) {
++        nm_v2_oslog_err("argument encoder: setRenderPipelineState non-nil atIndex=%lu unsupported (null handle written)",
++                        (unsigned long)index);
++    }
+     [self _writeHandle:0ULL expectedKind:kNMV2ArgBufVft atIndex:index];
+ }
+ - (void)setRenderPipelineStates:(const id<MTLRenderPipelineState> __nullable [__nonnull])pipelines withRange:(NSRange)range {
+@@ -18471,7 +18499,10 @@ static bool nm_v2_argdesc_type_size_align(MTLDataType dt,
+     }
+ }
+ - (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline atIndex:(NSUInteger)index {
+-    (void)pipeline;
++    if (pipeline) {
++        nm_v2_oslog_err("argument encoder: setComputePipelineState non-nil atIndex=%lu unsupported (null handle written)",
++                        (unsigned long)index);
++    }
+     [self _writeHandle:0ULL expectedKind:kNMV2ArgBufVft atIndex:index];
+ }
+ - (void)setComputePipelineStates:(const id<MTLComputePipelineState> __nullable [__nonnull])pipelines withRange:(NSRange)range {
+@@ -18480,7 +18511,10 @@ static bool nm_v2_argdesc_type_size_align(MTLDataType dt,
+     }
+ }
+ - (void)setIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer atIndex:(NSUInteger)index {
+-    (void)indirectCommandBuffer;
++    if (indirectCommandBuffer) {
++        nm_v2_oslog_err("argument encoder: setIndirectCommandBuffer non-nil atIndex=%lu unsupported (null handle written)",
++                        (unsigned long)index);
++    }
+     [self _writeHandle:0ULL expectedKind:kNMV2ArgBufVft atIndex:index];
+ }
+ - (void)setIndirectCommandBuffers:(const id<MTLIndirectCommandBuffer> __nullable [__nonnull])buffers withRange:(NSRange)range {
+@@ -18489,11 +18523,17 @@ static bool nm_v2_argdesc_type_size_align(MTLDataType dt,
+     }
+ }
+ - (void)setAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure atIndex:(NSUInteger)index {
+-    (void)accelerationStructure;
++    if (accelerationStructure) {
++        nm_v2_oslog_err("argument encoder: setAccelerationStructure non-nil atIndex=%lu unsupported (null handle written)",
++                        (unsigned long)index);
++    }
+     [self _writeHandle:0ULL expectedKind:kNMV2ArgBufVft atIndex:index];
+ }
+ - (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)visibleFunctionTable atIndex:(NSUInteger)index {
+-    (void)visibleFunctionTable;
++    if (visibleFunctionTable) {
++        nm_v2_oslog_err("argument encoder: setVisibleFunctionTable non-nil atIndex=%lu unsupported (null handle written)",
++                        (unsigned long)index);
++    }
+     [self _writeHandle:0ULL expectedKind:kNMV2ArgBufVft atIndex:index];
+ }
+ - (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __nullable [__nonnull])visibleFunctionTables withRange:(NSRange)range {
+@@ -18508,7 +18548,10 @@ static bool nm_v2_argdesc_type_size_align(MTLDataType dt,
+     [self setVisibleFunctionTables:visibleFunctionTables withRange:range];
+ }
+ - (void)setIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)intersectionFunctionTable atIndex:(NSUInteger)index {
+-    (void)intersectionFunctionTable;
++    if (intersectionFunctionTable) {
++        nm_v2_oslog_err("argument encoder: setIntersectionFunctionTable non-nil atIndex=%lu unsupported (null handle written)",
++                        (unsigned long)index);
++    }
+     [self _writeHandle:0ULL expectedKind:kNMV2ArgBufVft atIndex:index];
+ }
+ - (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __nullable [__nonnull])intersectionFunctionTables withRange:(NSRange)range {
+@@ -31975,7 +32018,15 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
+ - (NSUInteger)sparseTexturesSupport { return 0; }
+ - (MTLReadWriteTextureTier)readWriteTextureSupport { return MTLReadWriteTextureTier2; }
+ - (MTLArgumentBuffersTier)argumentBuffersSupport {
+-    return nm_v2_device_is_gen8(self) ? MTLArgumentBuffersTier1 : MTLArgumentBuffersTier2;
++    // W4 (NMNATIVE R7 / A840CAP W4): ONE consistent truth on gen8. The device answers
++    // supportsArgumentBuffers=NO / Tier2=NO / maxArgumentBufferSamplerCount=0, so the
++    // tier must not claim Tier1 either. Tier1 lowering exists host-side (non-tier2
++    // argbuf field resolution in air_to_nir, real handles from the basic encoder
++    // setters) but has never been device-verified on A840 silicon; per the audit the
++    // YES flip waits for that device test. Until then: TierNone here, loud error on
++    // fake/null encode writes (see NMV2ArgumentEncoder). The AIR compile-flag pick
++    // above only tests ==Tier2, so gen8 shader compilation is unchanged.
++    return nm_v2_device_is_gen8(self) ? MTLArgumentBuffersTierNone : MTLArgumentBuffersTier2;
+ }
+ - (BOOL)areRasterOrderGroupsSupported { return NO; }
+ - (BOOL)areBarycentricCoordsSupported { return nm_v2_device_is_gen8(self) ? NO : YES; }
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 7407c91..4df5f70 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -426,11 +426,11 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
+     NMV2_CAP_CHECK(getBool("supportsCustomBorderColor") == (nmv2_border_expected() ? YES : NO));
+     NMV2_CAP_CHECK(!getBool("supportsSamplerAddressModeClampToHalfBorder"));
+ 
+-    NMV2_CAP_CHECK([dev queryTimestampFrequency] == 1000000000ULL);
++    NMV2_CAP_CHECK([dev queryTimestampFrequency] == 19200000ULL); // W1: 19.2 MHz GPU counter
+     NMV2_CAP_CHECK([dev maxArgumentBufferSamplerCount] == (gen8 ? 0u : 2048u));
+     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceReadOnlyTextureAlignmentBytes")) == 16);
+     NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("iosurfaceTextureAlignmentBytes")) == 16);
+-    NMV2_CAP_CHECK([dev argumentBuffersSupport] == (gen8 ? MTLArgumentBuffersTier1 : MTLArgumentBuffersTier2));
++    NMV2_CAP_CHECK([dev argumentBuffersSupport] == (gen8 ? MTLArgumentBuffersTierNone : MTLArgumentBuffersTier2)); // W4: consistent NO on gen8
+     NMV2_CAP_CHECK(getBool("supportsArgumentBuffersTier2") == (gen8 ? NO : YES));
+     const MTLSize sparseSz = [dev sparseTileSizeWithTextureType:MTLTextureType2D
+                                                     pixelFormat:MTLPixelFormatBGRA8Unorm
+-- 
+2.43.0
+

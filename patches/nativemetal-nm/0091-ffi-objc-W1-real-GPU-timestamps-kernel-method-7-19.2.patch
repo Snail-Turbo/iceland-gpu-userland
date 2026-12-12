@@ -1,0 +1,263 @@
+From 16a9f27603688306a50c08ae7cfaac0f6a586efa Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 05:21:00 +0200
+Subject: [PATCH 2/6] ffi/objc: W1 real GPU timestamps (kernel method 7, 19.2
+ MHz)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+sampleTimestamps:gpuTimestamp: reported the CPU clock (CLOCK_UPTIME_RAW ns) for BOTH outputs while queryTimestampFrequency claimed 1 GHz (NMNATIVE R1 / A840CAP W1). The GPU output now carries raw ticks from the kernel GetTimestamp method (method 7: GMU always-on counter, fixed 19.2 MHz XO — Turnip CP_ALWAYS_ON_COUNTER rate, tu_device.cc:1198,1314; kernel ao_hz measured at power-up). GMU vs CP counter phase is unknown: durations are exact within each domain, never mix domains (documented at both sites).
+
+New FFI: nm_v2_device_query_timestamp wrapping backend query_timestamp(), nm_v2_device_timestamp_frequency (hardware-constant 19200000), nm_v2_gpu_ticks_to_ns / nm_v2_cpu_ns_to_gpu_ticks helpers (split seconds/remainder so the CPU fallback cannot overflow u64 after ~16 min uptime).
+
+Fallback defined and tested: when the kernel counter is unavailable (NotReady/no device), the GPU output is the CPU clock scaled into 19.2 MHz tick units, so the reported frequency (now always 19200000) stays consistent with the values handed out. CPU output unchanged.
+
+Host proof: 2 new tests (conversions exact incl. 1-day overflow case + fallback pair; FFI query surfaces mock method-7 ticks +100/call, validates nulls). ffi suite 41 pass / 4 fail, failure set identical to pristine b48fdd0. .mm not compilable on this Linux host; macOS CI is the gate. PM4 streams untouched.
+---
+ .../NativeAdrenoMetalV2.mm                    |  26 ++-
+ objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h   |  13 ++
+ rust/native-metal-v2-ffi/src/lib.rs           | 150 ++++++++++++++++++
+ 3 files changed, 186 insertions(+), 3 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index f18025b..9625e93 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -31598,9 +31598,26 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
+     }
+ }
+ - (void)sampleTimestamps:(MTLTimestamp *)cpuTimestamp gpuTimestamp:(MTLTimestamp *)gpuTimestamp {
++    // W1 (NMNATIVE R1 / A840CAP W1): the CPU output stays CLOCK_UPTIME_RAW nanoseconds,
++    // but the GPU output is the raw kernel counter (method 7 GetTimestamp: GMU
++    // always-on ticks at the fixed 19.2 MHz XO rate, AGXAccelerator.cpp mGetTimestamp /
++    // hakios_iceland_gpu_agx_ticks; same rate as Turnip CP_ALWAYS_ON_COUNTER,
++    // tu_device.cc ALWAYS_ON_FREQUENCY 19200000). GMU ticks and CP-counter
++    // (WriteTimestamp) entries share the rate but have unknown phase offset, so
++    // durations are exact only within each domain. Fallback when the kernel counter
++    // is unavailable (NotReady / no device): scale the CPU clock into tick units so
++    // queryTimestampFrequency (always 19200000) stays consistent with the values.
+     const uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+     if (cpuTimestamp) *cpuTimestamp = (MTLTimestamp)ns;
+-    if (gpuTimestamp) *gpuTimestamp = (MTLTimestamp)ns;
++    if (gpuTimestamp) {
++        uint64_t ticks = 0;
++        NmV2Device *dev = nm_v2_dev_ptr(self, nullptr);
++        if (dev && nm_v2_device_query_timestamp(dev, &ticks) == NM_V2_OK) {
++            *gpuTimestamp = (MTLTimestamp)ticks;
++        } else {
++            *gpuTimestamp = (MTLTimestamp)nm_v2_cpu_ns_to_gpu_ticks(ns);
++        }
++    }
+ }
+ // CRITICAL non-zero linear/IOSurface alignment SPIs: SkyLight/QuartzCore/CoreImage divide by
+ // iosurfaceReadOnlyTextureAlignmentBytes (0 causes SIGFPE crash).
+@@ -37877,8 +37894,11 @@ static void nm_v2_fill_base_limits(id device);
+     NMV2DeviceState *st = nm_v2_state(self);
+     return nm_v2_a840_d24s8_enabled(st ? st->_devInfo.chip_id : 0u);
+ }
+-// sampleTimestamps:gpuTimestamp: reports nanoseconds.
+-- (uint64_t)queryTimestampFrequency { return 1000000000ULL; }
++// W1: sampleTimestamps:gpuTimestamp: reports raw 19.2 MHz GPU ticks (kernel method 7
++// GetTimestamp, GMU always-on counter; Turnip ALWAYS_ON_FREQUENCY 19200000). The CPU
++// fallback in sampleTimestamps: is scaled into the same tick units, so this frequency
++// is a hardware constant and never changes over a device's lifetime.
++- (uint64_t)queryTimestampFrequency { return NM_V2_GPU_TIMESTAMP_FREQUENCY_HZ; }
+ - (NSUInteger)maxArgumentBufferSamplerCount { return nm_v2_device_is_gen8(self) ? 0u : 2048u; }
+ // No FP-capability bits are claimed for any precision.
+ - (NSUInteger)singleFPConfig { return 0; }
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index 34c2a6d..41e80f5 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -91,6 +91,19 @@ int32_t nm_v2_device_create(uint32_t accelerator_port, NmV2Device **out_dev);
+ void nm_v2_device_destroy(NmV2Device *dev);
+ uint32_t nm_v2_device_copy_last_error(NmV2Device *dev, char *buf, uint32_t buf_len);
+ int32_t nm_v2_device_get_info(NmV2Device *dev, NmV2DeviceInfo *out_info);
++/* W1 (NMNATIVE R1 / A840CAP W1): kernel GPU timestamp. query_timestamp reads method 7
++ * (GetTimestamp: GMU always-on counter, raw ticks at the fixed 19.2 MHz XO rate) and
++ * returns NM_V2_ERR_BACKEND while the kernel reports NotReady (GPU/API down). The
++ * frequency is a hardware constant, so it never changes over a device's lifetime; the
++ * ObjC fallback (kernel unavailable) scales the CPU clock into the same tick units
++ * via nm_v2_cpu_ns_to_gpu_ticks, keeping the reported frequency consistent. GMU ticks
++ * and CP_ALWAYS_ON_COUNTER (WriteTimestamp) entries share the rate but not a known
++ * phase: never subtract across the two domains. */
++#define NM_V2_GPU_TIMESTAMP_FREQUENCY_HZ 19200000ULL
++int32_t nm_v2_device_query_timestamp(NmV2Device *dev, uint64_t *out_ticks);
++uint64_t nm_v2_device_timestamp_frequency(NmV2Device *dev);
++uint64_t nm_v2_gpu_ticks_to_ns(uint64_t ticks);
++uint64_t nm_v2_cpu_ns_to_gpu_ticks(uint64_t cpu_ns);
+ /* iceland NMF3 (NM_A840_BORDER): the gen8 TPL1 border-colour table (NM_V2_ERR_UNSUPPORTED when
+  * there is none: not gen8 or NM_A840_BORDER=0). Entries are 128 bytes: slots 0..5 builtin. */
+ int32_t nm_v2_device_border_table(NmV2Device *dev, NmV2ResourceInfo *out_res);
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 29db246..e1d308f 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -1328,6 +1328,102 @@ pub extern "C" fn nm_v2_device_get_info(
+     })
+ }
+ 
++/// W1 (NMNATIVE R1 / A840CAP W1): GPU timestamp counter rate in Hz.
++///
++/// The kernel's GetTimestamp (method 7, `AGXAccelerator.cpp` `mGetTimestamp`)
++/// returns GMU always-on-counter ticks (`hakios_iceland_gpu_agx_ticks`): a fixed
++/// 19.2 MHz XO counter (measured at kernel power-up into `ao_hz`,
++/// `hakios_iceland_gpu.c:1686-1692`, logged "19.2 MHz expected"). That is the
++/// same rate as Turnip's `CP_ALWAYS_ON_COUNTER` (`ALWAYS_ON_FREQUENCY 19200000`,
++/// `tu_device.cc:1198`; `timestampPeriod = 1e9/19200000`, `tu_device.cc:1314`),
++/// but the GMU and CP counters are different registers whose phase offset is
++/// unknown, so durations are exact only within one domain — never subtract a
++/// GMU tick reading from a WriteTimestamp (CP counter) entry, or vice versa.
++/// The kernel does not yet carry the rate in DeviceInfo (`reserved` is 0), so
++/// the rate is a documented constant here; a future kernel tick-rate field
++/// should replace it.
++pub const NM_V2_GPU_TIMESTAMP_FREQUENCY_HZ: u64 = 19_200_000;
++
++/// Convert GPU ticks (19.2 MHz) to nanoseconds. Splits seconds/remainder so no
++/// intermediate overflows for any realistic counter value; the seconds term
++/// saturates instead of wrapping for absurd inputs.
++#[must_use]
++pub fn gpu_ticks_to_ns(ticks: u64) -> u64 {
++    (ticks / NM_V2_GPU_TIMESTAMP_FREQUENCY_HZ)
++        .saturating_mul(1_000_000_000)
++        .saturating_add((ticks % NM_V2_GPU_TIMESTAMP_FREQUENCY_HZ) * 1_000_000_000 / NM_V2_GPU_TIMESTAMP_FREQUENCY_HZ)
++}
++
++/// Convert CPU nanoseconds to 19.2 MHz ticks. This is ONLY the W1 fallback
++/// scaling (kernel counter unavailable): it keeps `queryTimestampFrequency`
++/// honest and constant at 19.2 MHz while the underlying clock is the CPU's.
++/// Splits seconds/remainder because `cpu_ns * 19_200_000` would overflow u64
++/// after ~16 minutes of uptime.
++#[must_use]
++pub fn cpu_ns_to_gpu_ticks(cpu_ns: u64) -> u64 {
++    (cpu_ns / 1_000_000_000).saturating_mul(NM_V2_GPU_TIMESTAMP_FREQUENCY_HZ)
++        + (cpu_ns % 1_000_000_000) * NM_V2_GPU_TIMESTAMP_FREQUENCY_HZ / 1_000_000_000
++}
++
++/// The GPU output of one `sampleTimestamps:` pair: raw kernel ticks when the
++/// counter answered, otherwise the CPU clock scaled into tick units so the
++/// reported 19.2 MHz frequency stays consistent with the values.
++#[must_use]
++pub fn timestamp_gpu_out(cpu_ns: u64, gpu_ticks: Result<u64, i32>) -> u64 {
++    match gpu_ticks {
++        Ok(ticks) => ticks,
++        Err(_) => cpu_ns_to_gpu_ticks(cpu_ns),
++    }
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_gpu_ticks_to_ns(ticks: u64) -> u64 {
++    gpu_ticks_to_ns(ticks)
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_cpu_ns_to_gpu_ticks(cpu_ns: u64) -> u64 {
++    cpu_ns_to_gpu_ticks(cpu_ns)
++}
++
++/// W1: the fixed GPU timestamp frequency (Hz), independent of device state:
++/// the counter rate is a hardware constant (see `NM_V2_GPU_TIMESTAMP_FREQUENCY_HZ`),
++/// and the CPU-clock fallback in `timestamp_gpu_out` is scaled to the same
++/// rate, so the answer never changes over a device's lifetime.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_device_timestamp_frequency(_dev: *mut NmV2Device) -> u64 {
++    NM_V2_GPU_TIMESTAMP_FREQUENCY_HZ
++}
++
++/// W1: read the kernel GPU timestamp (method 7 GetTimestamp) into `out_ticks`.
++/// The kernel answers `kIOReturnNotReady` while the GPU/API is down (its
++/// `ticks() == 0` sentinel), which surfaces here as `NM_V2_ERR_BACKEND`; the
++/// caller then applies the documented CPU-clock fallback (`timestamp_gpu_out`).
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_device_query_timestamp(dev: *mut NmV2Device, out_ticks: *mut u64) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() || out_ticks.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let d = unsafe { &*dev };
++        let Ok(mut g) = d.inner.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        match g.backend.query_timestamp() {
++            Ok(ticks) => {
++                unsafe {
++                    *out_ticks = ticks;
++                }
++                NM_V2_OK
++            }
++            Err(e) => {
++                g.last_error = format!("query_timestamp (GetTimestamp) failed: {e:?}");
++                NM_V2_ERR_BACKEND
++            }
++        }
++    })
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_device_memory_stats(
+     dev: *mut NmV2Device,
+@@ -9894,6 +9990,60 @@ mod tests {
+         nm_v2_device_destroy(dev);
+     }
+ 
++    #[test]
++    fn w1_timestamp_conversions_are_exact_and_overflow_safe() {
++        // 19.2 MHz: 19_200_000 ticks == exactly one second.
++        assert_eq!(NM_V2_GPU_TIMESTAMP_FREQUENCY_HZ, 19_200_000);
++        assert_eq!(gpu_ticks_to_ns(0), 0);
++        assert_eq!(gpu_ticks_to_ns(19_200_000), 1_000_000_000);
++        assert_eq!(gpu_ticks_to_ns(192), 10_000);
++        assert_eq!(gpu_ticks_to_ns(1), 52); // floor(1e9 / 19_200_000)
++        assert_eq!(cpu_ns_to_gpu_ticks(0), 0);
++        assert_eq!(cpu_ns_to_gpu_ticks(1_000_000_000), 19_200_000);
++        assert_eq!(cpu_ns_to_gpu_ticks(10_000), 192);
++        // One day of uptime: the naive cpu_ns * 19_200_000 overflows u64
++        // (~16 minutes), the split conversion must stay exact.
++        assert_eq!(cpu_ns_to_gpu_ticks(86_400_000_000_000), 86_400 * 19_200_000);
++        assert_eq!(gpu_ticks_to_ns(86_400 * 19_200_000), 86_400_000_000_000);
++        // Fallback pair: kernel ticks pass through untouched; the error branch
++        // scales the CPU clock into tick units so the 19.2 MHz frequency the
++        // device reports stays consistent with the values it hands out.
++        assert_eq!(timestamp_gpu_out(999_000_000_000, Ok(12_345)), 12_345);
++        assert_eq!(timestamp_gpu_out(1_000_000_000, Err(NM_V2_ERR_BACKEND)), 19_200_000);
++        assert_eq!(timestamp_gpu_out(10_000, Err(NM_V2_ERR_BACKEND)), 192);
++        // The exported wrappers are the same functions.
++        assert_eq!(nm_v2_gpu_ticks_to_ns(19_200_000), 1_000_000_000);
++        assert_eq!(nm_v2_cpu_ns_to_gpu_ticks(10_000), 192);
++    }
++
++    #[test]
++    fn w1_device_query_timestamp_uses_kernel_counter_and_validates() {
++        let mut ticks = 0u64;
++        assert_eq!(
++            nm_v2_device_query_timestamp(core::ptr::null_mut(), &mut ticks),
++            NM_V2_ERR_INVALID_ARG
++        );
++        // The frequency is a hardware constant, answerable even for a null device.
++        assert_eq!(nm_v2_device_timestamp_frequency(core::ptr::null_mut()), 19_200_000);
++
++        let mut dev: *mut NmV2Device = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++        assert!(!dev.is_null());
++        assert_eq!(nm_v2_device_timestamp_frequency(dev), 19_200_000);
++        assert_eq!(nm_v2_device_query_timestamp(dev, core::ptr::null_mut()), NM_V2_ERR_INVALID_ARG);
++
++        // The host mock answers method 7 with a counter advancing 100 ticks per
++        // call; the FFI must surface those raw ticks (no ns rescaling).
++        assert_eq!(nm_v2_device_query_timestamp(dev, &mut ticks), NM_V2_OK);
++        let first = ticks;
++        assert_eq!(nm_v2_device_query_timestamp(dev, &mut ticks), NM_V2_OK);
++        assert_eq!(ticks, first + 100);
++        // NOTE: the mock transport has no method-7 failure injection, so the
++        // kernel-unavailable branch is covered at the pure-function level by
++        // timestamp_gpu_out(Err) above (w1_timestamp_conversions_are_exact_and_overflow_safe).
++        nm_v2_device_destroy(dev);
++    }
++
+     #[test]
+     fn ffi_batch_sample_perf_counters_validates_args_and_records_a_write() {
+         let mut dev: *mut NmV2Device = core::ptr::null_mut();
+-- 
+2.43.0
+

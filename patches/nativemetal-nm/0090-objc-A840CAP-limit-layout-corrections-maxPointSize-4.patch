@@ -1,0 +1,48 @@
+From 7821a726389c5945d5daf4ed5839502a58fd6dbd Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 04:56:21 +0200
+Subject: [PATCH 1/6] objc: A840CAP limit/layout corrections (maxPointSize 4092
+ gen8, BGRA10_XR layout NO)
+
+maxPointSize: gen8 (A830/A840 inherit a7xx_base) pointSizeRange[1]=4092 in Turnip (mesa tu_device.cc props limits, unconditional for non-A702); inherited 511 under-claims A840. A7XX keeps 511. No internal consumer of the getter exists (limits-struct fill copies only integer getters), so the change is answer-only; device point-size >511 draw still owed.
+
+BGRA10_XR block metrics: drop the 552/553 cases from nm_v2_texture_layout_block_metrics so the layout SPI answers NO like nm_v2_map_mtl_pixel_format (no Turnip fd6 format; creation already refuses). Previously the SPI sized an 8bpp layout for an uncreatable format.
+
+Host proof: cargo test -p native-metal-v2-ffi 39 pass / 4 fail, failure set identical to pristine b48fdd0 (bc1_to_bc7, stage_b_run9, test_phase3_layer6, test_r15). .mm not compilable on Linux host; macOS CI is the compile gate.
+---
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 5589525..f18025b 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -10314,9 +10314,10 @@ static inline BOOL nm_v2_texture_layout_block_metrics(MTLPixelFormat mtlFmt,
+         case MTLPixelFormatBGR10_XR:
+         case MTLPixelFormatBGR10_XR_sRGB:
+             bw = 1u; bh = 1u; bpp = 4u; break;
+-        case MTLPixelFormatBGRA10_XR:
+-        case MTLPixelFormatBGRA10_XR_sRGB:
+-            bw = 1u; bh = 1u; bpp = 8u; break;
++        // MTLPixelFormatBGRA10_XR{,_sRGB} (552/553) intentionally absent (A840CAP):
++        // no Turnip fd6 hardware format (64-bit 10-bit), so nm_v2_map_mtl_pixel_format
++        // returns NM_FMT_NONE and texture creation refuses them; the layout SPI must
++        // answer NO here too instead of sizing an 8bpp layout for an uncreatable format.
+ 
+         default: {
+             const uint16_t nmFmt = nm_v2_map_mtl_pixel_format((uint64_t)mtlFmt);
+@@ -31668,7 +31669,10 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
+ - (NSUInteger)maxTessellationFactor { return 0; }
+ - (NSUInteger)maxCustomSamplePositions { return 0; }
+ - (float)maxLineWidth { return 1.0f; }
+-- (float)maxPointSize { return 511.0f; }
++// A840CAP: gen8 (A830/A840 inherit a7xx_base) pointSizeRange is [1, 4092] in Turnip
++// (mesa tu_device.cc props->pointSizeRange[1] = 4092, unconditional for non-A702 chips);
++// the inherited 511 under-claims A840. A7XX keeps 511 (its path is not re-verified here).
++- (float)maxPointSize { return nm_v2_device_is_gen8(self) ? 4092.0f : 511.0f; }
+ - (NSUInteger)commandQueueLimit { return 64; }
+ - (NSUInteger)currentCommandQueueCount { return 1; }
+ - (NSInteger)defaultTextureWriteRoundingMode { return 0; }
+-- 
+2.43.0
+

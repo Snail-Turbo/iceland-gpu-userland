@@ -1,0 +1,242 @@
+From 208a0ad83bd9ae8d28cbc677df7d9421c82f5cac Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 05:22:58 +0200
+Subject: [PATCH 4/6] objc: W3 stage TILED_6_3 getBytes and loud staging
+ refusals
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+getBytes: on a TILED_6_3 texture returned instantly with the caller buffer untouched (NMNATIVE R3 / A840CAP W3), while replaceRegion: on the same layout staged through a GPU blit and worked. TILED_6_3 readback now takes that same <=256MiB Shared staging blit (level 0 / slice 0, non-compressed, never Depth32Float+Stencil8 — the existing UBWC branch generalised).
+
+Every staging-branch refusal in both getBytes: and replaceRegion: (UBWC shared-switch off, Private/Memoryless/purged, level>0, slice>0, depth!=1, D32FS8, compressed/unknown format, overflow, >256MiB staging cap, stage alloc / blit-encoder creation / blit failure, MSAA direct read, immutable-GPU-RO write) now logs loudly via nm_v2_oslog_err instead of silently leaving the buffer untouched. Empty regions (no bytes requested) stay quiet no-ops, as do the LINEAR direct-CPU paths (unchanged, out of audit scope).
+
+Host proof: .mm-only change, not compilable on this Linux host (macOS CI gate); PM4 streams untouched. Device test owed: depth (TILED_6_3) texture render + getBytes round-trip, and replaceRegion TILED_6_3 regression.
+---
+ .../NativeAdrenoMetalV2.mm                    | 141 +++++++++++++++---
+ 1 file changed, 120 insertions(+), 21 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index aaf31c3..1956fa5 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -13629,17 +13629,29 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+           bytesPerRow:(NSUInteger)bytesPerRow
+         bytesPerImage:(NSUInteger)bytesPerImage {
+     if (_isImmutableGpuRo || (_desc && _desc.sampleCount > 1)) {
++        // W3: writing an immutable-GPU-RO or MSAA texture is a client bug; log loudly
++        // instead of silently dropping the upload (empty regions stay quiet no-ops).
++        if (pixelBytes && region.size.width > 0 && region.size.height > 0 && region.size.depth > 0) {
++            nm_v2_oslog_err("replaceRegion: refused immutable=%d sampleCount=%lu (resolve first for MSAA)",
++                            _isImmutableGpuRo ? 1 : 0,
++                            _desc ? (unsigned long)_desc.sampleCount : 0UL);
++        }
+         return;
+     }
+     // NM-P3 item 3: UBWC 4.0 uploads stage through the GPU blit below, exactly like TILED_6_3
+     // (the block's own guards still refuse Private/Memoryless/purged/non-level-0 cases, so a
+     // Private UBWC texture keeps the old no-op). Switch off keeps the old early refusal and
+     // never falls into the direct-CPU memcpy path under a UBWC flag plane.
++    // W3 (NMNATIVE R3 / A840CAP W3): every staging-branch refusal below now logs loudly
++    // (Metal has no error channel here) instead of silently dropping the upload.
+     const BOOL sharedUbwc = nm_v2_a840_shared_ubwc_enabled(nm_v2_device_chip_id(_device));
+     if (_layout == NM_LAYOUT_UBWC_4 && !sharedUbwc) {
++        nm_v2_oslog_err("replaceRegion: UBWC4 staged upload refused (NM_A840_SHARED_UBWC off) level=%lu slice=%lu",
++                        (unsigned long)level, (unsigned long)slice);
+         return;
+     }
+     if (_layout == NM_LAYOUT_TILED_6_3 || _layout == NM_LAYOUT_UBWC_4) {
++        const BOOL isUbwc = (_layout == NM_LAYOUT_UBWC_4);
+         BOOL purged = NO;
+         NMV2_LOCK_RAW(_purgeLock) { purged = (_backingPurged || _res.token_id == 0); }
+         if (purged || !_desc || _desc.storageMode == MTLStorageModePrivate ||
+@@ -13649,25 +13661,60 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+             region.origin.x > _desc.width || region.size.width > _desc.width - region.origin.x ||
+             region.origin.y > _desc.height || region.size.height > _desc.height - region.origin.y ||
+             _nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
++            if (pixelBytes && region.size.width > 0 && region.size.height > 0 && region.size.depth > 0) {
++                nm_v2_oslog_err("replaceRegion: staged upload refused layout=%s level=%lu slice=%lu originZ=%lu depth=%lu storageMode=%ld purged=%d",
++                                isUbwc ? "UBWC4" : "TILED_6_3", (unsigned long)level, (unsigned long)slice,
++                                (unsigned long)region.origin.z, (unsigned long)region.size.depth,
++                                _desc ? (long)_desc.storageMode : -1L, purged ? 1 : 0);
++            }
+             return;
+         }
+         const uint16_t fmt = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
+         NMV2FormatBlockInfo tbi{};
+-        if (!nm_v2_get_format_block_info(fmt, &tbi) || tbi.isCompressed || tbi.bytesPerBlock == 0u) return;
+-        if ((uint64_t)region.size.width > (UINT64_MAX / (uint64_t)tbi.bytesPerBlock)) return;
++        if (!nm_v2_get_format_block_info(fmt, &tbi) || tbi.isCompressed || tbi.bytesPerBlock == 0u) {
++            nm_v2_oslog_err("replaceRegion: staged upload refused unsupported/compressed format fmt=%u layout=%s",
++                            (unsigned)fmt, isUbwc ? "UBWC4" : "TILED_6_3");
++            return;
++        }
++        if ((uint64_t)region.size.width > (UINT64_MAX / (uint64_t)tbi.bytesPerBlock)) {
++            nm_v2_oslog_err("replaceRegion: staged upload refused row overflow width=%lu fmt=%u",
++                            (unsigned long)region.size.width, (unsigned)fmt);
++            return;
++        }
+         const uint64_t rowBytes = (uint64_t)region.size.width * (uint64_t)tbi.bytesPerBlock;
+-        if (rowBytes == 0 || rowBytes > (uint64_t)NSUIntegerMax || rowBytes > UINT64_MAX - 63ULL) return;
+-        if (bytesPerRow != 0 && (uint64_t)bytesPerRow < rowBytes) return;
++        if (rowBytes == 0 || rowBytes > (uint64_t)NSUIntegerMax || rowBytes > UINT64_MAX - 63ULL) {
++            nm_v2_oslog_err("replaceRegion: staged upload refused rowBytes overflow fmt=%u", (unsigned)fmt);
++            return;
++        }
++        if (bytesPerRow != 0 && (uint64_t)bytesPerRow < rowBytes) {
++            nm_v2_oslog_err("replaceRegion: staged upload refused bytesPerRow=%lu < rowBytes=%llu",
++                            (unsigned long)bytesPerRow, (unsigned long long)rowBytes);
++            return;
++        }
+         const NSUInteger srcBpr = bytesPerRow ? bytesPerRow : (NSUInteger)rowBytes;
+         const uint64_t srcRowsMinus1 = (uint64_t)(region.size.height - 1u);
+-        if (srcRowsMinus1 > 0ULL && (uint64_t)srcBpr > (UINT64_MAX - rowBytes) / srcRowsMinus1) return;
++        if (srcRowsMinus1 > 0ULL && (uint64_t)srcBpr > (UINT64_MAX - rowBytes) / srcRowsMinus1) {
++            nm_v2_oslog_err("replaceRegion: staged upload refused source span overflow fmt=%u", (unsigned)fmt);
++            return;
++        }
+         const uint64_t srcSpanBytes = srcRowsMinus1 * (uint64_t)srcBpr + rowBytes;
+-        if (srcSpanBytes > (256ULL * 1024ULL * 1024ULL)) return;
++        if (srcSpanBytes > (256ULL * 1024ULL * 1024ULL)) {
++            nm_v2_oslog_err("replaceRegion: staged upload refused source span %llu exceeds 256MiB staging cap",
++                            (unsigned long long)srcSpanBytes);
++            return;
++        }
+         const uint64_t stageBpr = (rowBytes + 63ULL) & ~63ULL;
+-        if (stageBpr == 0 || (uint64_t)region.size.height > (UINT64_MAX / stageBpr)) return;
++        if (stageBpr == 0 || (uint64_t)region.size.height > (UINT64_MAX / stageBpr)) {
++            nm_v2_oslog_err("replaceRegion: staged upload refused stage row overflow fmt=%u", (unsigned)fmt);
++            return;
++        }
+         const uint64_t stageBytes = stageBpr * (uint64_t)region.size.height;
+         id<MTLDevice> devObj = _device;
+-        if (!devObj || stageBytes == 0 || stageBytes > (256ULL * 1024ULL * 1024ULL)) return;
++        if (!devObj || stageBytes == 0 || stageBytes > (256ULL * 1024ULL * 1024ULL)) {
++            nm_v2_oslog_err("replaceRegion: staged upload refused stageBytes=%llu (>256MiB staging cap or no device)",
++                            (unsigned long long)stageBytes);
++            return;
++        }
+         id<MTLBuffer> stage = [devObj newBufferWithLength:(NSUInteger)stageBytes options:MTLResourceStorageModeShared];
+         if (!stage || !stage.contents) {
+             nm_v2_oslog_err("replaceRegion tiled upload: staging buffer alloc failed bytes=%llu",
+@@ -13870,15 +13917,27 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+       fromRegion:(MTLRegion)region
+      mipmapLevel:(NSUInteger)level
+            slice:(NSUInteger)slice {
+-    if ((_desc && _desc.sampleCount > 1) || _layout == NM_LAYOUT_TILED_6_3) {
++    if ((_desc && _desc.sampleCount > 1)) {
++        // W3: an MSAA texture cannot be read back directly (resolve first). Refuse loudly
++        // instead of leaving the caller buffer untouched with no signal.
++        if (pixelBytes && region.size.width > 0 && region.size.height > 0 && region.size.depth > 0) {
++            nm_v2_oslog_err("getBytes: MSAA texture (sampleCount=%lu) cannot be read directly; resolve first",
++                            (unsigned long)_desc.sampleCount);
++        }
+         return;
+     }
+-    if (_layout == NM_LAYOUT_UBWC_4) {
++    if (_layout == NM_LAYOUT_UBWC_4 || _layout == NM_LAYOUT_TILED_6_3) {
+         // NM-P3 item 3 (PR #71 shape): UBWC readback stages through a synchronous blit into a
+         // <=256MiB Shared staging buffer (level 0 / slice 0 only, non-compressed, never
+-        // Depth32Float+Stencil8), so no CPU path ever memcpys a UBWC flag plane. Switch off
+-        // (or any guard) keeps the old silent refusal.
+-        if (!nm_v2_a840_shared_ubwc_enabled(nm_v2_device_chip_id(_device))) {
++        // Depth32Float+Stencil8), so no CPU path ever memcpys a UBWC flag plane.
++        // W3 (NMNATIVE R3 / A840CAP W3): TILED_6_3 readback now takes this same staging
++        // path (it previously returned instantly, buffer untouched), and every refusal
++        // below logs loudly — Metal has no error channel here, so the log is the signal.
++        // Switch off (UBWC only) refuses loudly too and never falls into a direct memcpy.
++        const BOOL isUbwc = (_layout == NM_LAYOUT_UBWC_4);
++        if (isUbwc && !nm_v2_a840_shared_ubwc_enabled(nm_v2_device_chip_id(_device))) {
++            nm_v2_oslog_err("getBytes: UBWC4 staged readback refused (NM_A840_SHARED_UBWC off) level=%lu slice=%lu",
++                            (unsigned long)level, (unsigned long)slice);
+             return;
+         }
+         BOOL purged = NO;
+@@ -13890,29 +13949,65 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+             region.origin.x > _desc.width || region.size.width > _desc.width - region.origin.x ||
+             region.origin.y > _desc.height || region.size.height > _desc.height - region.origin.y ||
+             _nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
++            if (pixelBytes && region.size.width > 0 && region.size.height > 0 && region.size.depth > 0) {
++                nm_v2_oslog_err("getBytes: staged readback refused layout=%s level=%lu slice=%lu originZ=%lu depth=%lu storageMode=%ld purged=%d",
++                                isUbwc ? "UBWC4" : "TILED_6_3", (unsigned long)level, (unsigned long)slice,
++                                (unsigned long)region.origin.z, (unsigned long)region.size.depth,
++                                _desc ? (long)_desc.storageMode : -1L, purged ? 1 : 0);
++            }
+             return;
+         }
+         const uint16_t fmt = _nmPixelFormat ? _nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)_desc.pixelFormat);
+         NMV2FormatBlockInfo tbi{};
+-        if (!nm_v2_get_format_block_info(fmt, &tbi) || tbi.isCompressed || tbi.bytesPerBlock == 0u) return;
+-        if ((uint64_t)region.size.width > (UINT64_MAX / (uint64_t)tbi.bytesPerBlock)) return;
++        if (!nm_v2_get_format_block_info(fmt, &tbi) || tbi.isCompressed || tbi.bytesPerBlock == 0u) {
++            nm_v2_oslog_err("getBytes: staged readback refused unsupported/compressed format fmt=%u layout=%s",
++                            (unsigned)fmt, isUbwc ? "UBWC4" : "TILED_6_3");
++            return;
++        }
++        if ((uint64_t)region.size.width > (UINT64_MAX / (uint64_t)tbi.bytesPerBlock)) {
++            nm_v2_oslog_err("getBytes: staged readback refused row overflow width=%lu fmt=%u",
++                            (unsigned long)region.size.width, (unsigned)fmt);
++            return;
++        }
+         const uint64_t rowBytes = (uint64_t)region.size.width * (uint64_t)tbi.bytesPerBlock;
+-        if (rowBytes == 0 || rowBytes > (uint64_t)NSUIntegerMax || rowBytes > UINT64_MAX - 63ULL) return;
+-        if (bytesPerRow != 0 && (uint64_t)bytesPerRow < rowBytes) return;
++        if (rowBytes == 0 || rowBytes > (uint64_t)NSUIntegerMax || rowBytes > UINT64_MAX - 63ULL) {
++            nm_v2_oslog_err("getBytes: staged readback refused rowBytes overflow fmt=%u", (unsigned)fmt);
++            return;
++        }
++        if (bytesPerRow != 0 && (uint64_t)bytesPerRow < rowBytes) {
++            nm_v2_oslog_err("getBytes: staged readback refused bytesPerRow=%lu < rowBytes=%llu",
++                            (unsigned long)bytesPerRow, (unsigned long long)rowBytes);
++            return;
++        }
+         const NSUInteger dstBpr = bytesPerRow ? bytesPerRow : (NSUInteger)rowBytes;
+         const uint64_t stageBpr = (rowBytes + 63ULL) & ~63ULL;
+-        if (stageBpr == 0 || (uint64_t)region.size.height > (UINT64_MAX / stageBpr)) return;
++        if (stageBpr == 0 || (uint64_t)region.size.height > (UINT64_MAX / stageBpr)) {
++            nm_v2_oslog_err("getBytes: staged readback refused stage row overflow fmt=%u", (unsigned)fmt);
++            return;
++        }
+         const uint64_t stageBytes = stageBpr * (uint64_t)region.size.height;
+         id<MTLDevice> devObj = _device;
+-        if (!devObj || stageBytes == 0 || stageBytes > (256ULL * 1024ULL * 1024ULL)) return;
++        if (!devObj || stageBytes == 0 || stageBytes > (256ULL * 1024ULL * 1024ULL)) {
++            nm_v2_oslog_err("getBytes: staged readback refused stageBytes=%llu (>256MiB staging cap or no device)",
++                            (unsigned long long)stageBytes);
++            return;
++        }
+         id<MTLBuffer> stage = [devObj newBufferWithLength:(NSUInteger)stageBytes options:MTLResourceStorageModeShared];
+-        if (!stage || !stage.contents) return;
++        if (!stage || !stage.contents) {
++            nm_v2_oslog_err("getBytes: staged readback staging buffer alloc failed bytes=%llu",
++                            (unsigned long long)stageBytes);
++            return;
++        }
+         NMV2DeviceState *st = nm_v2_state(devObj);
+         id<MTLCommandQueue> q = st ? [st _internalUploadQueueForDevice:devObj]
+                                    : [devObj newCommandQueueWithMaxCommandBufferCount:1];
+         id<MTLCommandBuffer> cb = q ? [q commandBuffer] : nil;
+         id<MTLBlitCommandEncoder> blit = cb ? [cb blitCommandEncoder] : nil;
+-        if (!q || !cb || !blit) return;
++        if (!q || !cb || !blit) {
++            nm_v2_oslog_err("getBytes: staged readback failed to create blit encoder (q=%d cb=%d blit=%d)",
++                            q != nil, cb != nil, blit != nil);
++            return;
++        }
+         [blit copyFromTexture:(id<MTLTexture>)self
+                   sourceSlice:0
+                   sourceLevel:0
+@@ -13932,6 +14027,10 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+             for (NSUInteger y = 0; y < region.size.height; ++y) {
+                 memcpy(dstBytes + y * dstBpr, srcBytes + y * stageBpr, (size_t)rowBytes);
+             }
++        } else {
++            nm_v2_oslog_err("getBytes: staged readback blit failed status=%lu err=%s",
++                            (unsigned long)cb.status,
++                            cb.error ? (cb.error.localizedDescription.UTF8String ?: "unknown") : "nil");
+         }
+         return;
+     }
+-- 
+2.43.0
+

@@ -1,0 +1,381 @@
+From 301d29583401e599abd1933f916c6337f1f295fe Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 05:22:20 +0200
+Subject: [PATCH 3/6] objc: W2 loud failure for count-indirect/ICB/mesh encoder
+ verbs
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Count-buffer indirect draws, ICB executeCommandsInBuffer: and mesh dispatches had no implementation, so the dynamic resolver installed a silent zero-stub: draws were dropped with no error and the command buffer completed successfully (NMNATIVE R2 / A840CAP W2). They now have explicit impls that fail loudly via _recordError (error log + command-buffer error, tessellation-patch pattern) on NMV2RenderCommandEncoder, replayed through NMV2DeferredRenderCommandEncoder (parallel encoding), and inline on NMV2ComputeCommandEncoder for ICB. Buffer-indirect draws keep their real native path (nm_v2_batch_draw_*_indirect untouched); supportsIndirectDrawAndDispatch stays YES for those.
+
+Count-indirect signatures follow the in-tree direct/indirect forms (primitive with/without baseInstance; indexed with instanceCount, with/without baseInstance — the audit four). ICB/mesh signatures are the public MTLRenderCommandEncoder/MTLComputeCommandEncoder selectors.
+
+Host proof: new nmv2_objc_runtime_test case test_w2_unsupported_encoder_verbs_fail_loudly asserts cb.error != nil for all four count forms, render+compute ICB (both forms), mesh threadgroups/indirect, and the deferred/parallel replay path. The ObjC runtime test is macOS-only (SKIP on this Linux host, verified by run_objc_tests.py platform check); .mm compile + test run are macOS CI-gated. Static check: explicit impls present in all three classes, native buffer-indirect FFI calls unchanged.
+---
+ .../NativeAdrenoMetalV2.mm                    | 179 ++++++++++++++++++
+ .../tests/nmv2_objc_runtime_test.mm           | 137 ++++++++++++++
+ 2 files changed, 316 insertions(+)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 9625e93..aaf31c3 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -28051,6 +28051,42 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+                      indirectOffset:indirectBufferOffset
+               threadsPerThreadgroup:threadsPerThreadgroup];
+ }
++// W2 (NMNATIVE R2 / A840CAP W2): ICB execution was a silent zero-stub; fail loudly
++// like the render-side verbs (error log + command-buffer error) instead of dropping
++// the dispatch with a "successful" completion.
++- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
++                      withRange:(NSRange)executionRange {
++    (void)indirectCommandBuffer; (void)executionRange;
++    nm_v2_oslog_err("compute encoder err=%d msg=%s", NM_V2_ERR_UNSUPPORTED,
++                    "ICB execution (executeCommandsInBuffer:withRange:) is unsupported");
++    nm_v2_diag_logf("compute encoder err=%d msg=%s", NM_V2_ERR_UNSUPPORTED,
++                    "ICB execution (executeCommandsInBuffer:withRange:) is unsupported");
++    if (_cmdBuf) {
++        NMV2_LOCK(_cmdBuf) {
++            if (!_cmdBuf->_error) {
++                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
++                                                @"ICB execution (executeCommandsInBuffer:withRange:) is unsupported");
++            }
++        }
++    }
++}
++- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
++                   indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer
++         indirectBufferOffset:(NSUInteger)indirectBufferOffset {
++    (void)indirectCommandBuffer; (void)indirectRangeBuffer; (void)indirectBufferOffset;
++    nm_v2_oslog_err("compute encoder err=%d msg=%s", NM_V2_ERR_UNSUPPORTED,
++                    "ICB execution (executeCommandsInBuffer:indirectBuffer:) is unsupported");
++    nm_v2_diag_logf("compute encoder err=%d msg=%s", NM_V2_ERR_UNSUPPORTED,
++                    "ICB execution (executeCommandsInBuffer:indirectBuffer:) is unsupported");
++    if (_cmdBuf) {
++        NMV2_LOCK(_cmdBuf) {
++            if (!_cmdBuf->_error) {
++                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
++                                                @"ICB execution (executeCommandsInBuffer:indirectBuffer:) is unsupported");
++            }
++        }
++    }
++}
+ - (void)updateFence:(id<MTLFence>)fence {
+     if (![fence isKindOfClass:[NMV2Fence class]] || !_cmdBuf || !_cmdBuf->_batch) return;
+     [_cmdBuf->_retainedObjects addObject:fence];
+@@ -30802,6 +30838,104 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+     (void)threadsPerTile;
+     [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"tile shaders (dispatchThreadsPerTile) are unsupported"];
+ }
++// W2 (NMNATIVE R2 / A840CAP W2): count-buffer indirect draws, ICB execution and mesh
++// dispatches previously fell through the dynamic resolver to a silent zero-stub (draw
++// dropped, command buffer completed "successfully"). They now fail loudly like the
++// tessellation patches above: _recordError logs and faults the command buffer. Plain
++// buffer-indirect draws above stay real native GPU work; supportsIndirectDrawAndDispatch
++// remains YES for those.
++- (void)drawPrimitives:(MTLPrimitiveType)primitiveType
++           vertexStart:(NSUInteger)vertexStart
++           vertexCount:(NSUInteger)vertexCount
++         instanceCount:(NSUInteger)instanceCount
++        indirectBuffer:(id<MTLBuffer>)indirectBuffer
++  indirectBufferOffset:(NSUInteger)indirectBufferOffset
++           countBuffer:(id<MTLBuffer>)countBuffer
++     countBufferOffset:(NSUInteger)countBufferOffset {
++    (void)primitiveType; (void)vertexStart; (void)vertexCount; (void)instanceCount;
++    (void)indirectBuffer; (void)indirectBufferOffset; (void)countBuffer; (void)countBufferOffset;
++    [self _recordError:NM_V2_ERR_UNSUPPORTED
++               message:@"count-buffer indirect draws (drawPrimitives:...countBuffer:) are unsupported"];
++}
++- (void)drawPrimitives:(MTLPrimitiveType)primitiveType
++           vertexStart:(NSUInteger)vertexStart
++           vertexCount:(NSUInteger)vertexCount
++         instanceCount:(NSUInteger)instanceCount
++          baseInstance:(NSUInteger)baseInstance
++        indirectBuffer:(id<MTLBuffer>)indirectBuffer
++  indirectBufferOffset:(NSUInteger)indirectBufferOffset
++           countBuffer:(id<MTLBuffer>)countBuffer
++     countBufferOffset:(NSUInteger)countBufferOffset {
++    (void)primitiveType; (void)vertexStart; (void)vertexCount; (void)instanceCount; (void)baseInstance;
++    (void)indirectBuffer; (void)indirectBufferOffset; (void)countBuffer; (void)countBufferOffset;
++    [self _recordError:NM_V2_ERR_UNSUPPORTED
++               message:@"count-buffer indirect draws (drawPrimitives:...countBuffer:) are unsupported"];
++}
++- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
++                    indexType:(MTLIndexType)indexType
++                  indexBuffer:(id<MTLBuffer>)indexBuffer
++            indexBufferOffset:(NSUInteger)indexBufferOffset
++                instanceCount:(NSUInteger)instanceCount
++               indirectBuffer:(id<MTLBuffer>)indirectBuffer
++         indirectBufferOffset:(NSUInteger)indirectBufferOffset
++                  countBuffer:(id<MTLBuffer>)countBuffer
++            countBufferOffset:(NSUInteger)countBufferOffset {
++    (void)primitiveType; (void)indexType; (void)indexBuffer; (void)indexBufferOffset;
++    (void)instanceCount; (void)indirectBuffer; (void)indirectBufferOffset;
++    (void)countBuffer; (void)countBufferOffset;
++    [self _recordError:NM_V2_ERR_UNSUPPORTED
++               message:@"count-buffer indirect draws (drawIndexedPrimitives:...countBuffer:) are unsupported"];
++}
++- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
++                    indexType:(MTLIndexType)indexType
++                  indexBuffer:(id<MTLBuffer>)indexBuffer
++            indexBufferOffset:(NSUInteger)indexBufferOffset
++                instanceCount:(NSUInteger)instanceCount
++                 baseInstance:(NSUInteger)baseInstance
++               indirectBuffer:(id<MTLBuffer>)indirectBuffer
++         indirectBufferOffset:(NSUInteger)indirectBufferOffset
++                  countBuffer:(id<MTLBuffer>)countBuffer
++            countBufferOffset:(NSUInteger)countBufferOffset {
++    (void)primitiveType; (void)indexType; (void)indexBuffer; (void)indexBufferOffset;
++    (void)instanceCount; (void)baseInstance; (void)indirectBuffer; (void)indirectBufferOffset;
++    (void)countBuffer; (void)countBufferOffset;
++    [self _recordError:NM_V2_ERR_UNSUPPORTED
++               message:@"count-buffer indirect draws (drawIndexedPrimitives:...countBuffer:) are unsupported"];
++}
++- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
++                      withRange:(NSRange)executionRange {
++    (void)indirectCommandBuffer; (void)executionRange;
++    [self _recordError:NM_V2_ERR_UNSUPPORTED
++               message:@"ICB execution (executeCommandsInBuffer:withRange:) is unsupported"];
++}
++- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer
++                   indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer
++         indirectBufferOffset:(NSUInteger)indirectBufferOffset {
++    (void)indirectCommandBuffer; (void)indirectRangeBuffer; (void)indirectBufferOffset;
++    [self _recordError:NM_V2_ERR_UNSUPPORTED
++               message:@"ICB execution (executeCommandsInBuffer:indirectBuffer:) is unsupported"];
++}
++- (void)drawMeshThreadgroups:(MTLSize)threadgroupsPerGrid
++  threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
++  threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
++    (void)threadgroupsPerGrid; (void)threadsPerObjectThreadgroup; (void)threadsPerMeshThreadgroup;
++    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"mesh shaders (drawMeshThreadgroups) are unsupported"];
++}
++- (void)drawMeshThreads:(MTLSize)threadsPerGrid
++  threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
++  threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
++    (void)threadsPerGrid; (void)threadsPerObjectThreadgroup; (void)threadsPerMeshThreadgroup;
++    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"mesh shaders (drawMeshThreads) are unsupported"];
++}
++- (void)drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer
++                          indirectBufferOffset:(NSUInteger)indirectBufferOffset
++                   threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup
++                     threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
++    (void)indirectBuffer; (void)indirectBufferOffset;
++    (void)threadsPerObjectThreadgroup; (void)threadsPerMeshThreadgroup;
++    [self _recordError:NM_V2_ERR_UNSUPPORTED
++               message:@"mesh shaders (drawMeshThreadgroupsWithIndirectBuffer) are unsupported"];
++}
+ - (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
+ - (void)setColorResolveTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level atIndex:(NSUInteger)index {
+     (void)slice; (void)depthPlane; (void)level; (void)index;
+@@ -31225,6 +31359,51 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+         [e drawIndexedPrimitives:primitiveType indexType:indexType indexBuffer:indexBuffer indexBufferOffset:indexBufferOffset indirectBuffer:indirectBuffer indirectBufferOffset:indirectBufferOffset];
+     }];
+ }
++// W2: replay the loud-fail verbs onto the real encoder so parallel encoding faults the
++// command buffer exactly like direct encoding (see NMV2RenderCommandEncoder).
++- (void)drawPrimitives:(MTLPrimitiveType)primitiveType vertexStart:(NSUInteger)vertexStart vertexCount:(NSUInteger)vertexCount instanceCount:(NSUInteger)instanceCount indirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset countBuffer:(id<MTLBuffer>)countBuffer countBufferOffset:(NSUInteger)countBufferOffset {
++    [self _push:^(NMV2RenderCommandEncoder *e) {
++        [e drawPrimitives:primitiveType vertexStart:vertexStart vertexCount:vertexCount instanceCount:instanceCount indirectBuffer:indirectBuffer indirectBufferOffset:indirectBufferOffset countBuffer:countBuffer countBufferOffset:countBufferOffset];
++    }];
++}
++- (void)drawPrimitives:(MTLPrimitiveType)primitiveType vertexStart:(NSUInteger)vertexStart vertexCount:(NSUInteger)vertexCount instanceCount:(NSUInteger)instanceCount baseInstance:(NSUInteger)baseInstance indirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset countBuffer:(id<MTLBuffer>)countBuffer countBufferOffset:(NSUInteger)countBufferOffset {
++    [self _push:^(NMV2RenderCommandEncoder *e) {
++        [e drawPrimitives:primitiveType vertexStart:vertexStart vertexCount:vertexCount instanceCount:instanceCount baseInstance:baseInstance indirectBuffer:indirectBuffer indirectBufferOffset:indirectBufferOffset countBuffer:countBuffer countBufferOffset:countBufferOffset];
++    }];
++}
++- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer indexBufferOffset:(NSUInteger)indexBufferOffset instanceCount:(NSUInteger)instanceCount indirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset countBuffer:(id<MTLBuffer>)countBuffer countBufferOffset:(NSUInteger)countBufferOffset {
++    [self _push:^(NMV2RenderCommandEncoder *e) {
++        [e drawIndexedPrimitives:primitiveType indexType:indexType indexBuffer:indexBuffer indexBufferOffset:indexBufferOffset instanceCount:instanceCount indirectBuffer:indirectBuffer indirectBufferOffset:indirectBufferOffset countBuffer:countBuffer countBufferOffset:countBufferOffset];
++    }];
++}
++- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer indexBufferOffset:(NSUInteger)indexBufferOffset instanceCount:(NSUInteger)instanceCount baseInstance:(NSUInteger)baseInstance indirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset countBuffer:(id<MTLBuffer>)countBuffer countBufferOffset:(NSUInteger)countBufferOffset {
++    [self _push:^(NMV2RenderCommandEncoder *e) {
++        [e drawIndexedPrimitives:primitiveType indexType:indexType indexBuffer:indexBuffer indexBufferOffset:indexBufferOffset instanceCount:instanceCount baseInstance:baseInstance indirectBuffer:indirectBuffer indirectBufferOffset:indirectBufferOffset countBuffer:countBuffer countBufferOffset:countBufferOffset];
++    }];
++}
++- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer withRange:(NSRange)executionRange {
++    [self _push:^(NMV2RenderCommandEncoder *e) { [e executeCommandsInBuffer:indirectCommandBuffer withRange:executionRange]; }];
++}
++- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)indirectCommandBuffer indirectBuffer:(id<MTLBuffer>)indirectRangeBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset {
++    [self _push:^(NMV2RenderCommandEncoder *e) {
++        [e executeCommandsInBuffer:indirectCommandBuffer indirectBuffer:indirectRangeBuffer indirectBufferOffset:indirectBufferOffset];
++    }];
++}
++- (void)drawMeshThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
++    [self _push:^(NMV2RenderCommandEncoder *e) {
++        [e drawMeshThreadgroups:threadgroupsPerGrid threadsPerObjectThreadgroup:threadsPerObjectThreadgroup threadsPerMeshThreadgroup:threadsPerMeshThreadgroup];
++    }];
++}
++- (void)drawMeshThreads:(MTLSize)threadsPerGrid threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
++    [self _push:^(NMV2RenderCommandEncoder *e) {
++        [e drawMeshThreads:threadsPerGrid threadsPerObjectThreadgroup:threadsPerObjectThreadgroup threadsPerMeshThreadgroup:threadsPerMeshThreadgroup];
++    }];
++}
++- (void)drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset threadsPerObjectThreadgroup:(MTLSize)threadsPerObjectThreadgroup threadsPerMeshThreadgroup:(MTLSize)threadsPerMeshThreadgroup {
++    [self _push:^(NMV2RenderCommandEncoder *e) {
++        [e drawMeshThreadgroupsWithIndirectBuffer:indirectBuffer indirectBufferOffset:indirectBufferOffset threadsPerObjectThreadgroup:threadsPerObjectThreadgroup threadsPerMeshThreadgroup:threadsPerMeshThreadgroup];
++    }];
++}
+ - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages {
+     [self _push:^(NMV2RenderCommandEncoder *e) { [e useResource:resource usage:usage stages:stages]; }];
+ }
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index fff1a4c..7407c91 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -3950,6 +3950,142 @@ static void test_depth_stencil_buffer_texture_copies(id<MTLDevice> dev) {
+     printf("PASS: depth/stencil buffer-texture copies green\n");
+ }
+ 
++// W2 (NMNATIVE R2 / A840CAP W2): encoder verbs with no implementation — count-buffer
++// indirect draws, ICB execution, mesh dispatches — must fail LOUDLY (command-buffer
++// error), not silently zero-stub. Verbs are sent through their IMPs so the test does
++// not depend on which SDK generation declared the newer count-buffer selectors.
++static void test_w2_unsupported_encoder_verbs_fail_loudly(id<MTLDevice> dev) {
++    id<MTLCommandQueue> q = [dev newCommandQueue];
++    assert(q != nil);
++    id<MTLTexture> rt = make_private_rgba8_64(dev);
++    id<MTLBuffer> indBuf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
++    id<MTLBuffer> cntBuf = [dev newBufferWithLength:64 options:MTLResourceStorageModeShared];
++    id<MTLBuffer> idxBuf = [dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
++    assert(indBuf != nil && cntBuf != nil && idxBuf != nil);
++
++    auto passDesc = [&]() {
++        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++        rp.colorAttachments[0].texture = rt;
++        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
++        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++        return rp;
++    };
++    auto impFor = [](id target, const char *selName) -> IMP {
++        Method m = class_getInstanceMethod(object_getClass(target), sel_registerName(selName));
++        assert(m != nullptr);
++        return method_getImplementation(m);
++    };
++
++    // 1. Count-buffer indirect draws (all four forms) fault the command buffer.
++    {
++        SEL sel = sel_registerName("drawPrimitives:vertexStart:vertexCount:instanceCount:indirectBuffer:indirectBufferOffset:countBuffer:countBufferOffset:");
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:passDesc()];
++        assert(enc != nil);
++        ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger, id, NSUInteger, id, NSUInteger))impFor(enc, sel_getName(sel)))(
++            enc, sel, MTLPrimitiveTypeTriangle, 0, 3, 1, indBuf, 0, cntBuf, 0);
++        [enc endEncoding];
++        assert(cb.error != nil);
++    }
++    {
++        SEL sel = sel_registerName("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:indirectBuffer:indirectBufferOffset:countBuffer:countBufferOffset:");
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:passDesc()];
++        assert(enc != nil);
++        ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger, NSUInteger, id, NSUInteger, id, NSUInteger))impFor(enc, sel_getName(sel)))(
++            enc, sel, MTLPrimitiveTypeTriangle, 0, 3, 1, 0, indBuf, 0, cntBuf, 0);
++        [enc endEncoding];
++        assert(cb.error != nil);
++    }
++    {
++        SEL sel = sel_registerName("drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:instanceCount:indirectBuffer:indirectBufferOffset:countBuffer:countBufferOffset:");
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:passDesc()];
++        assert(enc != nil);
++        ((void (*)(id, SEL, MTLPrimitiveType, MTLIndexType, id, NSUInteger, NSUInteger, id, NSUInteger, id, NSUInteger))impFor(enc, sel_getName(sel)))(
++            enc, sel, MTLPrimitiveTypeTriangle, MTLIndexTypeUInt16, idxBuf, 0, 1, indBuf, 0, cntBuf, 0);
++        [enc endEncoding];
++        assert(cb.error != nil);
++    }
++    {
++        SEL sel = sel_registerName("drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:instanceCount:baseInstance:indirectBuffer:indirectBufferOffset:countBuffer:countBufferOffset:");
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:passDesc()];
++        assert(enc != nil);
++        ((void (*)(id, SEL, MTLPrimitiveType, MTLIndexType, id, NSUInteger, NSUInteger, NSUInteger, id, NSUInteger, id, NSUInteger))impFor(enc, sel_getName(sel)))(
++            enc, sel, MTLPrimitiveTypeTriangle, MTLIndexTypeUInt16, idxBuf, 0, 1, 0, indBuf, 0, cntBuf, 0);
++        [enc endEncoding];
++        assert(cb.error != nil);
++    }
++
++    // 2. ICB execution faults on both render and compute encoders.
++    {
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:passDesc()];
++        assert(enc != nil);
++        SEL sel = sel_registerName("executeCommandsInBuffer:withRange:");
++        ((void (*)(id, SEL, id, NSRange))impFor(enc, sel_getName(sel)))(enc, sel, nil, NSMakeRange(0, 1));
++        [enc endEncoding];
++        assert(cb.error != nil);
++    }
++    {
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
++        assert(enc != nil);
++        SEL sel = sel_registerName("executeCommandsInBuffer:withRange:");
++        ((void (*)(id, SEL, id, NSRange))impFor(enc, sel_getName(sel)))(enc, sel, nil, NSMakeRange(0, 1));
++        [enc endEncoding];
++        assert(cb.error != nil);
++    }
++    {
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
++        assert(enc != nil);
++        SEL sel = sel_registerName("executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:");
++        ((void (*)(id, SEL, id, id, NSUInteger))impFor(enc, sel_getName(sel)))(enc, sel, nil, indBuf, 0);
++        [enc endEncoding];
++        assert(cb.error != nil);
++    }
++
++    // 3. Mesh dispatches fault instead of silently drawing nothing.
++    {
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:passDesc()];
++        assert(enc != nil);
++        SEL sel = sel_registerName("drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:");
++        ((void (*)(id, SEL, MTLSize, MTLSize, MTLSize))impFor(enc, sel_getName(sel)))(
++            enc, sel, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
++        [enc endEncoding];
++        assert(cb.error != nil);
++    }
++    {
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:passDesc()];
++        assert(enc != nil);
++        SEL sel = sel_registerName("drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:");
++        ((void (*)(id, SEL, id, NSUInteger, MTLSize, MTLSize))impFor(enc, sel_getName(sel)))(
++            enc, sel, indBuf, 0, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
++        [enc endEncoding];
++        assert(cb.error != nil);
++    }
++
++    // 4. The deferred (parallel) encoder replays onto the real encoder and faults too.
++    {
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        id<MTLParallelRenderCommandEncoder> par = [cb parallelRenderCommandEncoderWithDescriptor:passDesc()];
++        assert(par != nil);
++        id<MTLRenderCommandEncoder> sub = [par renderCommandEncoderWithDescriptor:passDesc()];
++        assert(sub != nil);
++        SEL sel = sel_registerName("drawPrimitives:vertexStart:vertexCount:instanceCount:indirectBuffer:indirectBufferOffset:countBuffer:countBufferOffset:");
++        ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger, id, NSUInteger, id, NSUInteger))impFor(sub, sel_getName(sel)))(
++            sub, sel, MTLPrimitiveTypeTriangle, 0, 3, 1, indBuf, 0, cntBuf, 0);
++        [sub endEncoding];
++        [par endEncoding];
++        assert(cb.error != nil);
++    }
++    printf("PASS: W2 unsupported encoder verbs fail loudly (count-indirect/ICB/mesh)\n");
++}
++
+ static void test_argument_encoder_tier2_encoding(id<MTLDevice> dev) {
+     MTLArgumentDescriptor *dBuf = [MTLArgumentDescriptor argumentDescriptor];
+     dBuf.dataType = MTLDataTypePointer;
+@@ -5252,6 +5388,7 @@ int main() {
+         NMV2_RUN_TEST(test_r9_air_compiler_idle_teardown);
+ #endif
+         NMV2_RUN_TEST(test_depth_stencil_buffer_texture_copies, dev);
++        NMV2_RUN_TEST(test_w2_unsupported_encoder_verbs_fail_loudly, dev);
+         NMV2_RUN_TEST(test_argument_encoder_tier2_encoding, dev);
+         NMV2_RUN_TEST(test_r11_gl_drawable_vendor_and_spi_surface, dev);
+         NMV2_RUN_TEST(test_r11b_mtlb_wrap_reflection_and_glir_path, dev);
+-- 
+2.43.0
+

@@ -1,0 +1,99 @@
+From 6d8e0ce1ee553da579ab94d8dacd9f61b620940d Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 05:24:33 +0200
+Subject: [PATCH 6/6] ffi/objc: W5 gpuCoreCount from chip profile num_ccu (A840
+ = 6)
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+gpu_core_count was hardcoded 8 in the FFI for every chip (NMNATIVE R5 / A840CAP W5). Kern-en12 DeviceInfo has no core-count field (mGetDeviceInfo bzeros the struct, reserved stays 0; verified in AGXAccelerator.cpp), and a kernel field is out of this lane scope (follow-up: carry num_ccu/tick rate in reserved), so the FFI now derives the count from lookup_chip_profile(chip).num_ccu: A840 = 6 CCU (freedreno_devices.py A840 entry), A830 = 6, A740 = 4; unknown chips keep 8. The .mm getter fallback (no state / unknown) stays 8. Apple core semantics for Adreno remain heuristic CCU mapping — documented at the site.
+
+Host proof: updated A740 pin 8 -> 4 and nm0c_live_route test now asserts per-mock counts (a840/0x44050a31 -> 6, a740/default -> 4). ffi suite 41 pass / 4 fail, failure set identical to pristine b48fdd0. .mm change is comment-only (CI-gated compile).
+---
+ .../NativeAdrenoMetalV2.mm                    |  2 ++
+ rust/native-metal-v2-ffi/src/lib.rs           | 30 +++++++++++++------
+ 2 files changed, 23 insertions(+), 9 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 2387f4e..8a96c2e 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -32216,6 +32216,8 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
+ 
+ - (NSUInteger)gpuCoreCount {
+     NMV2DeviceState *st = nm_v2_state(self);
++    // W5: the FFI fills gpu_core_count from the chip profile's num_ccu (A840 = 6);
++    // the 8 fallback only covers a missing device state / unknown chip.
+     return (st && st->_devInfo.gpu_core_count) ? st->_devInfo.gpu_core_count : 8;
+ }
+ - (uint64_t)recommendedMaxWorkingSetSize {
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index e1d308f..4544f3a 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -1310,13 +1310,22 @@ pub extern "C" fn nm_v2_device_get_info(
+         let params = g.backend.params();
+         let chip_id = if di.chip_id != 0 { di.chip_id } else { ADRENO740_CHIP_ID };
+         // A kernel that leaves GMEM size 0 gets the chip profile's (A750 has no profile: A740 value).
+-        let profile_gmem = backend_xnu_adreno::chip::lookup_chip_profile(chip_id)
+-            .map_or(ADRENO740_GMEM_BYTES, |p| p.gmem_bytes);
++        let profile = backend_xnu_adreno::chip::lookup_chip_profile(chip_id);
++        let profile_gmem = profile.map_or(ADRENO740_GMEM_BYTES, |p| p.gmem_bytes);
++        // W5 (NMNATIVE R5 / A840CAP W5): gpuCoreCount was a hardcoded 8 for every chip.
++        // The kernel DeviceInfo has no core-count field (kern-en12 mGetDeviceInfo bzeros
++        // the struct; `reserved` stays 0 — a kernel field there is a follow-up outside
++        // this lane), so the chip profile's num_ccu is the source: A840 = 6 CCU
++        // (freedreno_devices.py A840 entry, mirrored in ADRENO840_NUM_CCU), A830 = 6,
++        // A740 = 4. Unknown chips keep the historical 8. Apple's "core" semantics for
++        // Adreno remain heuristic (CCU is the closest hardware partition); clients use
++        // this only for heuristics.
++        let gpu_core_count = profile.map_or(8, |p| p.num_ccu);
+         unsafe {
+             *out_info = NmV2DeviceInfo {
+                 chip_id,
+                 gmem_bytes: if di.gmem_bytes != 0 { di.gmem_bytes } else { profile_gmem },
+-                gpu_core_count: 8,
++                gpu_core_count,
+                 owned_coherent: u32::from(g.backend.owned_is_coherent()),
+                 va_start: di.va_start,
+                 va_size: di.va_size,
+@@ -10273,11 +10282,11 @@ mod tests {
+         // batch_commit_impl / compile_pso_draw_state pick the emitter from the chip the device was opened
+         // with (GetDeviceInfo): the A840 kernel answer -> A8XX instance, the default (A740) -> A7XX.
+         use backend_xnu_adreno::transport::MockXnuTransport;
+-        for (mock, chip, route) in [
+-            (Some("a840"), 0x4405_0A31u32, Pm4Route::A8xx),
+-            (Some("0x44050a31"), 0x4405_0A31u32, Pm4Route::A8xx),
+-            (None, ADRENO740_CHIP_ID, Pm4Route::A7xx),
+-            (Some("a740"), ADRENO740_CHIP_ID, Pm4Route::A7xx),
++        for (mock, chip, route, cores) in [
++            (Some("a840"), 0x4405_0A31u32, Pm4Route::A8xx, 6u32),
++            (Some("0x44050a31"), 0x4405_0A31u32, Pm4Route::A8xx, 6u32),
++            (None, ADRENO740_CHIP_ID, Pm4Route::A7xx, 4u32),
++            (Some("a740"), ADRENO740_CHIP_ID, Pm4Route::A7xx, 4u32),
+         ] {
+             let backend = XnuAdrenoBackend::new(MockXnuTransport::for_mock_device(mock), 1).expect("mock opens");
+             let dev = device_create_with_backend(backend);
+@@ -10286,6 +10295,8 @@ mod tests {
+             let mut info = NmV2DeviceInfo::default();
+             assert_eq!(nm_v2_device_get_info(dev, &mut info), NM_V2_OK);
+             assert_eq!(info.chip_id, chip, "{mock:?}");
++            // W5: gpuCoreCount follows the chip profile's num_ccu (A840/A830 = 6, A740 = 4).
++            assert_eq!(info.gpu_core_count, cores, "{mock:?}");
+             assert_eq!(pm4_route_for_chip(d.chip_id), route, "{mock:?}");
+             // Of the gen8 chips only the A840 plans with UBWC and carries LRZ in its live config, in a
+             // scratch whose slots hold a depth target the size of its panel.
+@@ -10475,7 +10486,8 @@ mod tests {
+         let mut info = NmV2DeviceInfo::default();
+         assert_eq!(nm_v2_device_get_info(dev, &mut info), NM_V2_OK);
+         assert_eq!(info.chip_id, ADRENO740_CHIP_ID);
+-        assert_eq!(info.gpu_core_count, 8);
++        // W5: A740 profile num_ccu = 4 (was the hardcoded 8).
++        assert_eq!(info.gpu_core_count, 4);
+ 
+         let mut buf = NmV2ResourceInfo::default();
+         assert_eq!(
+-- 
+2.43.0
+
