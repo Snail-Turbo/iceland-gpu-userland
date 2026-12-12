@@ -1,0 +1,26 @@
+From d95ca69c2d95b898ea07690b2786a14774dc31bd Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 06:06:29 +0200
+Subject: [PATCH] objc test: W2 deferred case uses renderCommandEncoder
+ (no-descriptor; CI 48927908294 fix)
+
+---
+ objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 4760d52..72168a7 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -4074,7 +4074,7 @@ static void test_w2_unsupported_encoder_verbs_fail_loudly(id<MTLDevice> dev) {
+         id<MTLCommandBuffer> cb = [q commandBuffer];
+         id<MTLParallelRenderCommandEncoder> par = [cb parallelRenderCommandEncoderWithDescriptor:passDesc()];
+         assert(par != nil);
+-        id<MTLRenderCommandEncoder> sub = [par renderCommandEncoderWithDescriptor:passDesc()];
++        id<MTLRenderCommandEncoder> sub = [par renderCommandEncoder]; // production parallel encoder vends sub-encoders with no descriptor (CI 48927908294: renderCommandEncoderWithDescriptor: undeclared)
+         assert(sub != nil);
+         SEL sel = sel_registerName("drawPrimitives:vertexStart:vertexCount:instanceCount:indirectBuffer:indirectBufferOffset:countBuffer:countBufferOffset:");
+         ((void (*)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger, id, NSUInteger, id, NSUInteger))impFor(sub, sel_getName(sel)))(
+-- 
+2.43.0
+
