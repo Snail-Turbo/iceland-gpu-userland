@@ -1,0 +1,90 @@
+From b7af37503a899d10972b78bd47ff751b8a35a2ca Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 03:32:56 +0200
+Subject: [PATCH] N-ID part A: GPU names follow the "Apple M3" brand mock
+ (nm-id-mock=0 off-word)
+
+MTLDevice name / productName report "Apple M3" and gpuCoreCount 10 on the A840 while the
+mock is on (built in; nm-id-mock=0 on the boot line or NATIVE_METAL_DISABLE_ID_MOCK=1 restores
+the Adreno names). Names and the core count only. Part B: no Apple GPU family is claimed
+(supportsFamily Apple7/8/9 stay NO: tile shaders and imageblocks are not implemented);
+the host test now asserts that and the 10-core answer.
+Strings: Apple 27.3 DeviceTree /product product-soc-name "Apple M3"; base M3 10-core GPU.
+---
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm | 15 +++++++++++++++
+ .../tests/nmv2_objc_runtime_test.mm             | 17 +++++++++++++++++
+ 2 files changed, 32 insertions(+)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 973d1bd..d2b81b8 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3153,7 +3153,20 @@ static inline BOOL nm_v2_chip_has_a7xx_gen3_consts(uint32_t chip_id) {
+     return chip_id == NM_ADRENO750_CHIP_ID || nm_chip_is_gen8(chip_id) != 0;
+ }
+ 
++// N-ID part A (13 Dec 2026): the owner mocks the CPU brand as "Apple M3" (kernel iceid_mock bit 0x04);
++// the GPU names follow it. Built in and on; nm-id-mock=0 on the boot line (or NATIVE_METAL_DISABLE_ID_MOCK=1)
++// restores the Adreno names. Names and the advertised core count only: no family, feature or limit
++// changes with it (supportsFamily stays honest, see N-ID part B). Strings are Apple's own: /product
++// product-soc-name = "Apple M3" and the 10-core GPU of the base M3 (Apple newsroom, 30 Oct 2023;
++// j504ap MacBook Pro 14-inch carries the 10-core part) in the pinned 27.3 IPSW DeviceTrees.
++static inline BOOL nm_v2_id_mock_on(void) {
++    static const BOOL on = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_ID_MOCK", "nm-id-mock=0") ? YES : NO;
++    return on;
++}
+ static inline NMV2ChipIdentity nm_v2_chip_identity(uint32_t chip_id) {
++    if (chip_id == NM_ADRENO840_CHIP_ID && nm_v2_id_mock_on()) {
++        return {@"Apple M3", @"Apple M3", @"Adreno840"};
++    }
+     if (chip_id == NM_ADRENO840_CHIP_ID) {
+         return {@"Qualcomm Adreno 840 (NativeMetal V2)", @"Qualcomm Adreno 840", @"Adreno840"};
+     }
+@@ -32363,6 +32376,8 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
+     NMV2DeviceState *st = nm_v2_state(self);
+     // W5: the FFI fills gpu_core_count from the chip profile's num_ccu (A840 = 6);
+     // the 8 fallback only covers a missing device state / unknown chip.
++    // N-ID: the A840 reports the base M3's 10 GPU cores while the "Apple M3" names are on.
++    if (st && st->_devInfo.chip_id == NM_ADRENO840_CHIP_ID && nm_v2_id_mock_on()) return 10;
+     return (st && st->_devInfo.gpu_core_count) ? st->_devInfo.gpu_core_count : 8;
+ }
+ - (uint64_t)recommendedMaxWorkingSetSize {
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 72168a7..28c6d01 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -128,7 +128,13 @@ static bool nmv2_sched_present_expected_for(uint32_t chip_id) {
+ static bool nmv2_sched_present_expected(void) {
+     return nmv2_sched_present_expected_for(nmv2_mock_is_a840() ? 0x44050a31u : 0x43050a01u);
+ }
++// N-ID: on the A840 the names follow the "Apple M3" brand mock unless NATIVE_METAL_DISABLE_ID_MOCK=1.
++static bool nmv2_id_mock_expected(void) {
++    const char *e = getenv("NATIVE_METAL_DISABLE_ID_MOCK");
++    return nmv2_mock_is_a840() && !(e && e[0] == '1');
++}
+ static const char *nmv2_expected_product_name(void) {
++    if (nmv2_id_mock_expected()) return "Apple M3";
+     return nmv2_mock_is_a840() ? "Qualcomm Adreno 840" : "Qualcomm Adreno 740";
+ }
+ static const char *nmv2_expected_family_name(void) {
+@@ -450,6 +456,17 @@ static void test_device_capability_answers(id<MTLDevice> dev) {
+     };
+     NMV2_CAP_CHECK([getString("productName") isEqualToString:expProduct]);
+     NMV2_CAP_CHECK([getString("familyName") isEqualToString:[NSString stringWithUTF8String:nmv2_expected_family_name()]]);
++    // N-ID part B: the mock changes names and the core count only; no Apple GPU family is claimed
++    // (tile shaders and imageblocks are not implemented, so Apple7/8/9 stay NO either way).
++    NMV2_CAP_CHECK(![dev supportsFamily:MTLGPUFamilyApple7]);
++    NMV2_CAP_CHECK(![dev supportsFamily:MTLGPUFamilyApple8]);
++    NMV2_CAP_CHECK(![dev supportsFamily:MTLGPUFamilyApple9]);
++    if (nmv2_id_mock_expected()) {
++        SEL gcc = sel_registerName("gpuCoreCount");
++        if ([dev respondsToSelector:gcc]) {
++            NMV2_CAP_CHECK(((NSUInteger (*)(id, SEL))objc_msgSend)(dev, gcc) == 10);
++        }
++    }
+ #undef NMV2_CAP_CHECK
+     if (failures != 0) {
+         fprintf(stderr, "FAIL: %u device capability answers wrong\n", failures);
+-- 
+2.43.0
+
