@@ -1,0 +1,40 @@
+From 42abb0321479b7fd36b902ed340195516c20af96 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 03:53:49 +0200
+Subject: [PATCH] N-LOG: nmv2-gains log line (elided_empty counter + lane-N
+ switch states), log only, no off-word needed
+
+---
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index d2b81b8..87fde5d 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -7694,6 +7694,22 @@ nmv2_ios_root_unlocked:
+                                    (unsigned long long)gsnap.gpu_class_other_n,
+                                    (unsigned long long)gsnap.gpu_class_other_sum_us,
+                                    (unsigned long long)gsnap.gpu_class_other_max_us);
++                            // S10G-N gain-active proof (log only, same 10 s WindowServer line cadence):
++                            // the empty-submit elide counter and the on/off state of every lane-N switch
++                            // as this process sees it after the boot-word bridges ran (1 = gain on).
++                            auto nmxOn = [](const char *env) -> unsigned {
++                                const char *e = getenv(env);
++                                return (e && e[0] == '1') ? 0u : 1u;
++                            };
++                            os_log(nm_v2_os_log(),
++                                   "nmv2-gains elided_empty=%llu empty_elide=%u destroy_queue=%u hazard_fastsync=%u syncres_noinv=%u gpu_class=%u id_mock=%u",
++                                   (unsigned long long)gsnap.elided_empty,
++                                   nmxOn("NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE"),
++                                   nmxOn("NATIVE_METAL_DISABLE_DESTROY_QUEUE"),
++                                   nmxOn("NATIVE_METAL_DISABLE_HAZARD_SP_FAST_SYNC"),
++                                   nmxOn("NATIVE_METAL_DISABLE_SYNC_RES_NO_INV"),
++                                   nmxOn("NATIVE_METAL_DISABLE_GPU_CLASS"),
++                                   nm_v2_id_mock_on() ? 1u : 0u);
+                         }
+                     }
+                 }
+-- 
+2.43.0
+
