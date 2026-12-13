@@ -1,0 +1,727 @@
+From 0e885afb7cdb1871f31003c0f108ffa5303392ad Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 08:20:33 +0200
+Subject: [PATCH 5/6] N3: cache-clean-only barriers on the A840 per-domain path
+ (nm-cache-clean-only=0), adapted from 06331be (A7xx) to A840
+
+When the dirty set is a subset of {UCHE_WRITE, CP_MEM_WRITE}, no texture/UBWC hint is present and a
+flush is requested, and the barrier is tagged INDIRECT_READ (hint bit 4) or targets TOP_OF_PIPE,
+emit_a840_fastsync_barrier_ex emits CACHE_CLEAN and suppresses CACHE_INVALIDATE7 (and the CCU
+invalidates for the indirect case), keeping NM_DIRTY_CP_MEM_WRITE. Everything else keeps the
+full flush (a CCU, blit or texture/UBWC dirty bit, any chip other than the A840 per-domain path).
+The compute-indirect barrier in the plan is tagged TOP_OF_PIPE + hint 16 so the emitter can see it.
+Events come from the pinned Mesa A7XX/A8XX tables, no A7xx literal; the CACHE_CLEAN after a blit for
+shader-src (Mesa ubwc_coherency_quirk, patch 0016) is untouched.
+
+Off-word nm-cache-clean-only=0 (NATIVE_METAL_DISABLE_CACHE_CLEAN_ONLY=1), built in ON, field
+cache_clean_only in nmv2-gains. Source MIT (per-commit shas before the BSD-2-Clause-Patent switch).
+
+Host: with the off-word the word stream is byte-identical to the pre-change stream (baseline
+harness); with it on only the A840 indirect/general slices drop the invalidate, UBWC/texture/
+CCU-dirty and A830 slices are identical. a8xx cleanonly-on/off PASS and the earlier cases still
+PASS; metal-plan 56 pass, ffi 47 pass, known failures unchanged; pm4_a740_test new case PASS then
+the pre-existing abort at line 773. Not claimed: that real indirect barriers often take this form,
+because after draws the dirty set is ALL (conservative). The .mm part is not compiled here.
+---
+ cpp/pm4-a740/include/pm4_a740/ib_writer.hpp   |   5 +-
+ cpp/pm4-a740/src/emitter.cpp                  |  10 +
+ cpp/pm4-a740/src/ib_writer.cpp                |  58 ++++-
+ cpp/pm4-a740/tests/pm4_a740_test.cpp          |  95 ++++++++
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   | 208 +++++++++++++++++-
+ .../NativeAdrenoMetalV2.mm                    |  14 +-
+ rust/metal-plan/src/batch_builder.rs          |  76 ++++++-
+ 7 files changed, 451 insertions(+), 15 deletions(-)
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index be78f7f..f11a871 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -298,8 +298,9 @@ public:
+ 
+     // Emit A740 barrier sequence (CP_EVENT_WRITE7 + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE).
+     // resource_hints (emit_a740_barrier_ex): bit 0 texture/image/heap, bit 1 UBWC, bit 2
+-    // standalone-buffer-only, bit 3 heap/aliased buffer, bit 5 (32u) untracked explicit
+-    // barrier (upstream 0c9f0bf; hazard-tracked barriers leave it clear).
++    // standalone-buffer-only, bit 3 heap/aliased buffer, bit 4 (16u) INDIRECT_READ (the
++    // CP_EXEC_CS_INDIRECT barrier; gen8 clean-only, upstream 06331be), bit 5 (32u) untracked
++    // explicit barrier (upstream 0c9f0bf; hazard-tracked barriers leave it clear).
+     NmEmitStatus emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
+     NmEmitStatus emit_a740_barrier_ex(bool flush_writes, bool invalidate_reads, bool clean_ccu,
+                                       uint32_t src_stages, uint32_t dst_stages, uint32_t resource_hints);
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 0b9f381..fddc65a 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1163,6 +1163,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         const char *e = getenv("NATIVE_METAL_DISABLE_CS_UCHE_LOOKAHEAD");
+         return e && e[0] != '\0' && e[0] != '0';
+     }();
++    // Cache-clean-only indirect tag, adapted from 06331be (A7xx) to A840: an INDIRECT_READ
++    // (bit 4) barrier needs DDR writeback for the CP indirect read, so it never takes the
++    // UCHE-coherent lookahead shortcut while clean-only is enabled. Off-word restores the
++    // pre-change lookahead for tagged batches byte-identically.
++    static const bool sDisableCacheCleanOnly = []() {
++        const char *e = getenv("NATIVE_METAL_DISABLE_CACHE_CLEAN_ONLY");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
+     // Stage-scoped MTLFence sync + scoped event-signal, adapted from 8a563a8 (A7xx) to A840
+     // (MIT at the per-commit sha; upstream UniXNU/NativeMetal 8a563a8, squashed in e82098e).
+     // A fence with packed [src,dst,hints] (inline_args[1]/[2], event_va==0) goes through
+@@ -1210,6 +1218,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 case NM_CMD_BARRIER: {
+                     const uint32_t rh = static_cast<uint32_t>(nc.inline_args[2] & 0xFFFFFFFFu);
+                     if ((rh & 2u) != 0u) return false;
++                    if (!sDisableCacheCleanOnly && (rh & 16u) != 0u) return false;
+                     continue;
+                 }
+                 case NM_CMD_SIGNAL_FENCE:
+@@ -7800,6 +7809,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 if (!sDisableCsUcheLookahead &&
+                     !writer.in_pass() &&
+                     (res_hints & 2u) == 0u &&
++                    (sDisableCacheCleanOnly || (res_hints & 16u) == 0u) &&
+                     writer.is_pure_uche_dirty() &&
+                     next_work_is_direct_compute(ci)) {
+                     st = writer.emit_a740_uche_coherent_barrier();
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index daecb0d..f3c106b 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -978,6 +978,10 @@ NmEmitStatus IbWriter::emit_a840_fastsync_barrier_ex(bool flush_writes, bool inv
+         const char *e = std::getenv("NATIVE_METAL_DISABLE_CS_TEX_UCHE");
+         return e && e[0] != '\0' && e[0] != '0';
+     }();
++    static const bool sDisableCacheCleanOnly = []() {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_CACHE_CLEAN_ONLY");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
+     const bool is_explicit_untracked = (resource_hints & 32u) != 0u;
+     const bool dirty_ccu_or_blit =
+         (dirty_domains_ & (NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH | NM_DIRTY_BLIT_CACHE)) != 0u;
+@@ -999,6 +1003,7 @@ NmEmitStatus IbWriter::emit_a840_fastsync_barrier_ex(bool flush_writes, bool inv
+         !sDisableHazardSpFastSync &&
+         sp_buffer_stages &&
+         ((resource_hints & 2u) == 0u) &&
++        ((resource_hints & 16u) == 0u || sDisableCacheCleanOnly) &&
+         ((((resource_hints & 1u) == 0u) &&
+           (((resource_hints & 4u) != 0u) ||
+            (((resource_hints & 8u) != 0u) && ccu_ok_for_sp && !dirty_non_buf))) ||
+@@ -1077,9 +1082,32 @@ NmEmitStatus IbWriter::emit_a840_fastsync_barrier_ex(bool flush_writes, bool inv
+          (dst_has_non_ccu &&
+           (src_stages == 0u || (src_stages & NM_STAGE_BLIT) != 0u)));
+     const bool want_ccu_clean = want_ccu_clean_color || want_ccu_clean_depth || want_ccu_clean_blit;
++    // Cache-clean-only barrier, adapted from 06331be (A7xx) to A840 (upstream UniXNU/NativeMetal
++    // 06331be, squashed in e82098e; MIT at the per-commit sha): a barrier whose only provable
++    // outstanding need is UCHE/CP_MEM writeback emits CACHE_CLEAN (Mesa A7XX/A8XX fd_gpu_events
++    // FD_CACHE_CLEAN, the symbolic event already used here) + WFI and no CACHE_INVALIDATE7, and
++    // an INDIRECT_READ-tagged (bit 4, the CP_EXEC_CS_INDIRECT barrier from metal-plan) barrier
++    // likewise emits no CCU_INVALIDATE_*, keeping NM_DIRTY_CP_MEM_WRITE set for the next barrier.
++    // Upstream gates the A740 form on !is_a750() and a clear NM_DIRTY_CP_MEM_WRITE bit; here this
++    // body is reached only on the A840 per-domain FastSync path (a840_fastsync_active() at the
++    // emit_a740_barrier_ex dispatch), so no chip gate remains. The gen8 dirty model sets
++    // NM_DIRTY_ALL for draw/load-state packets (patch 0107), so the subset predicate below
++    // proves clean-only only after e.g. a bare dispatch; wherever a CCU/blit/image dirty bit or
++    // a texture (bit 0) / UBWC (bit 1) hint is present the full flush+invalidate stream below
++    // is kept. Off-word NATIVE_METAL_DISABLE_CACHE_CLEAN_ONLY=1 restores it byte-identically.
++    const bool only_uche_or_cp_dirty =
++        (dirty_domains_ & ~(NM_DIRTY_UCHE_WRITE | NM_DIRTY_CP_MEM_WRITE)) == 0u;
++    const bool writeback_dirty =
++        (dirty_domains_ & (NM_DIRTY_UCHE_WRITE | NM_DIRTY_CP_MEM_WRITE)) != 0u;
++    const bool indirect_read_tagged = (resource_hints & 16u) != 0u;
++    const bool cache_clean_only =
++        !sDisableCacheCleanOnly && flush_writes && only_uche_or_cp_dirty && writeback_dirty &&
++        ((resource_hints & 3u) == 0u) &&
++        (indirect_read_tagged || dst_stages == NM_STAGE_TOP_OF_PIPE);
++    const bool indirect_read_only = cache_clean_only && indirect_read_tagged;
+     // UCHE clean only when a shader stage (or generic src==0) wrote UCHE/storage images —
+     // never on a pure COLOR/DEPTH -> FRAGMENT transition (Turnip ubwc_coherency_quirk shape).
+-    const bool want_uche_clean =
++    bool want_uche_clean =
+         flush_writes && !barrier_uche_flushed_ &&
+         (fast_ccu
+              ? (src_has_shader &&
+@@ -1087,6 +1115,11 @@ NmEmitStatus IbWriter::emit_a840_fastsync_barrier_ex(bool flush_writes, bool inv
+                  ((resource_hints & 1u) != 0u)))
+              : (((dirty_domains_ & (NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE)) != 0u) ||
+                 ((resource_hints & 1u) != 0u)));
++    if (cache_clean_only && !barrier_uche_flushed_) {
++        // Writeback is the whole point of this barrier: clean even a CP_MEM-only dirty set,
++        // which the shader-gated form above would miss.
++        want_uche_clean = true;
++    }
+     const bool did_clean = want_ccu_clean || want_uche_clean;
+     // CCU invalidate per domain: only when the destination accesses that CCU domain after a
+     // non-CCU producer (e.g. COMPUTE/BLIT -> COLOR/DEPTH), never when FRAGMENT merely samples.
+@@ -1094,20 +1127,27 @@ NmEmitStatus IbWriter::emit_a840_fastsync_barrier_ex(bool flush_writes, bool inv
+         (dst_stages == 0u) || ((dst_stages & (NM_STAGE_COLOR_OUTPUT | NM_STAGE_BLIT)) != 0u);
+     const bool dst_wants_ccu_depth =
+         (dst_stages == 0u) || ((dst_stages & (NM_STAGE_DEPTH_STENCIL | NM_STAGE_BLIT)) != 0u);
+-    const bool want_ccu_inv_color =
++    bool want_ccu_inv_color =
+         invalidate_reads &&
+         (fast_ccu
+              ? (dst_wants_ccu_color && src_has_non_ccu && (did_clean || !barrier_ccu_invalidated_))
+              : (eff_clean_ccu && has_dirty_ccu_color && (did_clean || !barrier_ccu_invalidated_)));
+-    const bool want_ccu_inv_depth =
++    bool want_ccu_inv_depth =
+         invalidate_reads &&
+         (fast_ccu
+              ? (dst_wants_ccu_depth &&
+                 (src_has_non_ccu || (dst_stages & NM_STAGE_BLIT) != 0u) &&
+                 (did_clean || !barrier_ccu_invalidated_))
+              : (eff_clean_ccu && has_dirty_ccu_depth && (did_clean || !barrier_ccu_invalidated_)));
++    if (indirect_read_only) {
++        // CP_EXEC_CS_INDIRECT reads the indirect buffer from DDR (TU_ACCESS_SYSMEM_READ):
++        // writeback + WFI suffices, CCU/UCHE invalidates only wipe hot L2 lines.
++        want_ccu_inv_color = false;
++        want_ccu_inv_depth = false;
++    }
+     const bool want_ccu_inv = want_ccu_inv_color || want_ccu_inv_depth;
+     const bool want_uche_inv =
++        !cache_clean_only &&
+         (invalidate_reads && (!fast_ccu || dst_has_non_ccu)) && (did_clean || !barrier_uche_invalidated_);
+     if (!did_clean && !want_ccu_inv && !want_uche_inv && barrier_wfi_done_) {
+         return NM_EMIT_OK;
+@@ -1146,7 +1186,9 @@ NmEmitStatus IbWriter::emit_a840_fastsync_barrier_ex(bool flush_writes, bool inv
+         st = emit_ev(CCU_INVALIDATE_DEPTH);
+         if (st != NM_EMIT_OK) return st;
+     }
+-    if (want_uche_clean && (dirty_domains_ & NM_DIRTY_UCHE_WRITE) != 0u) {
++    if (want_uche_clean &&
++        (((dirty_domains_ & NM_DIRTY_UCHE_WRITE) != 0u) ||
++         (cache_clean_only && (dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) != 0u))) {
+         st = emit_ev(CACHE_CLEAN);
+         if (st != NM_EMIT_OK) return st;
+     }
+@@ -1178,7 +1220,13 @@ NmEmitStatus IbWriter::emit_a840_fastsync_barrier_ex(bool flush_writes, bool inv
+     }
+     if (want_uche_clean) {
+         barrier_uche_flushed_ = true;
+-        dirty_domains_ &= ~(NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE | NM_DIRTY_CP_MEM_WRITE);
++        dirty_domains_ &= ~(NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE);
++        // Clean-only: no UCHE invalidate ran, so CP_MEM writeback is not yet proven visible
++        // to a later UCHE reader; keep the bit (the did_clean reset below re-arms the
++        // invalidate for the next barrier that needs it).
++        if (!cache_clean_only || want_uche_inv) {
++            dirty_domains_ &= ~NM_DIRTY_CP_MEM_WRITE;
++        }
+     }
+     if (want_uche_inv) {
+         dirty_domains_ &= ~NM_DIRTY_CP_MEM_WRITE;
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+index 31a9f4d..7f7b808 100644
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -13827,6 +13827,100 @@ void test_scoped_fence_sync() {
+     std::fflush(stdout);
+ }
+ 
++// Cache-clean-only barriers, adapted from 06331be (A7xx) to A840: the narrowing lives on the
++// gen8 per-domain FastSync path only (cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp cleanonly-*
++// cases). On this A7XX instance an INDIRECT_READ-tagged (bit 4) TOP_OF_PIPE barrier after a
++// dispatch keeps the full stream in both modes: CACHE_FLUSH7 + CACHE_INVALIDATE7 on the A740,
++// CACHE_CLEAN + CACHE_INVALIDATE7 on the A750.
++void test_cache_clean_only_a7xx() {
++    const bool clean_off = []() {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_CACHE_CLEAN_ONLY");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    struct Slice {
++        int flush7 = 0, inv7 = 0;
++    };
++    auto slice_after_first_exec = [](const std::vector<uint32_t> &w, Slice &out) {
++        size_t i = 0;
++        bool started = false;
++        while (i < w.size()) {
++            const uint32_t hdr = w[i];
++            const uint32_t ty = hdr >> 28u;
++            if (ty == 7u) {
++                const uint32_t op = (hdr >> 16u) & 0x7Fu;
++                const uint32_t cnt = hdr & 0x7FFFu;
++                const uint32_t ev = (op == CP_EVENT_WRITE7 && cnt >= 1u && i + 1u < w.size())
++                                      ? ((w[i + 1u] >> CP_EVENT_WRITE7_0_EVENT__SHIFT) & CP_EVENT_WRITE7_0_EVENT__MASK)
++                                      : 0u;
++                if (!started && op == CP_EXEC_CS) {
++                    started = true;
++                } else if (started) {
++                    if (op == CP_EXEC_CS) break;
++                    if (op == CP_EVENT_WRITE7 && ev == CACHE_FLUSH7) ++out.flush7;
++                    if (op == CP_EVENT_WRITE7 && ev == CACHE_INVALIDATE7) ++out.inv7;
++                }
++                i += 1u + cnt;
++            } else if (ty == 4u) {
++                i += 1u + (hdr & 0x7Fu);
++            } else {
++                ++i;
++            }
++        }
++    };
++    const uint64_t as_gen = 998;
++    std::vector<NmResourceDescriptor> ress = {
++        make_res(9981, NM_RES_SHADER_BINARY, 0x0000000199900000ULL, 4096, as_gen),
++    };
++    NmCommandRecord bind{};
++    bind.opcode = NM_CMD_BIND_COMPUTE_PIPELINE;
++    bind.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
++    bind.resource_start = 0;
++    bind.resource_count = 1;
++    bind.inline_args[0] = ress[0].gpu_addr.va;
++    bind.inline_args[1] = 2;
++    bind.inline_args[2] = 4;
++    bind.inline_args[4] = 1;
++    NmCommandRecord disp{};
++    disp.opcode = NM_CMD_DISPATCH_COMPUTE;
++    disp.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
++    disp.inline_args[0] = 1ULL | (1ULL << 32);
++    disp.inline_args[1] = 1ULL;
++    disp.inline_args[2] = 8ULL | (8ULL << 32);
++    disp.inline_args[3] = 1ULL;
++    NmCommandRecord bar{};
++    bar.opcode = NM_CMD_BARRIER;
++    bar.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT | NM_CMD_FLAG_REQUIRES_CACHE_FLUSH |
++                NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
++    bar.inline_args[0] = NM_STAGE_COMPUTE;
++    bar.inline_args[1] = NM_STAGE_TOP_OF_PIPE;
++    bar.inline_args[2] = 4ULL | 16ULL;
++    const std::vector<NmRelocEntry> rels{{0, 0, 0, ress[0].gpu_addr.va, 4, 0}};
++    auto emit_cfg = [&](uint32_t chip, Slice &slice) {
++        auto b = build_batch(as_gen, {bind, disp, bar, disp}, ress, rels, {}, {});
++        NmPm4EmitConfig cfg{4096, 64, 64, 16, chip, 0u};
++        NmPm4SegmentedResult res{};
++        assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
++        std::vector<uint32_t> words(res.words, res.words + res.word_count);
++        slice_after_first_exec(words, slice);
++        nm_pm4_a740_result_free(&res);
++    };
++    Slice s740{};
++    emit_cfg(NM_ADRENO740_CHIP_ID, s740);
++    Slice s750{};
++    emit_cfg(NM_ADRENO750_CHIP_ID, s750);
++    if (!clean_off) {
++        // Enabled: the bit-4 tag blocks the UCHE-coherent lookahead, so the full barrier
++        // runs (FLUSH7 on A740, CLEAN on A750, INV7 on both). Disabled: the lookahead may
++        // take the coherent shortcut for this direct-dispatch shape, as before the change.
++        assert(s740.flush7 >= 1 && s740.inv7 >= 1);
++        assert(s750.flush7 == 0 && s750.inv7 >= 1);
++    }
++    std::printf("PASS: cache-clean-only A7XX unchanged (clean_off=%d a740 flush7=%d inv7=%d, "
++                "a750 flush7=%d inv7=%d)\n",
++                clean_off ? 1 : 0, s740.flush7, s740.inv7, s750.flush7, s750.inv7);
++    std::fflush(stdout);
++}
++
+ int main(int argc, char **argv) {
+     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;
+     const char *split_rd = (argc >= 3) ? argv[2] : nullptr;
+@@ -13845,6 +13939,7 @@ int main(int argc, char **argv) {
+     test_164_hardware_and_split_regressions();
+     test_179_shared_size_and_cs_config_bounds();
+     test_scoped_fence_sync();
++    test_cache_clean_only_a7xx();
+     test_phase3_layer1_sysmem_3d_and_negatives(rd_3d);
+     test_layer15_a740_bindless_descriptors();
+     test_phase3_layer2_gmem_binning_and_resolve(rd_gmem);
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index 450e69b..42886f5 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -50,7 +50,7 @@
+ // nm_pm4_a8xx_get_a840_sysmem_first (passes, and scissored passes it left in GMEM in mode 1).
+ //
+ // usage: a8xx_perf_rules_test on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|fbd-all
+-//        |fbd-spm|first-off|first-2|vsc-on|vsc-off|lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|scoped-on|scoped-off [batch-dir]
++//        |fbd-spm|first-off|first-2|vsc-on|vsc-off|lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off [batch-dir]
+ //   first-off the caller has set only NATIVE_METAL_A840_SYSMEM_FIRST=0; first-2 only NATIVE_METAL_A840_SYSMEM_FIRST=2
+ //   (off: the caller has also set NATIVE_METAL_A840_SYSMEM_FIRST=0)
+ //   batch-dir: the A840 UBWC cases' batches are also written there (<case>.batch), for pm4_batch_to_rd and cffdump
+@@ -93,6 +93,10 @@
+ //        (default on: adapted from 8a563a8 (A7xx) to A840)
+ //   scoped-off only those cases run, with only NATIVE_METAL_DISABLE_SCOPED_FENCE_SYNC=1 set
+ //        (the pre-change full-barrier stream, byte-identical)
++//   cleanonly-on only the cache-clean-only barrier cases run, with no switch set (default on:
++//        adapted from 06331be (A7xx) to A840)
++//   cleanonly-off only those cases run, with only NATIVE_METAL_DISABLE_CACHE_CLEAN_ONLY=1 set
++//        (the pre-change full-flush stream, byte-identical)
+ // The switches are read once per process, so the states are separate runs.
+ //
+ // Framebuffer-fetch drain (iceland 0038; lenzhang/UniXNU-xiaomipad8pro Turnip patch 0007, MIT): in an A840 sysmem
+@@ -1120,6 +1124,185 @@ void test_scoped_fence(bool on) {
+     }
+ }
+ 
++// Cache-clean-only barriers, adapted from 06331be (A7xx) to A840 (upstream UniXNU/NativeMetal
++// 06331be, squashed in e82098e; MIT at the per-commit sha). Compute shape: bind, dispatch,
++// [full barrier], dispatch, barrier under test, dispatch; only the slice after the second
++// dispatch is counted on the A840 (after the full barrier a bare dispatch leaves only
++// NM_DIRTY_UCHE_WRITE outstanding in the gen8 dirty model, so the clean-only predicate
++// proves; right after bind+dispatch the model reads NM_DIRTY_ALL and it must not).
++// cleanonly-on (default): the INDIRECT_READ-tagged (bit 4) and the TOP_OF_PIPE buffer
++// barriers emit CACHE_CLEAN with no CACHE_INVALIDATE7/CP_CCHE_INVALIDATE; a tagged
++// COMPUTE->COMPUTE barrier no longer takes Fast Path A. A UBWC (bit 1) or texture
++// (bit 0) hint, a CCU-dirty draw shape and the A830 all keep the full flush+invalidate.
++// cleanonly-off (NATIVE_METAL_DISABLE_CACHE_CLEAN_ONLY=1): every case keeps the
++// pre-change stream (byte-identity is proven by the baseline harness diff, not counts).
++void test_cache_clean_only(bool on) {
++    constexpr uint32_t kA840 = 0x44050a31u;
++    const char *fs_env = std::getenv("NM_A840_FASTSYNC");
++    const bool fastsync_new = !(fs_env && fs_env[0] == '0');
++    const char *fd_env = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
++    const bool fastsync_disabled_env = fd_env && fd_env[0] != '\0' && fd_env[0] != '0';
++    const bool clean_only = on && fastsync_new && !fastsync_disabled_env;
++    struct Slice {
++        int cache_clean = 0, flush7 = 0, inv7 = 0, cche = 0;
++    };
++    const uint64_t kShaderVa = 0x000000011a000000ULL;
++    std::vector<NmResourceDescriptor> ress = {make_res(21, NM_RES_SHADER_BINARY, kShaderVa, 4096)};
++    NmCommandRecord bind{};
++    bind.opcode = NM_CMD_BIND_COMPUTE_PIPELINE;
++    bind.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
++    bind.resource_start = 0;
++    bind.resource_count = 1;
++    bind.inline_args[0] = kShaderVa;
++    bind.inline_args[1] = 2;
++    bind.inline_args[2] = 4;
++    bind.inline_args[4] = 1;
++    NmCommandRecord disp{};
++    disp.opcode = NM_CMD_DISPATCH_COMPUTE;
++    disp.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
++    disp.inline_args[0] = 1ULL | (1ULL << 32);
++    disp.inline_args[1] = 1ULL;
++    disp.inline_args[2] = 8ULL | (8ULL << 32);
++    disp.inline_args[3] = 1ULL;
++    auto bar = [](uint64_t src, uint64_t dst, uint64_t hints) {
++        NmCommandRecord c{};
++        c.opcode = NM_CMD_BARRIER;
++        c.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT | NM_CMD_FLAG_REQUIRES_CACHE_FLUSH |
++                  NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
++        c.inline_args[0] = src;
++        c.inline_args[1] = dst;
++        c.inline_args[2] = hints;
++        return c;
++    };
++    const std::vector<NmRelocEntry> rels{{0, 0, 0, kShaderVa, 4, 0}};
++    // Count packets between CP_EXEC_CS #exec_idx and the next one (or the end if none).
++    auto exec_slice = [&](uint32_t chip, const std::vector<NmCommandRecord> &cmds, size_t exec_idx,
++                          Slice &out) {
++        const std::vector<uint8_t> batch = build_batch(cmds, ress, rels, {});
++        std::vector<uint32_t> words;
++        const NmEmitStatus st = emit(chip, true, batch, &words);
++        CHECK(st == NM_EMIT_OK && !words.empty(), "clean-only: emit rc=%d [%s]",
++              static_cast<int>(st), nm_pm4_a8xx_last_error_detail());
++        const std::vector<Op> ops = decode_pkt7(words);
++        std::vector<size_t> execs;
++        for (size_t i = 0; i < ops.size(); ++i) {
++            if (ops[i].opcode == CP_EXEC_CS) execs.push_back(i);
++        }
++        CHECK(execs.size() > exec_idx + 1u, "clean-only: want dispatch packets in the stream");
++        if (execs.size() <= exec_idx + 1u) return;
++        for (size_t j = execs[exec_idx] + 1u; j < execs[exec_idx + 1u]; ++j) {
++            if (ops[j].opcode == static_cast<uint32_t>(CP_CCHE_INVALIDATE)) ++out.cche;
++            if (ops[j].opcode != CP_EVENT_WRITE7) continue;
++            if (ops[j].event == CACHE_CLEAN) ++out.cache_clean;
++            if (ops[j].event == CACHE_FLUSH7) ++out.flush7;
++            if (ops[j].event == CACHE_INVALIDATE7) ++out.inv7;
++        }
++    };
++    struct CompCase {
++        const char *name;
++        NmCommandRecord barrier;
++        bool after_full;
++        int kind; // 0 = clean-only on A840, 1 = full always, 2 = Fast Path A off / clean-only on
++    };
++    const NmCommandRecord fullbar = bar(0, 0, 0);
++    const CompCase cases[] = {
++        {"indirect bit4", bar(NM_STAGE_COMPUTE, NM_STAGE_TOP_OF_PIPE, 4u | 16u), true, 0},
++        {"general TOP buffer", bar(NM_STAGE_COMPUTE, NM_STAGE_TOP_OF_PIPE, 4u), true, 0},
++        {"ubwc hint", bar(NM_STAGE_COMPUTE, NM_STAGE_TOP_OF_PIPE, 4u | 16u | 2u), true, 1},
++        {"texture hint", bar(NM_STAGE_COMPUTE, NM_STAGE_TOP_OF_PIPE, 1u | 16u), true, 1},
++        {"indirect COMPUTE dst", bar(NM_STAGE_COMPUTE, NM_STAGE_COMPUTE, 4u | 16u), true, 2},
++        {"indirect no full barrier (dirty ALL)", bar(NM_STAGE_COMPUTE, NM_STAGE_TOP_OF_PIPE, 4u | 16u), false, 1},
++    };
++    for (const auto &k : cases) {
++        std::vector<NmCommandRecord> cmds{bind, disp};
++        if (k.after_full) {
++            cmds.push_back(fullbar);
++            cmds.push_back(disp);
++        }
++        cmds.push_back(k.barrier);
++        cmds.push_back(disp);
++        Slice s{};
++        exec_slice(kA840, cmds, k.after_full ? 1u : 0u, s);
++        CHECK(s.flush7 == 0, "%s A840: gen8 must never emit CACHE_FLUSH7 (flush7=%d)", k.name, s.flush7);
++        if (k.kind == 0) {
++            if (clean_only) {
++                CHECK(s.cache_clean >= 1 && s.inv7 == 0 && s.cche == 0,
++                      "%s A840 on: want CACHE_CLEAN only (clean=%d inv7=%d cche=%d)", k.name,
++                      s.cache_clean, s.inv7, s.cche);
++            } else {
++                CHECK(s.cache_clean >= 1 && s.inv7 >= 1,
++                      "%s A840 off: want full clean+invalidate (clean=%d inv7=%d cche=%d)", k.name,
++                      s.cache_clean, s.inv7, s.cche);
++            }
++        } else if (k.kind == 1) {
++            CHECK(s.cache_clean >= 1 && s.inv7 >= 1,
++                  "%s A840: want full clean+invalidate in both modes (clean=%d inv7=%d cche=%d)",
++                  k.name, s.cache_clean, s.inv7, s.cche);
++        } else {
++            if (clean_only) {
++                CHECK(s.cache_clean >= 1 && s.inv7 == 0 && s.cche == 0,
++                      "%s A840 on: want clean-only, no Fast Path A (clean=%d inv7=%d cche=%d)",
++                      k.name, s.cache_clean, s.inv7, s.cche);
++            } else {
++                CHECK(s.cche >= 1 && s.inv7 == 0,
++                      "%s A840 off: want pre-change Fast Path A (clean=%d inv7=%d cche=%d)", k.name,
++                      s.cache_clean, s.inv7, s.cche);
++            }
++        }
++        std::printf("%-38s clean=%d flush7=%d inv7=%d cche=%d\n", k.name, s.cache_clean, s.flush7,
++                    s.inv7, s.cche);
++    }
++    // The A830 (gen8 D-path, no per-domain FastSync): the tagged barrier keeps the full
++    // invalidate in both modes.
++    {
++        std::vector<NmCommandRecord> cmds{bind, disp, fullbar, disp,
++                                          bar(NM_STAGE_COMPUTE, NM_STAGE_TOP_OF_PIPE, 4u | 16u), disp};
++        Slice s{};
++        exec_slice(NM_ADRENO830_CHIP_ID, cmds, 1u, s);
++        CHECK(s.cache_clean >= 1 && s.inv7 >= 1 && s.flush7 == 0,
++              "indirect A830: want full barrier in both modes (clean=%d inv7=%d flush7=%d)",
++              s.cache_clean, s.inv7, s.flush7);
++        std::printf("%-38s clean=%d flush7=%d inv7=%d cche=%d\n", "indirect A830", s.cache_clean,
++                    s.flush7, s.inv7, s.cche);
++    }
++    // CCU-dirty shape (2-draw sysmem pass, tagged barrier between the draws): the gen8
++    // dirty model reads NM_DIRTY_ALL after a draw, so the predicate cannot prove
++    // writeback-only and the full invalidate stays in both modes.
++    {
++        const Pass p{NM_RENDER_MODE_SYSMEM, 256, 256, 2, NM_LOAD_ACTION_LOAD};
++        const std::vector<uint8_t> batch =
++            make_batch(p, true, nullptr, true, NM_STAGE_COMPUTE, NM_STAGE_TOP_OF_PIPE, 4u | 16u, true);
++        std::vector<uint32_t> words;
++        const NmEmitStatus st = emit(kA840, true, batch, &words);
++        CHECK(st == NM_EMIT_OK && !words.empty(), "clean-only draw shape: emit rc=%d [%s]",
++              static_cast<int>(st), nm_pm4_a8xx_last_error_detail());
++        const std::vector<Op> ops = decode_pkt7(words);
++        size_t d0 = ops.size(), d1 = ops.size();
++        for (size_t i = 0; i < ops.size(); ++i) {
++            if (ops[i].opcode != CP_DRAW_INDX_OFFSET && ops[i].opcode != CP_DRAW_AUTO &&
++                ops[i].opcode != CP_DRAW_INDIRECT_MULTI) continue;
++            if (d0 == ops.size()) d0 = i;
++            else { d1 = i; break; }
++        }
++        CHECK(d1 != ops.size(), "clean-only draw shape: want two draw packets");
++        Slice s{};
++        if (d1 != ops.size()) {
++            for (size_t j = d0 + 1u; j < d1; ++j) {
++                if (ops[j].opcode == static_cast<uint32_t>(CP_CCHE_INVALIDATE)) ++s.cche;
++                if (ops[j].opcode != CP_EVENT_WRITE7) continue;
++                if (ops[j].event == CACHE_CLEAN) ++s.cache_clean;
++                if (ops[j].event == CACHE_FLUSH7) ++s.flush7;
++                if (ops[j].event == CACHE_INVALIDATE7) ++s.inv7;
++            }
++        }
++        CHECK(s.cache_clean >= 1 && s.inv7 >= 1 && s.flush7 == 0,
++              "indirect CCU-dirty A840: want full barrier in both modes (clean=%d inv7=%d flush7=%d)",
++              s.cache_clean, s.inv7, s.flush7);
++        std::printf("%-38s clean=%d flush7=%d inv7=%d cche=%d\n", "indirect CCU-dirty (draw)",
++                    s.cache_clean, s.flush7, s.inv7, s.cche);
++    }
++}
++
+ // Register writes of an IB1 stream, in order: type-4 packets and CP_CONTEXT_REG_BUNCH pairs.
+ std::vector<std::pair<uint32_t, uint32_t>> reg_writes(const std::vector<uint32_t> &words) {
+     std::vector<std::pair<uint32_t, uint32_t>> regs;
+@@ -2971,14 +3154,15 @@ int main(int argc, char **argv) {
+                                          "lrzdir-on", "lrzdir-off", "perfctr-on", "perfctr-off", "dsres-on", "dsres-off",
+                                          "ubwc-mip-on", "ubwc-mip-off", "prof-on", "prof-off", "gmemlrz-on",
+                                          "gmemlrz-off", "fewdraw-on", "fewdraw-off", "compvsc-on", "compvsc-off", "learn-on", "learn-off",
+-                                         "hazard-on", "hazard-off", "scoped-on", "scoped-off"};
++                                         "hazard-on", "hazard-off", "scoped-on", "scoped-off",
++                                         "cleanonly-on", "cleanonly-off"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+         std::fprintf(stderr,
+                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+                      "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
+-                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off [batch-dir]\n",
++                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off [batch-dir]\n",
+                      argv[0]);
+         return 2;
+     }
+@@ -3216,6 +3400,24 @@ int main(int argc, char **argv) {
+                                 "unchanged in every case");
+         return 0;
+     }
++    // Cache-clean-only: cleanonly-on/cleanonly-off run only the clean-only barrier cases
++    // (the caller sets NATIVE_METAL_DISABLE_CACHE_CLEAN_ONLY=1 for cleanonly-off; the
++    // switch is read once per process).
++    const bool cleanonly_on = std::strcmp(argv[1], "cleanonly-on") == 0;
++    const bool cleanonly_off = std::strcmp(argv[1], "cleanonly-off") == 0;
++    if (cleanonly_on || cleanonly_off) {
++        test_cache_clean_only(cleanonly_on);
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: cache-clean-only barriers %s: %s\n", argv[1],
++                    cleanonly_on ? "A840 writeback-only/indirect barriers emit CACHE_CLEAN with no "
++                                   "CACHE_INVALIDATE7; UBWC/texture/CCU-dirty and A830 keep the full flush"
++                                 : "NATIVE_METAL_DISABLE_CACHE_CLEAN_ONLY=1: pre-change full-flush "
++                                   "stream in every case");
++        return 0;
++    }
+     const bool comp_off = std::strcmp(argv[1], "comp-off") == 0;
+     const bool lrz_off = std::strcmp(argv[1], "lrz-off") == 0;
+     const bool clear_off = std::strcmp(argv[1], "clear-off") == 0;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index bd4b3b5..06e62c3 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2978,6 +2978,15 @@ __attribute__((constructor)) static void nm_v2_scoped_fence_bridge(void) {
+     if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_SCOPED_FENCE_SYNC", "nm-scoped-fence=0"))
+         setenv("NATIVE_METAL_DISABLE_SCOPED_FENCE_SYNC", "1", 0);
+ }
++// Cache-clean-only barriers, adapted from 06331be (A7xx) to A840 (upstream UniXNU/NativeMetal
++// 06331be, squashed in e82098e; MIT, see the SPDX header at the top of this file): built in and
++// on (indirect-dispatch tagging in the Rust plan layer, CACHE_CLEAN-only narrowing in the PM4
++// emitter); nm-cache-clean-only=0 on the boot line turns it off for every process by
++// translating to NATIVE_METAL_DISABLE_CACHE_CLEAN_ONLY=1 at dylib load, same bridge shape.
++__attribute__((constructor)) static void nm_v2_cache_clean_only_bridge(void) {
++    if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_CACHE_CLEAN_ONLY", "nm-cache-clean-only=0"))
++        setenv("NATIVE_METAL_DISABLE_CACHE_CLEAN_ONLY", "1", 0);
++}
+ // FPSPROG-2 (12 Dec 2026): device spellings for the two emitter switches of this lane, same bridge
+ // shape as above (the gesture lines fit the short boot words, not the exec_env spellings):
+ // nm-compositor-vsc=0 -> NM_A840_COMPOSITOR_VSC=0 (compositor VSC exception off, DESKFPS#2;
+@@ -7736,7 +7745,7 @@ nmv2_ios_root_unlocked:
+                                 return (e && e[0] == '1') ? 0u : 1u;
+                             };
+                             os_log(nm_v2_os_log(),
+-                                   "nmv2-gains elided_empty=%llu empty_elide=%u destroy_queue=%u hazard_fastsync=%u syncres_noinv=%u gpu_class=%u id_mock=%u seed_cache=%u useresrc_sp=%u cstex_membarrier=%u scoped_fence=%u",
++                                   "nmv2-gains elided_empty=%llu empty_elide=%u destroy_queue=%u hazard_fastsync=%u syncres_noinv=%u gpu_class=%u id_mock=%u seed_cache=%u useresrc_sp=%u cstex_membarrier=%u scoped_fence=%u cache_clean_only=%u",
+                                    (unsigned long long)gsnap.elided_empty,
+                                    nmxOn("NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE"),
+                                    nmxOn("NATIVE_METAL_DISABLE_DESTROY_QUEUE"),
+@@ -7747,7 +7756,8 @@ nmv2_ios_root_unlocked:
+                                    nmxOn("NATIVE_METAL_DISABLE_SEED_CACHE"),
+                                    nmxOn("NATIVE_METAL_DISABLE_USERESOURCE_SP_STAGES"),
+                                    nmxOn("NATIVE_METAL_DISABLE_CS_TEX_MEMBARRIER"),
+-                                   nmxOn("NATIVE_METAL_DISABLE_SCOPED_FENCE_SYNC"));
++                                   nmxOn("NATIVE_METAL_DISABLE_SCOPED_FENCE_SYNC"),
++                                   nmxOn("NATIVE_METAL_DISABLE_CACHE_CLEAN_ONLY"));
+                         }
+                     }
+                 }
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index adb0ad4..6bcad01 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -45,6 +45,27 @@ fn disable_cs_tex_membarrier() -> bool {
+     })
+ }
+ 
++/// Pure env-value predicate for the cache-clean-only indirect tag off-switch
++/// (adapted from 06331be (A7xx) to A840, upstream UniXNU/NativeMetal 06331be,
++/// squashed in e82098e; MIT at that sha): unset / empty / "0" leave it on.
++fn disable_cache_clean_only_from(value: Option<&str>) -> bool {
++    matches!(value, Some(v) if !v.is_empty() && v != "0")
++}
++
++/// Cache-clean-only indirect tag off-switch (`NATIVE_METAL_DISABLE_CACHE_CLEAN_ONLY`;
++/// the ObjC boot word `nm-cache-clean-only=0` sets it to "1" at dylib load).
++#[inline]
++fn disable_cache_clean_only() -> bool {
++    static FLAG: OnceLock<bool> = OnceLock::new();
++    *FLAG.get_or_init(|| {
++        disable_cache_clean_only_from(
++            std::env::var("NATIVE_METAL_DISABLE_CACHE_CLEAN_ONLY")
++                .ok()
++                .as_deref(),
++        )
++    })
++}
++
+ std::thread_local! {
+     static LAST_REJECT_DETAIL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+ }
+@@ -6201,17 +6222,30 @@ impl CommandPlan {
+                         .checked_add(indirect_offset)
+                         .ok_or(EmitStatus::BoundsOverflow)?;
+                     // CP_EXEC_CS_INDIRECT reads indirect_buffer via CP PFP/ME directly from DDR
+-                    // (bypassing L2 UCHE), so require ALL_COMMANDS rather than COMPUTE to ensure
+-                    // CACHE_CLEAN flushes any prior compute writes out of UCHE!
++                    // (bypassing L2 UCHE; Mesa TU_ACCESS_SYSMEM_READ), so the barrier only needs
++                    // writeback of prior writes out of UCHE. Tag TOP_OF_PIPE + INDIRECT_READ
++                    // (resource_hints bit 4, 16u) so the A840 per-domain FastSync barrier emits
++                    // CACHE_CLEAN + WFI with no CACHE_INVALIDATE7/CCU_INVALIDATE there (adapted
++                    // from 06331be (A7xx) to A840); everywhere else the tagged barrier still
++                    // takes the full flush. Off-switch restores ALL_COMMANDS untagged.
++                    let disable_ind_clean = disable_cache_clean_only();
++                    let before_ind_bar = commands.len();
+                     emit_barrier_if_needed(
+                         hazards,
+                         &mut commands,
+                         cur_pass_id,
+                         cur_pass_unsplittable,
+                         indirect_buffer,
+-                        stage_mask::ALL_COMMANDS,
++                        if disable_ind_clean {
++                            stage_mask::ALL_COMMANDS
++                        } else {
++                            stage_mask::TOP_OF_PIPE
++                        },
+                         ACCESS_READ,
+                     );
++                    if !disable_ind_clean && commands.len() > before_ind_bar {
++                        commands[before_ind_bar].inline_args[2] |= 16u64;
++                    }
+                     let mut bindless_va = 0u64;
+                     let mut bindless_ridx = None;
+                     if let Some(pool) = bindless_pool {
+@@ -10803,6 +10837,42 @@ mod occlusion_query_tests {
+             "UseResource write -> Blit fill must barrier [SP, BLIT]"
+         );
+     }
++
++    #[test]
++    fn indirect_dispatch_barrier_tagged_clean_only() {
++        // Cache-clean-only indirect tag, adapted from 06331be (A7xx) to A840: a
++        // DispatchComputeIndirect after a write to the indirect buffer barriers with
++        // dst TOP_OF_PIPE and resource_hints bit 4 (16u, INDIRECT_READ) set on top of
++        // the buffer hint (4), so the A840 per-domain barrier can CACHE_CLEAN + WFI
++        // with no CACHE_INVALIDATE7/CCU_INVALIDATE. Off-switch predicate checked
++        // pure (the OnceLock env read itself is process-wide, like the SP-stage one).
++        assert!(!disable_cache_clean_only_from(None));
++        assert!(!disable_cache_clean_only_from(Some("")));
++        assert!(!disable_cache_clean_only_from(Some("0")));
++        assert!(disable_cache_clean_only_from(Some("1")));
++
++        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
++        let ind = reg_buf(&mut reg, 11, 4096);
++        let cs_pso = reg_buf(&mut reg, 12, 4096);
++
++        let mut plan = CommandPlan::new(80, BackendKind::XnuAdreno, 0, 0);
++        plan.use_resource(ind, ACCESS_WRITE);
++        plan.bind_compute_pipeline(cs_pso, 0, 8, 8, 1, 1);
++        plan.dispatch_compute_indirect(ind, 0, [8, 8, 1], 0, None, Vec::new(), Vec::new())
++            .unwrap();
++
++        let mut cache = CacheOwnershipTracker::default();
++        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++        let (cmds, _) = decode_batch(&frozen.batch_bytes);
++        assert!(
++            cmds.iter().any(|c| {
++                c.opcode == CommandOpcode::Barrier as u16
++                    && c.inline_args[1] as u32 == stage_mask::TOP_OF_PIPE
++                    && (c.inline_args[2] & 16) != 0
++            }),
++            "DispatchComputeIndirect must tag TOP_OF_PIPE + INDIRECT_READ (16u)"
++        );
++    }
+ }
+ 
+ #[cfg(test)]
+-- 
+2.43.0
+

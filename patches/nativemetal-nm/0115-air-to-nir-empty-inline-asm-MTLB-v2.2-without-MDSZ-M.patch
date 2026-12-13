@@ -1,0 +1,884 @@
+From e9db3b9e0dfb8ae66294a7e247157c3f0a57d7eb Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 07:40:25 +0200
+Subject: [PATCH 2/6] air-to-nir: empty inline asm, MTLB v2.2 without MDSZ,
+ METADATA_OLD_NODE (N3 from NativeMetal e82098e)
+
+Three chip-neutral parser changes taken from NativeMetal 7fe4330 (squashed in e82098e): an empty
+inline-asm call is a no-op and a non-empty one is rejected (bitcode codes 18/23/28/30), MTLB v2.2
+libraries without MDSZ infer each span from the OFFT table, and legacy METADATA_OLD_NODE records
+are read. ANGLE/Chromium (empty asm) and SDL3 legacy metallibs compile instead of failing.
+No off-word: previously failing libraries now load; non-empty asm stays rejected. Compiler cache
+revision v36 / up69.
+
+Source MIT (per-commit sha before the BSD-2-Clause-Patent switch). Host: test_air_v6_unit 41 PASS,
+the same 2 known failures as the baseline; synthetic v2.2-without-MDSZ library parses (test_corpus_parse).
+---
+ .../include/air_to_nir/air_module.hpp         |   7 +-
+ .../include/air_to_nir/compiler_revision.h    |   2 +-
+ cpp/air-to-nir/src/air_to_nir.cpp             |  22 +
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp        |   6 +-
+ cpp/air-to-nir/src/bitcode_reader.cpp         | 123 +++++-
+ cpp/air-to-nir/src/mtlb_parser.cpp            |  94 ++++-
+ cpp/air-to-nir/tests/test_air_v6_unit.cpp     | 397 +++++++++++++++++-
+ 7 files changed, 622 insertions(+), 29 deletions(-)
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_module.hpp b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+index 490e846..4b5c9d0 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -54,18 +54,21 @@ enum class ValueKind : uint8_t {
+     ConstExprCast,
+     ConstExprBinOp,
+     ConstExprGep,
++    ConstInlineAsm,
+     Instruction,
+ };
+ 
+ struct AirConstant {
+     ValueKind kind = ValueKind::Invalid;
+     uint32_t type_id = 0;
+-    uint64_t int_val = 0;          // Also raw IEEE bits for half (16b) / float (32b) / double (64b)
++    uint64_t int_val = 0;          // Also raw IEEE bits for half (16b) / float (32b) / double (64b) or inline-asm flags
+     std::vector<uint32_t> elems;   // Aggregate member value IDs, or ConstExpr operands
+     std::vector<uint64_t> data;    // ConstDataSeq raw elements
+-    uint32_t opcode = 0;           // ConstExpr cast/binop opcode
++    uint32_t opcode = 0;           // ConstExpr cast/binop opcode, or explicit CST_INLINEASM fn type ID
+     uint32_t gep_src_type = 0;     // ConstExpr GEP source element type
+     bool gep_inbounds = false;
++    std::string inline_asm;        // ConstInlineAsm assembly template string
++    std::string inline_asm_constraints; // ConstInlineAsm constraint string
+ };
+ 
+ struct AirGlobalVar {
+diff --git a/cpp/air-to-nir/include/air_to_nir/compiler_revision.h b/cpp/air-to-nir/include/air_to_nir/compiler_revision.h
+index 2bd4e56..5a40628 100644
+--- a/cpp/air-to-nir/include/air_to_nir/compiler_revision.h
++++ b/cpp/air-to-nir/include/air_to_nir/compiler_revision.h
+@@ -17,7 +17,7 @@
+ // NM_AIR_DISABLE_PREAMBLE_CONSTS; each ends with the suffix below. NM_AIR_COMPILER_REVISION is the default one (both
+ // switches unset).
+ #define NM_AIR_ICELAND_REVISION_SUFFIX "+iceland-" NM_ICELAND_BUILD_TAG
+-#define NM_AIR_COMPILER_REVISION_BASE "air-to-nir-v35-a750r3-up68-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276+47185"
++#define NM_AIR_COMPILER_REVISION_BASE "air-to-nir-v36-a750r3-up69-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276+47185"
+ #define NM_AIR_COMPILER_REVISION NM_AIR_COMPILER_REVISION_BASE NM_AIR_ICELAND_REVISION_SUFFIX
+ 
+ #ifdef __cplusplus
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 1095bda..159dfd0 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -7054,6 +7054,28 @@ private:
+                 return true;
+             }
+             case InstKind::Call: {
++                if (const AirConstant *callee_c = cur_mod_->lookup_constant(&fn, inst.callee_val_id);
++                    callee_c && callee_c->kind == ValueKind::ConstInlineAsm) {
++                    // Chromium / ANGLE Metal injects empty side-effect inline asm (`__asm__("")`)
++                    // inside GLSL->MSL loops to preserve forward progress. Lower an exact empty
++                    // void/0-arg inline asm barrier as a no-op; reject any non-empty template,
++                    // constraints, arguments, or return value honestly under Contract 7.
++                    bool fn_ret_is_void = true;
++                    if (inst.aux_type_id < cur_mod_->types.size() &&
++                        cur_mod_->types[inst.aux_type_id].kind == TypeKind::Function) {
++                        const uint32_t rtid = cur_mod_->types[inst.aux_type_id].elem_type;
++                        fn_ret_is_void = (rtid < cur_mod_->types.size() &&
++                                          cur_mod_->types[rtid].kind == TypeKind::Void);
++                    }
++                    if (callee_c->inline_asm.empty() && callee_c->inline_asm_constraints.empty() &&
++                        inst.value_id == 0 && inst.operands.empty() && fn_ret_is_void) {
++                        return true;
++                    }
++                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
++                                "unsupported inline assembly call (asm=\"" + callee_c->inline_asm +
++                                    "\", constraints=\"" + callee_c->inline_asm_constraints + "\")");
++                }
++
+                 std::vector<AirVal> cargs;
+                 cargs.reserve(inst.operands.size());
+                 for (uint32_t op_id : inst.operands) cargs.push_back(get_val(fn, vals, op_id));
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 329ee0d..6ff5612 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -42,11 +42,11 @@ bool preamble_consts_disabled() {
+ // iceland CACHEKEY (patch 0032): each revision ends "+iceland-<build tag>", see air_to_nir/compiler_revision.h
+ constexpr const char *kRevisionAliasRtPre = NM_AIR_COMPILER_REVISION;
+ constexpr const char *kRevisionNoAliasRtPre =
+-    "air-to-nir-v35-a750r3-up68-noaliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276+47185" NM_AIR_ICELAND_REVISION_SUFFIX;
++    "air-to-nir-v36-a750r3-up69-noaliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276+47185" NM_AIR_ICELAND_REVISION_SUFFIX;
+ constexpr const char *kRevisionAliasRtNoPre =
+-    "air-to-nir-v35-a750r3-up68-aliasrt-nopreimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276+47185" NM_AIR_ICELAND_REVISION_SUFFIX;
++    "air-to-nir-v36-a750r3-up69-aliasrt-nopreimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276+47185" NM_AIR_ICELAND_REVISION_SUFFIX;
+ constexpr const char *kRevisionNoAliasRtNoPre =
+-    "air-to-nir-v35-a750r3-up68-noaliasrt-nopreimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276+47185" NM_AIR_ICELAND_REVISION_SUFFIX;
++    "air-to-nir-v36-a750r3-up69-noaliasrt-nopreimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276+47185" NM_AIR_ICELAND_REVISION_SUFFIX;
+ 
+ char *dup_string(const std::string &s, size_t *out_len = nullptr) {
+     if (s.empty()) {
+diff --git a/cpp/air-to-nir/src/bitcode_reader.cpp b/cpp/air-to-nir/src/bitcode_reader.cpp
+index 4d447a8..fb4dbe2 100644
+--- a/cpp/air-to-nir/src/bitcode_reader.cpp
++++ b/cpp/air-to-nir/src/bitcode_reader.cpp
+@@ -81,12 +81,16 @@ enum ConstantsCode : uint32_t {
+     CST_CE_INSERTELT = 15,
+     CST_CE_SHUFFLEVEC = 16,
+     CST_CE_CMP = 17,
++    CST_INLINEASM_OLD = 18,
+     CST_CE_INBOUNDS_GEP = 20,
+     CST_DATA = 22,
++    CST_INLINEASM_OLD2 = 23,
+     CST_CE_GEP_WITH_INRANGE_INDEX_OLD = 24,
+     CST_CE_UNOP = 25,
+     CST_POISON = 26,
+     CST_CE_GEP = 27,
++    CST_INLINEASM_OLD3 = 28,
++    CST_INLINEASM = 30,
+ };
+ 
+ enum FunctionCode : uint32_t {
+@@ -132,6 +136,7 @@ enum MetadataCode : uint32_t {
+     MD_NAME = 4,
+     MD_DISTINCT_NODE = 5,
+     MD_KIND = 6,
++    MD_OLD_NODE = 8,
+     MD_NAMED_NODE = 10,
+     MD_ATTACHMENT = 11,
+     MD_STRINGS = 35,
+@@ -319,13 +324,33 @@ public:
+             }
+         }
+ 
++        // Materialize value operands referenced by legacy LLVM 3.x / AIR 1.x METADATA_OLD_NODE
++        // records after all METADATA_BLOCKs finish so 1-based metadata IDs are never shifted.
++        for (const auto &dv : deferred_old_md_values_) {
++            const uint32_t new_md_id = static_cast<uint32_t>(mod_.metadata.size());
++            AirMetadata vmd;
++            vmd.kind = MdKind::Value;
++            vmd.val_type_id = dv.val_type_id;
++            vmd.val_id = dv.val_id;
++            mod_.metadata.push_back(std::move(vmd));
++            mod_.metadata[dv.node_md_id].operands[dv.op_idx] = new_md_id;
++        }
++
+         return true;
+     }
+ 
+ private:
++    struct DeferredOldMdVal {
++        uint32_t node_md_id = 0;
++        uint32_t op_idx = 0;
++        uint32_t val_type_id = 0;
++        uint32_t val_id = 0;
++    };
++
+     BitReader br_;
+     AirModule &mod_;
+     std::unordered_map<uint32_t, std::vector<AbbrevDef>> blockinfo_abbrevs_;
++    std::vector<DeferredOldMdVal> deferred_old_md_values_;
+     uint32_t mod_version_ = 0;
+     size_t next_fn_body_idx_ = 0;
+ 
+@@ -820,6 +845,58 @@ private:
+                         push_const(std::move(c));
+                         return true;
+                     }
++                    case CST_INLINEASM_OLD:
++                    case CST_INLINEASM_OLD2:
++                    case CST_INLINEASM_OLD3:
++                    case CST_INLINEASM: {
++                        // CST_INLINEASM_OLD/OLD2/OLD3: [flags, asm_len, asm_chars..., constr_len, constr_chars...]
++                        // CST_INLINEASM (30):          [fnty, flags, asm_len, asm_chars..., constr_len, constr_chars...]
++                        const bool has_fnty = (rec.code == CST_INLINEASM);
++                        const size_t min_vals = has_fnty ? 4u : 3u;
++                        if (rec.vals.size() < min_vals) {
++                            e = "CST_INLINEASM malformed";
++                            return false;
++                        }
++                        size_t idx = 0;
++                        uint32_t explicit_fnty = UINT32_MAX;
++                        if (has_fnty) {
++                            const uint64_t fnty = rec.vals[idx++];
++                            if (fnty >= mod_.types.size()) {
++                                e = "CST_INLINEASM invalid function type ID";
++                                return false;
++                            }
++                            explicit_fnty = static_cast<uint32_t>(fnty);
++                        }
++                        const uint64_t flags = rec.vals[idx++];
++                        const uint64_t asm_len = rec.vals[idx++];
++                        if (asm_len > rec.vals.size() - idx) {
++                            e = "CST_INLINEASM asm string out of bounds";
++                            return false;
++                        }
++                        AirConstant c;
++                        c.kind = ValueKind::ConstInlineAsm;
++                        c.int_val = flags;
++                        c.opcode = explicit_fnty;
++                        c.inline_asm.reserve(static_cast<size_t>(asm_len));
++                        for (uint64_t i = 0; i < asm_len; ++i) {
++                            c.inline_asm.push_back(static_cast<char>(rec.vals[idx++] & 0xFFu));
++                        }
++                        if (idx >= rec.vals.size()) {
++                            e = "CST_INLINEASM missing constraint string length";
++                            return false;
++                        }
++                        const uint64_t constr_len = rec.vals[idx++];
++                        if (constr_len > rec.vals.size() - idx) {
++                            e = "CST_INLINEASM constraint string out of bounds";
++                            return false;
++                        }
++                        c.inline_asm_constraints.reserve(static_cast<size_t>(constr_len));
++                        for (uint64_t i = 0; i < constr_len; ++i) {
++                            c.inline_asm_constraints.push_back(static_cast<char>(rec.vals[idx++] & 0xFFu));
++                        }
++                        push_const(std::move(c));
++                        return true;
++                    }
+                     default: {
+                         // Preserve value table numbering even for rare const exprs; lowering will flag if used.
+                         AirConstant c;
+@@ -897,6 +974,38 @@ private:
+                         mod_.metadata.push_back(std::move(md));
+                         return true;
+                     }
++                    case MD_OLD_NODE: {
++                        if ((rec.vals.size() & 1u) != 0u) {
++                            e = "MD_OLD_NODE odd operand count";
++                            return false;
++                        }
++                        AirMetadata md;
++                        md.kind = MdKind::Node;
++                        const uint32_t node_md_id = static_cast<uint32_t>(mod_.metadata.size());
++                        md.operands.reserve(rec.vals.size() / 2u);
++                        for (size_t i = 0; i + 1 < rec.vals.size(); i += 2) {
++                            const uint64_t tid = rec.vals[i];
++                            const uint64_t vid = rec.vals[i + 1];
++                            if (tid >= mod_.types.size()) {
++                                e = "MD_OLD_NODE invalid type ID";
++                                return false;
++                            }
++                            const TypeKind tk = mod_.types[static_cast<size_t>(tid)].kind;
++                            if (tk == TypeKind::Metadata) {
++                                md.operands.push_back(static_cast<uint32_t>(vid) + 1u);
++                            } else if (tk == TypeKind::Void) {
++                                md.operands.push_back(0u);
++                            } else {
++                                const uint32_t op_idx = static_cast<uint32_t>(md.operands.size());
++                                md.operands.push_back(0u);
++                                deferred_old_md_values_.push_back(
++                                    DeferredOldMdVal{node_md_id, op_idx, static_cast<uint32_t>(tid),
++                                                     static_cast<uint32_t>(vid)});
++                            }
++                        }
++                        mod_.metadata.push_back(std::move(md));
++                        return true;
++                    }
+                     case MD_NAME:
+                         pending_md_name = vals_to_string(rec.vals);
+                         return true;
+@@ -1398,11 +1507,19 @@ private:
+                         }
+                         uint32_t ftid = explicit_ftid;
+                         if (ftid == 0 && callee_tid < mod_.types.size()) {
+-                            if (mod_.types[callee_tid].kind == TypeKind::Pointer)
++                            if (mod_.types[callee_tid].kind == TypeKind::Pointer && !mod_.types[callee_tid].is_opaque_ptr)
+                                 ftid = mod_.types[callee_tid].elem_type;
+-                            else
++                            else if (mod_.types[callee_tid].kind == TypeKind::Function)
+                                 ftid = callee_tid;
+                         }
++                        if (ftid == 0) {
++                            if (const AirConstant *cc = mod_.lookup_constant(fn, callee);
++                                cc && cc->kind == ValueKind::ConstInlineAsm &&
++                                cc->opcode < mod_.types.size() &&
++                                mod_.types[cc->opcode].kind == TypeKind::Function) {
++                                ftid = cc->opcode;
++                            }
++                        }
+                         const AirType *ft = (ftid < mod_.types.size() && mod_.types[ftid].kind == TypeKind::Function)
+                                                 ? &mod_.types[ftid]
+                                                 : nullptr;
+@@ -1788,7 +1905,7 @@ const AirValueRef *AirModule::lookup_value(const AirFunction *fn, uint32_t val_i
+ const AirConstant *AirModule::lookup_constant(const AirFunction *fn, uint32_t val_id) const {
+     const AirValueRef *ref = lookup_value(fn, val_id);
+     if (!ref) return nullptr;
+-    if (ref->kind < ValueKind::ConstNull || ref->kind > ValueKind::ConstExprGep) return nullptr;
++    if (ref->kind < ValueKind::ConstNull || ref->kind > ValueKind::ConstInlineAsm) return nullptr;
+     if (val_id < values.size()) {
+         return ref->index < constants.size() ? &constants[ref->index] : nullptr;
+     }
+diff --git a/cpp/air-to-nir/src/mtlb_parser.cpp b/cpp/air-to-nir/src/mtlb_parser.cpp
+index 6b169ad..d8a3ffd 100644
+--- a/cpp/air-to-nir/src/mtlb_parser.cpp
++++ b/cpp/air-to-nir/src/mtlb_parser.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #include "air_to_nir/mtlb_parser.hpp"
+ 
++#include <algorithm>
+ #include <cstring>
+ #include <tuple>
+ 
+@@ -254,10 +255,16 @@ bool parse_mtlb(const uint8_t *data, size_t size, bool verify_sha256,
+     }
+     const size_t list_end = cur + fn_sec_len;
+ 
+-    out.functions.reserve(fn_count);
+-    const uint8_t *last_verified_ptr = nullptr;
+-    size_t last_verified_len = 0;
+-    uint8_t last_verified_sha[32] = {};
++    struct PendingFn {
++        MtlbFunctionEntry fn;
++        bool has_hash = false;
++        bool has_offt = false;
++        bool has_mdsz = false;
++        uint64_t mod_rel_off = 0;
++        uint64_t mod_size = 0;
++    };
++    std::vector<PendingFn> pending;
++    pending.reserve(fn_count);
+ 
+     for (uint32_t i = 0; i < fn_count; ++i) {
+         if (!inside(cur, 4, list_end)) {
+@@ -272,9 +279,9 @@ bool parse_mtlb(const uint8_t *data, size_t size, bool verify_sha256,
+         const size_t rec_end = cur + rec_size;
+         size_t p = cur + 4;
+ 
+-        MtlbFunctionEntry fn;
+-        bool has_name = false, has_type = false, has_hash = false, has_offt = false, has_mdsz = false;
+-        uint64_t mod_rel_off = 0, mod_size = 0;
++        PendingFn entry;
++        MtlbFunctionEntry &fn = entry.fn;
++        bool has_name = false, has_type = false;
+         bool terminated = false;
+ 
+         while (p < rec_end) {
+@@ -313,15 +320,15 @@ bool parse_mtlb(const uint8_t *data, size_t size, bool verify_sha256,
+             } else if (tag == tag4('H', 'A', 'S', 'H')) {
+                 if (tlen != 32) { err = "invalid HASH tag length"; return false; }
+                 std::memcpy(fn.sha256, val, 32);
+-                has_hash = true;
++                entry.has_hash = true;
+             } else if (tag == tag4('O', 'F', 'F', 'T')) {
+                 if (tlen != 24) { err = "invalid OFFT tag length"; return false; }
+-                mod_rel_off = le64(val + 16);
+-                has_offt = true;
++                entry.mod_rel_off = le64(val + 16);
++                entry.has_offt = true;
+             } else if (tag == tag4('M', 'D', 'S', 'Z')) {
+                 if (tlen != 8) { err = "invalid MDSZ tag length"; return false; }
+-                mod_size = le64(val);
+-                has_mdsz = true;
++                entry.mod_size = le64(val);
++                entry.has_mdsz = true;
+             } else if (tag == tag4('V', 'E', 'R', 'S')) {
+                 if (tlen == 8) {
+                     fn.air_major = le16(val + 0);
+@@ -337,15 +344,69 @@ bool parse_mtlb(const uint8_t *data, size_t size, bool verify_sha256,
+             return false;
+         }
+ 
+-        if (has_offt && has_mdsz && mod_size > 0) {
+-            if (mod_rel_off > bc_sec_len || mod_size > bc_sec_len - mod_rel_off) {
++        pending.push_back(std::move(entry));
++        cur = rec_end;
++    }
++
++    // Legacy MTLB archives (<= v2.2, e.g. SDL3 embedded Metal shaders) omit the MDSZ tag;
++    // each module spans from its OFFT bitcode offset up to the next distinct module offset
++    // (or the end of the bitcode section), including 16-byte inter-module alignment padding
++    // covered by the function's HASH digest.
++    std::vector<uint64_t> unique_bc_offs;
++    bool any_missing_mdsz = false;
++    for (const auto &entry : pending) {
++        if (entry.has_offt && !entry.has_mdsz) {
++            any_missing_mdsz = true;
++            break;
++        }
++    }
++    if (any_missing_mdsz) {
++        unique_bc_offs.reserve(pending.size());
++        for (const auto &entry : pending) {
++            if (entry.has_offt && entry.mod_rel_off < bc_sec_len) {
++                unique_bc_offs.push_back(entry.mod_rel_off);
++            }
++        }
++        std::sort(unique_bc_offs.begin(), unique_bc_offs.end());
++        unique_bc_offs.erase(std::unique(unique_bc_offs.begin(), unique_bc_offs.end()), unique_bc_offs.end());
++    }
++
++    out.functions.reserve(fn_count);
++    const uint8_t *last_verified_ptr = nullptr;
++    size_t last_verified_len = 0;
++    uint8_t last_verified_sha[32] = {};
++
++    for (auto &entry : pending) {
++        MtlbFunctionEntry &fn = entry.fn;
++        uint64_t mod_size = entry.mod_size;
++        bool has_module = false;
++
++        if (entry.has_offt && entry.has_mdsz) {
++            has_module = (mod_size > 0);
++        } else if (entry.has_offt && !entry.has_mdsz && bc_sec_len > 0) {
++            if (entry.mod_rel_off > bc_sec_len) {
+                 err = "MTLB function bitcode offset/size out of bounds";
+                 return false;
+             }
+-            const uint8_t *wrapper = s + bc_sec_off + static_cast<size_t>(mod_rel_off);
++            if (entry.mod_rel_off < bc_sec_len) {
++                auto next_it = std::upper_bound(unique_bc_offs.begin(), unique_bc_offs.end(), entry.mod_rel_off);
++                const uint64_t next_off = (next_it != unique_bc_offs.end())
++                                              ? *next_it
++                                              : static_cast<uint64_t>(bc_sec_len);
++                mod_size = next_off - entry.mod_rel_off;
++                has_module = (mod_size > 0);
++            }
++        }
++
++        if (has_module) {
++            if (entry.mod_rel_off > bc_sec_len || mod_size > bc_sec_len - entry.mod_rel_off) {
++                err = "MTLB function bitcode offset/size out of bounds";
++                return false;
++            }
++            const uint8_t *wrapper = s + bc_sec_off + static_cast<size_t>(entry.mod_rel_off);
+             const size_t wlen = static_cast<size_t>(mod_size);
+ 
+-            if (verify_sha256 && has_hash) {
++            if (verify_sha256 && entry.has_hash) {
+                 if (wrapper == last_verified_ptr && wlen == last_verified_len) {
+                     if (std::memcmp(last_verified_sha, fn.sha256, 32) != 0) {
+                         err = "MTLB module SHA-256 mismatch on shared wrapper";
+@@ -377,7 +438,6 @@ bool parse_mtlb(const uint8_t *data, size_t size, bool verify_sha256,
+         }
+ 
+         out.functions.push_back(std::move(fn));
+-        cur = rec_end;
+     }
+ 
+     return true;
+diff --git a/cpp/air-to-nir/tests/test_air_v6_unit.cpp b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+index e8f7c7e..2fad380 100644
+--- a/cpp/air-to-nir/tests/test_air_v6_unit.cpp
++++ b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+@@ -1641,9 +1641,9 @@ bool test_v10_constant_buffer_size_routing(struct ir3_compiler *ir3) {
+ 
+     // iceland CACHEKEY: the revision now ends "+iceland-<build tag>" (air_to_nir/compiler_revision.h)
+     if (std::strcmp(nm_air_compiler_revision(), NM_AIR_COMPILER_REVISION) != 0 ||
+-        std::strncmp(nm_air_compiler_revision(), "air-to-nir-v35-a750r3-up68-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276+47185+iceland-",
+-                     sizeof("air-to-nir-v35-a750r3-up68-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276+47185+iceland-") - 1) != 0) {
+-        std::fprintf(stderr, "[FAIL] v10 const-buf expected v35-a750r3-up68 compiler revision for cache invalidation, got '%s'\n",
++        std::strncmp(nm_air_compiler_revision(), "air-to-nir-v36-a750r3-up69-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276+47185+iceland-",
++                     sizeof("air-to-nir-v36-a750r3-up69-aliasrt-preimm+mesa-1b7dfc3d56f45fedf0c2c76cf12c6804b3c45e49+47224+47276+47185+iceland-") - 1) != 0) {
++        std::fprintf(stderr, "[FAIL] v10 const-buf expected v36-a750r3-up69 compiler revision for cache invalidation, got '%s'\n",
+                      nm_air_compiler_revision());
+         return false;
+     }
+@@ -5354,6 +5354,394 @@ bool test_v23_quadgroup_sysvals_metadata_and_lowering(struct ir3_compiler *ir3)
+     return true;
+ }
+ 
++// 32. v24: Steam/Chromium ANGLE empty inline asm (`__asm__("")`) no-op lowering + Contract 7 rejection
++bool test_v24_inline_asm_noop_and_contract7_guard(struct ir3_compiler *ir3) {
++    auto run_case = [&](const std::string &asm_str, const std::string &constr_str,
++                        bool non_void, bool pass_arg) -> LoweringResult {
++        ModBuilder mb;
++        const uint32_t tv = mb.t_void();
++        const uint32_t ti32 = mb.t_int(32);
++        const uint32_t ti1 = mb.t_int(1);
++        const uint32_t tf32 = mb.t_float();
++        const uint32_t tv4f = mb.t_vec(tf32, 4);
++        const uint32_t asm_fn_t = mb.t_fn(non_void ? ti32 : tv, pass_arg ? std::vector<uint32_t>{ti32} : std::vector<uint32_t>{});
++        const uint32_t asm_ptr_t = mb.t_ptr(asm_fn_t, 0);
++        const uint32_t main_t = mb.t_fn(tv4f, {ti32});
++        const uint32_t fidx = mb.add_func("v24_inline_asm_fs", main_t, false);
++
++        const uint32_t c0 = mb.add_const_int(ti32, 0);
++        const uint32_t c1 = mb.add_const_int(ti32, 1);
++        const uint32_t c4 = mb.add_const_int(ti32, 4);
++        const uint32_t cz4 = mb.add_const_null(tv4f);
++        const uint32_t cf1 = mb.add_const_float(tf32, 1.0f);
++
++        AirConstant ac;
++        ac.kind = ValueKind::ConstInlineAsm;
++        ac.type_id = asm_ptr_t;
++        ac.int_val = 1u; // hasSideEffects
++        ac.opcode = asm_fn_t;
++        ac.inline_asm = asm_str;
++        ac.inline_asm_constraints = constr_str;
++        const uint32_t ac_idx = static_cast<uint32_t>(mb.mod.constants.size());
++        mb.mod.constants.push_back(std::move(ac));
++        const uint32_t asm_vid = static_cast<uint32_t>(mb.mod.values.size());
++        mb.mod.values.push_back(AirValueRef{ValueKind::ConstInlineAsm, asm_ptr_t, ac_idx});
++
++        // 3-block loop: bb0 (entry) -> bb1 (loop body with inline asm) -> bb2 (exit)
++        mb.begin_func_body(fidx, 3);
++        const uint32_t limit_arg = mb.mod.functions[fidx].arg_value_ids[0];
++        {
++            AirInst br{}; br.kind = InstKind::Br; br.br_is_cond = false; br.br_true_bb = 1;
++            mb.emit(fidx, 0, br, false);
++        }
++        {
++            AirInst phi{}; phi.kind = InstKind::Phi; phi.type_id = ti32;
++            phi.phi = {{c0, 0}};
++            const uint32_t iv = mb.emit(fidx, 1, phi);
++
++            AirInst call{}; call.kind = InstKind::Call;
++            call.type_id = non_void ? ti32 : tv;
++            call.aux_type_id = asm_fn_t;
++            call.callee_val_id = asm_vid;
++            if (pass_arg) call.operands = {iv};
++            mb.emit(fidx, 1, call, non_void);
++
++            AirInst add{}; add.kind = InstKind::BinOp; add.opcode = 0; add.type_id = ti32; add.operands = {iv, c1};
++            const uint32_t iv_next = mb.emit(fidx, 1, add);
++            mb.mod.functions[fidx].blocks[1].insts[0].phi.push_back({iv_next, 1});
++
++            AirInst cmp{}; cmp.kind = InstKind::Cmp; cmp.opcode = 40; /* ICMP_SLT */ cmp.type_id = ti1;
++            cmp.operands = {iv_next, limit_arg};
++            const uint32_t cond = mb.emit(fidx, 1, cmp);
++
++            AirInst br{}; br.kind = InstKind::Br; br.br_is_cond = true; br.br_cond_val = cond;
++            br.br_true_bb = 1; br.br_false_bb = 2;
++            mb.emit(fidx, 1, br, false);
++        }
++        {
++            (void)c4;
++            AirInst ins{}; ins.kind = InstKind::InsertElement; ins.type_id = tv4f; ins.operands = {cz4, cf1, c0};
++            const uint32_t out_v = mb.emit(fidx, 2, ins);
++            AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv4f; ret.operands = {out_v};
++            mb.emit(fidx, 2, ret, false);
++        }
++
++        AirEntryPointMeta ep{};
++        ep.stage = AirStage::Fragment;
++        ep.func_val_id = mb.mod.functions[fidx].value_id;
++        ep.func_name = "v24_inline_asm_fs";
++        AirArgMeta a0{}; a0.arg_index = 0; a0.kind = AirArgKind::FragmentInput; a0.interp = AirInterpMode::Flat;
++        a0.stage_io_tag = "user(locn0)"; a0.type_name = "int";
++        ep.inputs = {a0};
++        AirOutputMeta o0{}; o0.kind = AirOutputKind::RenderTarget; o0.rt_index = 0; o0.type_name = "float4";
++        ep.outputs = {o0};
++
++        LoweringOptions opts{};
++        return compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
++    };
++
++    const LoweringResult ok_res = run_case("", "", false, false);
++    if (ok_res.status != NM_AIR_OK || ok_res.ir3_bytes.empty()) {
++        std::fprintf(stderr, "[FAIL] v24 empty inline asm loop failed: st=%d err=%s\n",
++                     ok_res.status, ok_res.error_detail.c_str());
++        return false;
++    }
++    const LoweringResult bad_asm = run_case("nop", "", false, false);
++    const LoweringResult bad_clob = run_case("", "~{memory}", false, false);
++    const LoweringResult bad_arg = run_case("", "", false, true);
++    const LoweringResult bad_ret = run_case("", "", true, false);
++    if (bad_asm.status != NM_AIR_ERR_UNSUPPORTED_OPCODE ||
++        bad_clob.status != NM_AIR_ERR_UNSUPPORTED_OPCODE ||
++        bad_arg.status != NM_AIR_ERR_UNSUPPORTED_OPCODE ||
++        bad_ret.status != NM_AIR_ERR_UNSUPPORTED_OPCODE) {
++        std::fprintf(stderr, "[FAIL] v24 Contract 7 inline asm guards unexpected statuses: %d %d %d %d\n",
++                     bad_asm.status, bad_clob.status, bad_arg.status, bad_ret.status);
++        return false;
++    }
++
++    std::printf("[PASS] v24 inline asm: empty loop barrier -> IR3 (%zuB) + non-empty/arg/ret Contract 7 guards green\n",
++                ok_res.ir3_bytes.size());
++    return true;
++}
++
++// 33. v24: Bitcode reader CST_INLINEASM (30) / CST_INLINEASM_OLD (18) + legacy AIR 1.x MD_OLD_NODE (8)
++bool test_v24_bitcode_inlineasm_and_old_mdnode() {
++    struct BitWriter {
++        std::vector<uint8_t> bytes;
++        uint32_t bitpos = 0;
++
++        void write(unsigned n, uint64_t val) {
++            for (unsigned i = 0; i < n; ++i) {
++                const size_t bi = bitpos >> 3;
++                const unsigned bo = bitpos & 7u;
++                if (bi >= bytes.size()) bytes.push_back(0);
++                if ((val >> i) & 1ull) bytes[bi] |= static_cast<uint8_t>(1u << bo);
++                ++bitpos;
++            }
++        }
++        void write_vbr(unsigned w, uint64_t val) {
++            const uint64_t mask = (1ull << (w - 1u)) - 1u;
++            const uint64_t hi = 1ull << (w - 1u);
++            while (val > mask) {
++                write(w, (val & mask) | hi);
++                val >>= (w - 1u);
++            }
++            write(w, val);
++        }
++        void align32() {
++            while (bitpos & 31u) write(1, 0);
++        }
++        size_t enter_subblock(unsigned cur_aw, uint32_t block_id, unsigned new_aw) {
++            write(cur_aw, 1u); // ENTER_SUBBLOCK
++            write_vbr(8, block_id);
++            write_vbr(4, new_aw);
++            align32();
++            const size_t len_word_byte_off = bytes.size();
++            write(32, 0u); // placeholder word count
++            return len_word_byte_off;
++        }
++        void exit_block(unsigned cur_aw, size_t len_word_byte_off) {
++            write(cur_aw, 0u); // END_BLOCK
++            align32();
++            const uint32_t words = static_cast<uint32_t>((bytes.size() - (len_word_byte_off + 4u)) / 4u);
++            bytes[len_word_byte_off + 0] = static_cast<uint8_t>(words & 0xFFu);
++            bytes[len_word_byte_off + 1] = static_cast<uint8_t>((words >> 8) & 0xFFu);
++            bytes[len_word_byte_off + 2] = static_cast<uint8_t>((words >> 16) & 0xFFu);
++            bytes[len_word_byte_off + 3] = static_cast<uint8_t>((words >> 24) & 0xFFu);
++        }
++        void unabbrev_record(unsigned cur_aw, uint32_t code, const std::vector<uint64_t> &ops) {
++            write(cur_aw, 3u); // UNABBREV_RECORD
++            write_vbr(6, code);
++            write_vbr(6, ops.size());
++            for (uint64_t v : ops) write_vbr(6, v);
++        }
++    };
++
++    auto build_bc = [&](bool corrupt_asm_len) -> std::vector<uint8_t> {
++        BitWriter bw;
++        bw.write(32, 0xdec04342u); // 'B','C',0xc0,0xde
++        const size_t mod_len = bw.enter_subblock(2, 8u /*BLK_MODULE*/, 3);
++        bw.unabbrev_record(3, 1u /*MOD_VERSION*/, {1u});
++
++        // TYPE_BLOCK_NEW (17):
++        //   0: i32, 1: void, 2: fn void(), 3: ptr(fn void()), 4: metadata, 5: opaque ptr
++        const size_t ty_len = bw.enter_subblock(3, 17u, 3);
++        bw.unabbrev_record(3, 1u /*TYPE_NUMENTRY*/, {6u});
++        bw.unabbrev_record(3, 7u /*TYPE_INTEGER*/, {32u});
++        bw.unabbrev_record(3, 2u /*TYPE_VOID*/, {});
++        bw.unabbrev_record(3, 21u /*TYPE_FUNCTION*/, {0u, 1u});
++        bw.unabbrev_record(3, 8u /*TYPE_POINTER*/, {2u, 0u});
++        bw.unabbrev_record(3, 16u /*TYPE_METADATA*/, {});
++        bw.unabbrev_record(3, 25u /*TYPE_OPAQUE_POINTER*/, {0u});
++        bw.exit_block(3, ty_len);
++
++        // MOD_FUNCTION (v1): val_id = 0 -> fn type 3 (ptr to fn void()), non-proto
++        bw.unabbrev_record(3, 8u /*MOD_FUNCTION*/, {3u, 0u, 0u, 0u});
++
++        // VALUE_SYMTAB (14): name val 0 -> "old_entry"
++        const size_t vst_len = bw.enter_subblock(3, 14u, 3);
++        bw.unabbrev_record(3, 1u /*VST_ENTRY*/, {0u, 'o','l','d','_','e','n','t','r','y'});
++        bw.exit_block(3, vst_len);
++
++        // CONSTANTS_BLOCK (11):
++        //   val 1: CST_INLINEASM (30) empty ("", "") with fnty=2
++        //   val 2: CST_INLINEASM_OLD (18) ("nop", "~{memory}")
++        const size_t cst_len = bw.enter_subblock(3, 11u, 3);
++        bw.unabbrev_record(3, 1u /*CST_SETTYPE*/, {5u}); // opaque ptr
++        if (corrupt_asm_len) {
++            bw.unabbrev_record(3, 30u /*CST_INLINEASM*/, {2u, 1u, 999u, 0u});
++        } else {
++            bw.unabbrev_record(3, 30u /*CST_INLINEASM*/, {2u, 1u, 0u, 0u});
++            bw.unabbrev_record(3, 1u /*CST_SETTYPE*/, {3u}); // ptr to fn void()
++            bw.unabbrev_record(3, 18u /*CST_INLINEASM_OLD*/,
++                               {1u, 3u, 'n','o','p', 9u, '~','{','m','e','m','o','r','y','}'});
++        }
++        bw.exit_block(3, cst_len);
++
++        // METADATA_BLOCK (15) with legacy LLVM 3.x MD_OLD_NODE (8):
++        //   md[1] (0-based 0): empty outputs OLD_NODE ()
++        //   md[2] (0-based 1): empty inputs OLD_NODE ()
++        //   md[3] (0-based 2): entry OLD_NODE (ptr(fn) val 0, md 0, md 1)
++        //   named_md "air.kernel" = [2] (-> 1-based md[3])
++        const size_t md_len = bw.enter_subblock(3, 15u, 3);
++        bw.unabbrev_record(3, 8u /*MD_OLD_NODE*/, {});
++        bw.unabbrev_record(3, 8u /*MD_OLD_NODE*/, {});
++        bw.unabbrev_record(3, 8u /*MD_OLD_NODE*/, {3u, 0u, 4u, 0u, 4u, 1u});
++        bw.unabbrev_record(3, 4u /*MD_NAME*/, {'a','i','r','.','k','e','r','n','e','l'});
++        bw.unabbrev_record(3, 10u /*MD_NAMED_NODE*/, {2u});
++        bw.exit_block(3, md_len);
++
++        bw.exit_block(3, mod_len);
++        return bw.bytes;
++    };
++
++    const auto bc_ok = build_bc(false);
++    AirModule mod;
++    std::string err;
++    if (!parse_air_bitcode(bc_ok.data(), bc_ok.size(), mod, err)) {
++        std::fprintf(stderr, "[FAIL] v24 synthetic bitcode parse failed: %s\n", err.c_str());
++        return false;
++    }
++    const AirConstant *c_empty = mod.lookup_constant(nullptr, 1u);
++    const AirConstant *c_old = mod.lookup_constant(nullptr, 2u);
++    if (!c_empty || c_empty->kind != ValueKind::ConstInlineAsm ||
++        !c_empty->inline_asm.empty() || !c_empty->inline_asm_constraints.empty() || c_empty->opcode != 2u ||
++        !c_old || c_old->kind != ValueKind::ConstInlineAsm ||
++        c_old->inline_asm != "nop" || c_old->inline_asm_constraints != "~{memory}") {
++        std::fprintf(stderr, "[FAIL] v24 CST_INLINEASM / CST_INLINEASM_OLD constant decode mismatch\n");
++        return false;
++    }
++    if (!parse_air_metadata(mod, err) || mod.entries.size() != 1 ||
++        mod.entries[0].stage != AirStage::Compute || mod.entries[0].func_name != "old_entry" ||
++        mod.entries[0].func_val_id != 0u) {
++        std::fprintf(stderr, "[FAIL] v24 MD_OLD_NODE metadata parse failed: err=%s entries=%zu\n",
++                     err.c_str(), mod.entries.size());
++        return false;
++    }
++
++    const auto bc_bad = build_bc(true);
++    AirModule mod_bad;
++    std::string err_bad;
++    if (parse_air_bitcode(bc_bad.data(), bc_bad.size(), mod_bad, err_bad)) {
++        std::fprintf(stderr, "[FAIL] v24 expected out-of-bounds CST_INLINEASM asm_len to fail\n");
++        return false;
++    }
++
++    std::printf("[PASS] v24 bitcode_reader: CST_INLINEASM(30), CST_INLINEASM_OLD(18), MD_OLD_NODE(8) & bounds guard green\n");
++    return true;
++}
++
++// 34. v24: Legacy MTLB v2.2 without MDSZ tag (16B padded spans, shared offsets, SHA-256, explicit MDSZ=0)
++bool test_v24_mtlb_v22_without_mdsz() {
++    auto push_u16 = [](std::vector<uint8_t> &v, uint16_t x) {
++        v.push_back(static_cast<uint8_t>(x & 0xFFu));
++        v.push_back(static_cast<uint8_t>((x >> 8) & 0xFFu));
++    };
++    auto push_u32 = [](std::vector<uint8_t> &v, uint32_t x) {
++        for (int i = 0; i < 4; ++i) v.push_back(static_cast<uint8_t>((x >> (i * 8)) & 0xFFu));
++    };
++    auto make_wrapper = [&](uint32_t payload_len, uint32_t pad_bytes) {
++        std::vector<uint8_t> w;
++        push_u32(w, 0x0b17c0deu); // wrapper magic
++        push_u32(w, 0u);          // version
++        push_u32(w, 20u);         // offset
++        push_u32(w, payload_len); // bitcode size
++        push_u32(w, 0u);          // cpu type
++        push_u32(w, 0xdec04342u); // 'B','C',0xc0,0xde
++        for (uint32_t i = 4; i < payload_len; ++i) w.push_back(static_cast<uint8_t>(0xA0u + (i & 0x0Fu)));
++        for (uint32_t i = 0; i < pad_bytes; ++i) w.push_back(0u);
++        return w;
++    };
++
++    // Mod0: 20B wrapper hdr + 8B bitcode + 4B alignment pad = 32B total span
++    // Mod1: 20B wrapper hdr + 12B bitcode + 0B pad = 32B total span (shared by fn_b & fn_c)
++    const auto mod0 = make_wrapper(8u, 4u);
++    const auto mod1 = make_wrapper(12u, 0u);
++    uint8_t sha0[32], sha1[32];
++    sha256_bytes(mod0.data(), mod0.size(), sha0);
++    sha256_bytes(mod1.data(), mod1.size(), sha1);
++
++    struct FnSpec {
++        std::string name;
++        uint8_t type;
++        uint64_t bc_off;
++        const uint8_t *sha;
++        bool emit_mdsz;
++        uint64_t mdsz;
++    };
++    auto build_mtlb = [&](const std::vector<FnSpec> &specs) {
++        std::vector<uint8_t> fn_sec;
++        push_u32(fn_sec, static_cast<uint32_t>(specs.size()));
++        const size_t list_start = fn_sec.size();
++        for (const auto &sp : specs) {
++            std::vector<uint8_t> body;
++            auto add_tag = [&](const char tag[4], const void *p, uint16_t len) {
++                body.insert(body.end(), tag, tag + 4);
++                push_u16(body, len);
++                const auto *bp = static_cast<const uint8_t *>(p);
++                body.insert(body.end(), bp, bp + len);
++            };
++            std::string nm = sp.name;
++            nm.push_back('\0');
++            add_tag("NAME", nm.data(), static_cast<uint16_t>(nm.size()));
++            add_tag("TYPE", &sp.type, 1);
++            if (sp.sha) add_tag("HASH", sp.sha, 32);
++            uint8_t offt[24] = {};
++            for (int i = 0; i < 8; ++i) offt[16 + i] = static_cast<uint8_t>((sp.bc_off >> (i * 8)) & 0xFFu);
++            add_tag("OFFT", offt, 24);
++            if (sp.emit_mdsz) {
++                uint8_t mdb[8] = {};
++                for (int i = 0; i < 8; ++i) mdb[i] = static_cast<uint8_t>((sp.mdsz >> (i * 8)) & 0xFFu);
++                add_tag("MDSZ", mdb, 8);
++            }
++            body.insert(body.end(), {'E','N','D','T'});
++            push_u32(fn_sec, static_cast<uint32_t>(4u + body.size()));
++            fn_sec.insert(fn_sec.end(), body.begin(), body.end());
++        }
++        const size_t fn_list_len = fn_sec.size() - list_start;
++
++        std::vector<uint8_t> bc_sec;
++        bc_sec.insert(bc_sec.end(), mod0.begin(), mod0.end());
++        bc_sec.insert(bc_sec.end(), mod1.begin(), mod1.end());
++
++        std::vector<uint8_t> out(88u, 0u);
++        const uint64_t fn_off = 88u;
++        const uint64_t bc_off = fn_off + fn_sec.size();
++        const uint64_t total_sz = bc_off + bc_sec.size();
++        std::memcpy(out.data() + 0, "MTLB", 4);
++        out[6] = 2; out[8] = 2; // version 2.2
++        auto put_u64 = [&](size_t at, uint64_t x) {
++            for (int i = 0; i < 8; ++i) out[at + i] = static_cast<uint8_t>((x >> (i * 8)) & 0xFFu);
++        };
++        put_u64(16, total_sz);
++        put_u64(24, fn_off);
++        put_u64(32, fn_list_len);
++        put_u64(72, bc_off);
++        put_u64(80, bc_sec.size());
++        out.insert(out.end(), fn_sec.begin(), fn_sec.end());
++        out.insert(out.end(), bc_sec.begin(), bc_sec.end());
++        return out;
++    };
++
++    // Positive: 3 legacy functions without MDSZ (fn_a padded, fn_b & fn_c shared offset) + 1 symbol-only MDSZ=0
++    auto good_buf = build_mtlb({
++        {"fn_a", 0, 0u, sha0, false, 0},
++        {"fn_b", 1, mod0.size(), sha1, false, 0},
++        {"fn_c", 1, mod0.size(), sha1, false, 0},
++        {"fn_sym_only", 2, 0u, nullptr, true, 0},
++    });
++    MtlbArchive arc;
++    std::string err;
++    if (!parse_mtlb(good_buf.data(), good_buf.size(), /*verify_sha256=*/true, arc, err) ||
++        arc.functions.size() != 4 ||
++        !arc.functions[0].has_bitcode || arc.functions[0].wrapper_size != 32u || arc.functions[0].bitcode_size != 8u ||
++        !arc.functions[1].has_bitcode || arc.functions[1].wrapper_size != 32u || arc.functions[1].bitcode_size != 12u ||
++        !arc.functions[2].has_bitcode || arc.functions[2].wrapper_size != 32u || arc.functions[2].bitcode_size != 12u ||
++        arc.functions[3].has_bitcode) {
++        std::fprintf(stderr, "[FAIL] v24 MTLB v2.2 without MDSZ parse mismatch: err=%s\n", err.c_str());
++        return false;
++    }
++
++    // Negative 1: corrupted bitcode byte must fail SHA-256 check
++    auto bad_sha = good_buf;
++    bad_sha[bad_sha.size() - mod1.size() - 1] ^= 0xFFu;
++    MtlbArchive arc_bad;
++    if (parse_mtlb(bad_sha.data(), bad_sha.size(), /*verify_sha256=*/true, arc_bad, err)) {
++        std::fprintf(stderr, "[FAIL] v24 expected corrupted MTLB v2.2 padding byte to fail SHA-256\n");
++        return false;
++    }
++
++    // Negative 2: out-of-bounds OFFT without MDSZ must fail cleanly
++    auto bad_oob = build_mtlb({{"fn_oob", 0, 9999u, sha0, false, 0}});
++    if (parse_mtlb(bad_oob.data(), bad_oob.size(), /*verify_sha256=*/false, arc_bad, err)) {
++        std::fprintf(stderr, "[FAIL] v24 expected OOB MTLB v2.2 OFFT without MDSZ to fail\n");
++        return false;
++    }
++
++    std::printf("[PASS] v24 MTLB v2.2 without MDSZ: padded span, shared offset, SHA-256, explicit MDSZ=0 & OOB guard green\n");
++    return true;
++}
++
+ int main() {
+ #ifndef NM_AIR_HAS_MESA
+     std::fprintf(stderr, "SKIP: NM_AIR_HAS_MESA not enabled\n");
+@@ -5682,6 +6070,9 @@ int main() {
+     if (!test_air_mad_intrinsics(ir3)) ++failures;
+     if (!test_v23_abs_diff_signed_and_unsigned_all_widths(ir3)) ++failures;
+     if (!test_v23_quadgroup_sysvals_metadata_and_lowering(ir3)) ++failures;
++    if (!test_v24_inline_asm_noop_and_contract7_guard(ir3)) ++failures;
++    if (!test_v24_bitcode_inlineasm_and_old_mdnode()) ++failures;
++    if (!test_v24_mtlb_v22_without_mdsz()) ++failures;
+ 
+     glsl_type_singleton_decref();
+     ir3_compiler_destroy(ir3);
+-- 
+2.43.0
+
