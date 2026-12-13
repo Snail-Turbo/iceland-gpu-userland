@@ -206,7 +206,7 @@ jobs:
         # refuses a pack whose embedded source_id is not this run's computed profile id, so a
         # runner/Xcode drift fails the job instead of silently shipping a JIT build. Regenerate
         # the pack (host producer on the integrator-order tree) rather than relabelling it.
-        run: python3 scripts/build-turnip-darwin.py --target macos27
+        run: python3 scripts/build-turnip-darwin.py --target macos27 --builtin-pack=../packs/a840-builtin.pack
 
       - name: Sign and capture Turnip's dylib
         run: |
