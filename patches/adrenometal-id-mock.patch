@@ -39,13 +39,13 @@ index 50b721e..bcaddf9 100644
  // _MTLFunction's bitCodeHash, a 32-byte digest the stitched-library path hashes: the function's name and a per-process serial.
  static char kBitCodeHashKey;
 diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
-index e5a48f0..5013ee9 100644
+index e5a48f0..d452298 100644
 --- a/NativeBridgeMetalFrontend.mm
 +++ b/NativeBridgeMetalFrontend.mm
-@@ -4353,6 +4353,23 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
- static uint64_t askAnswer(SEL cmd,NSUInteger arg);   // (iceland: below, with the device queries)
- static bool macProfile();
- #endif
+@@ -160,6 +160,23 @@ __attribute__((constructor)) static void installAbortProbe() {
+  sigaction(SIGABRT, &action, nullptr); sigaction(SIGSEGV, &action, nullptr); sigaction(SIGBUS, &action, nullptr);
+ }
+ static uint64_t gRegistryID;
 +#if TARGET_OS_OSX
 +// iceland (macOS), SURV10G lane M (13 Dec 2026): the GPU presents itself as the Apple M3 the owner mocks the CPU brand as (kernel iceid_mock;
 +// NativeMetal does the same, its patch 0110). Names and the advertised core count only: no family, feature or limit changes with it
@@ -63,9 +63,9 @@ index e5a48f0..5013ee9 100644
 + return on!=0;
 +}
 +#endif
- @interface NBDeviceMethods : NSObject
- @end
- static void fillBaseLimits(id device);
+ static NSString *gName;
+ static void (*gMissing)(const char *, const char *);
+ 
 @@ -4360,7 +4377,11 @@ static void fillBaseLimits(id device);
  - (NSString *)name {return gName;}
  // MPSCore reads the GPU core count of every Apple GPU family (no count: no MPS device, and its image cache is nil); the Adreno's

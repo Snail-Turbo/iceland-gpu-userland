@@ -70,7 +70,7 @@
     "adrenometal_id_mock": {
       "path": "patches/adrenometal-id-mock.patch",
       "applies_to": "drivers/AdrenoMetal",
-      "sha256": "6b8cb1724341027a95557274765ad5ad1685a50deeee73e5135ac772cea528c1"
+      "sha256": "9a55171e2dbdb6570d9efee7ddec4955dfb8f71fc88773eb011410a51328b384"
     }
   },
   "mesa_patches": {
