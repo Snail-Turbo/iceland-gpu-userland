@@ -1,0 +1,39 @@
+From 75b204b2feb54ed09fc45878ffe238b1bb761c9a Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 04:02:31 +0200
+Subject: [PATCH] ObjC host test: wait (bounded, 2 s) for the async no-copy
+ buffer deallocator before asserting deallocCalled
+
+---
+ objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 28c6d01..a3e26ae 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -26,6 +26,7 @@
+ #include <mach/thread_policy.h>
+ #include <os/lock.h>
+ #include <pthread.h>
++#include <unistd.h>
+ 
+ #include "NativeMetalV2FFI.h"
+ #include "pm4_a740/descriptors_a740.h"
+@@ -855,6 +856,13 @@ static void test_windowserver_linear_textures_all_geometries(id<MTLDevice> dev)
+             [cb waitUntilCompleted];
+             assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
+         }
++        // The no-copy buffer's deallocator runs when the last reference drops. The completion
++        // executor releases the batch's retained resources (command buffer, encoder, texture,
++        // buffer) on its own thread, so it can run a moment after waitUntilCompleted returns.
++        // Wait for that asynchronous release (bounded, 2 s); the assert is unchanged.
++        for (int spin = 0; spin < 2000 && !deallocCalled; ++spin) {
++            usleep(1000);
++        }
+         assert(deallocCalled);
+ 
+         // Path B: Tight `MTLBuffer` of exact `offset + bpi` length (`< offset + bpr * height`!)
+-- 
+2.43.0
+
