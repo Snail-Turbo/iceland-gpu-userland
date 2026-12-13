@@ -1,0 +1,93 @@
+# AdrenoMetal (macOS): the Mac GPU identity mock, SURV10G lane M (13 Dec 2026). Built in and on; boot-arg agx-id-mock=0 (or
+# NATIVE_METAL_DISABLE_ID_MOCK=1) restores the runtime's own answers. MTLDevice name / productName answer "Apple M3" (the Vulkan device name
+# before) and gpuCoreCount answers 10 (8 before; MPS sizes its kernels from it) -- names and the core count only, no family, feature or limit.
+# Same strings as NativeMetal's patch 0110 (27.3 DeviceTree /product product-soc-name "Apple M3", the base M3's 10-core GPU), so the two GPU
+# routes answer alike under the kernel's iceid_mock. iceland's own code (MIT, as the files it patches); nothing copied from another port.
+# Applies after adrenometal-gpu-prime-switch.patch (last of the AdrenoMetal series in pins/inputs.json).
+diff --git a/IOGPUMetalDeviceShim.h b/IOGPUMetalDeviceShim.h
+index 50b721e..bcaddf9 100644
+--- a/IOGPUMetalDeviceShim.h
++++ b/IOGPUMetalDeviceShim.h
+@@ -13,6 +13,8 @@
+ #pragma once
+ #if TARGET_OS_OSX
+ #import <Foundation/Foundation.h>
++#include <sys/sysctl.h>
++#include <string.h>
+ #include <CommonCrypto/CommonDigest.h>
+ #include <IOKit/IOKitLib.h>
+ #include <atomic>
+@@ -112,7 +114,20 @@ static id userDictionary(id self, SEL)
+ }
+ 
+ // MPSCore's MPSDevice::GetMPSDevice reads the core count for every Apple GPU family; the Adreno's shader processors count as eight.
++#if TARGET_OS_OSX
++// iceland (macOS): the base M3's 10 cores while the identity mock is on (the frontend's idMock(): agx-id-mock=0 off); read here again from the boot arguments.
++static NSUInteger gpuCoreCount(id, SEL) {
++    static int on = -1;
++    if (on < 0) {
++        char args[1024] = {}; size_t size = sizeof args - 1;
++        const char *env = getenv("NATIVE_METAL_DISABLE_ID_MOCK");
++        on = !((env && !strcmp(env, "1")) || (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) == 0 && strstr(args, "agx-id-mock=0")));
++    }
++    return on ? 10 : 8;
++}
++#else
+ static NSUInteger gpuCoreCount(id, SEL) { return 8; }
++#endif
+ 
+ // _MTLFunction's bitCodeHash, a 32-byte digest the stitched-library path hashes: the function's name and a per-process serial.
+ static char kBitCodeHashKey;
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index e5a48f0..5013ee9 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -4353,6 +4353,23 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
+ static uint64_t askAnswer(SEL cmd,NSUInteger arg);   // (iceland: below, with the device queries)
+ static bool macProfile();
+ #endif
++#if TARGET_OS_OSX
++// iceland (macOS), SURV10G lane M (13 Dec 2026): the GPU presents itself as the Apple M3 the owner mocks the CPU brand as (kernel iceid_mock;
++// NativeMetal does the same, its patch 0110). Names and the advertised core count only: no family, feature or limit changes with it
++// (supportsFamily stays as agx-mac-profile makes it). Built in and on; the boot argument agx-id-mock=0 (or NATIVE_METAL_DISABLE_ID_MOCK=1)
++// restores the runtime's own answers (the Vulkan device name, 8 cores). Strings are Apple's own: the 27.3 DeviceTree /product
++// product-soc-name "Apple M3" and the base M3's 10-core GPU. iceland's own code, MIT as the file it patches.
++static bool idMock() {
++ static int on=-1;
++ if(on<0) {
++  const char *env=getenv("NATIVE_METAL_DISABLE_ID_MOCK");
++  char args[1024]={};size_t size=sizeof args-1;
++  const bool off=(env && !strcmp(env,"1")) || (sysctlbyname("kern.bootargs",args,&size,nullptr,0)==0 && strstr(args,"agx-id-mock=0"));
++  on=!off;
++ }
++ return on!=0;
++}
++#endif
+ @interface NBDeviceMethods : NSObject
+ @end
+ static void fillBaseLimits(id device);
+@@ -4360,7 +4377,11 @@ static void fillBaseLimits(id device);
+ - (NSString *)name {return gName;}
+ // MPSCore reads the GPU core count of every Apple GPU family (no count: no MPS device, and its image cache is nil); the Adreno's
+ // shader processors count as eight cores, which only sizes MPS's kernel choices.
++#if TARGET_OS_OSX
++- (NSUInteger)gpuCoreCount {return idMock()?10:8;}   // iceland: the base M3's 10 cores while the identity mock is on
++#else
+ - (NSUInteger)gpuCoreCount {return 8;}
++#endif
+ // A texture over a buffer starts where a linear texture may: the texel-buffer alignment the runtime answers for the linear one.
+ - (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(NSUInteger)format {
+  return ((NSUInteger (*)(id,SEL,NSUInteger))objc_msgSend)(self,sel_registerName("minimumLinearTextureAlignmentForPixelFormat:"),format);
+@@ -5268,7 +5289,11 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
+   gJournalPath=directory+"/pipelines-"+std::to_string(getpid())+".log";gJournalBegan=nowUs();
+   if(directory!=cache)unlink(gJournalPath.c_str());   // one boot's journal: the render server has the same pid at every boot
+  }
+- char name[128]={};nmb_device_name(gDevice,name,sizeof name);gName=[NSString stringWithUTF8String:name];gRegistryID=registryID;
++ char name[128]={};nmb_device_name(gDevice,name,sizeof name);gName=[NSString stringWithUTF8String:name];
++#if TARGET_OS_OSX
++ if(idMock())gName=@"Apple M3";   // iceland: name and productName follow the mocked brand (agx-id-mock=0 restores the Vulkan device name)
++#endif
++ gRegistryID=registryID;
+  // The target families supportsFamily: answers true, with the rows of Apple's tables the device does not meet in them (nmb_device_family_waivers).
+  {char waived[4096]={};nmb_device_family_waivers(gDevice,waived,sizeof waived);
+   for(char *line=waived,*next;*line;line=next){next=strchr(line,'\n');if(next)*next++=0;else next=line+strlen(line);journal(std::string("F ")+line);}}

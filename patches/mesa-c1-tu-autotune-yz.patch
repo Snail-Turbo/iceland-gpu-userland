@@ -1,0 +1,161 @@
+SPDX-License-Identifier: MIT
+Origin: yzddmr6/onepluspad-2pro-macos userland/turnip/patches (all SPDX MIT sidecars, copied with notice):
+  0016 msaa-resolved-prefers-gmem (origin Droid-VM/UniXNU 527b8b7, HuJK 2026-11-02), 0047 small-clear-blend-passes-prefer-gmem,
+  0043 autotune-lazy-attachment-key (origin Thxsry/unixnu-elden f1609a8), 0046 input-attachment-reads-in-bandwidth.
+SURV10G lane M (13 Dec 2026), gain M-AT1: v0.9.0-era autotune rules, built in and ON, one off-word: boot argument tu-yz-at=0 (read once from kern.bootargs).
+  0016/0047 apply to Mesa 85fda3b36405 + the UniXNU record with fuzz only. 0043 and 0046 are HAND-REBASED: this pin keys an attachment by
+  iova + view offset (yz's tree by image id) and has no tu_draw_reads_own_attachments / patch 0029; 0043 keeps the lazy-key idea (format, w, h, bit 63),
+  0046 counts the read per subpass (an input attachment that is also a colour attachment) instead of per draw from the fragment shader.
+  Host: tu_autotune.cc and tu_cmd_buffer.cc compile on the Linux build tree of c1 (the __APPLE__ branch is not compiled there).
+  Device claim (yz, A830, their harness, NOT measured on our A840): large-window animation 77 -> ~116 fps, GPU 8.3 -> 2.9 ms per frame.
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index d748039..0b1ad44 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -5,6 +5,7 @@
+ 
+ #include "tu_autotune.h"
+ 
++
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
+@@ -797,6 +798,16 @@ tu_autotune::rp_entry_batch::snapshot_preempt_data(struct tu_cs *cs)
+ 
+ /** Renderpass state tracking. **/
+ 
++static inline uint64_t
++tu_yz_autotune_att_key(const struct tu_image_view *iview)
++{
++   const struct tu_image *img = iview->image;
++   if (tu_yz_autotune_on() && !(img->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) && img->mem && img->mem->lazy)
++      return (1ull << 63) | ((uint64_t)(uint32_t)img->vk.format << 32) | ((uint64_t)(img->vk.extent.width & 0xffffu) << 16) |
++             (uint64_t)(img->vk.extent.height & 0xffffu);
++   return img->iova + iview->view.offset;
++}
++
+ tu_autotune::rp_key::rp_key(const struct tu_render_pass *pass,
+                             const struct tu_framebuffer *framebuffer,
+                             const struct tu_cmd_buffer *cmd)
+@@ -828,7 +839,7 @@ tu_autotune::rp_key::rp_key(const struct tu_render_pass *pass,
+ 
+       for (unsigned i = 0; i < pass->attachment_count; i++) {
+          packed_att_properties props = {
+-            .iova = cmd->state.attachments[i]->image->iova + cmd->state.attachments[i]->view.offset,
++            .iova = tu_yz_autotune_att_key(cmd->state.attachments[i]),
+             .load = pass->attachments[i].load,
+             .store = pass->attachments[i].store,
+             .load_stencil = pass->attachments[i].load_stencil,
+@@ -1777,6 +1788,19 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+    if (pass->has_fdm)
+       return render_mode::GMEM;
+ 
++   /* A multisampled attachment that is not stored (resolved, as Metal's memoryless multisample targets and its MultisampleResolve
++    * store action are, or a multisampled depth buffer discarded beside them) keeps its samples in tile memory in GMEM and never
++    * writes them to memory, while SYSMEM writes every sample and reads them back to resolve. Its users (Metal apps, iPadOS's animated wallpapers, WebGL) draw few calls a pass, which the
++    * small-pass rule below sends to SYSMEM. Measured on Adreno 840 (2048x2732, 4 samples, one draw): 4.5-5.0 ms a pass in
++    * SYSMEM, 2.0 ms in GMEM. A stored multisample attachment costs about the same in both, and a single-sample pass of one draw
++    * is faster in SYSMEM (0.8 ms against 1.6), so those keep the autotuner's choice.
++    */
++   for (uint32_t i = 0; i < pass->attachment_count; i++) {
++      const struct tu_render_pass_attachment *att = &pass->attachments[i];
++      if (tu_yz_autotune_on() && att->samples > 1 && !att->store && !att->store_stencil)
++         return render_mode::GMEM;
++   }
++
+    /* SYSMEM is always a safe default mode when we can't fully engage the autotuner. From testing, we know that for an
+     * incorrect decision towards SYSMEM tends to be far less impactful than an incorrect decision towards GMEM, which
+     * can cause significant performance issues.
+@@ -1803,7 +1827,20 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+     *
+     * Note: If we detect a small RP to be latency sensitive, we enable the autotuner for it anyway.
+     */
++   /* Let small passes (1..4 draws) enter bandwidth_algo when their static per-pixel bandwidth can
++    * beat GMEM at 1x per-draw coverage (matching bandwidth_algo::get_optimal_mode()'s inequality),
++    * e.g. CLEAR+draw, blended multi-draw, or unstored depth/stencil passes. Single-draw unblended
++    * DONT_CARE->STORE overwrites and single-draw LOAD->STORE blends fail this test and stay on
++    * SYSMEM with zero autotune query overhead.
++    */
++   const bool small_rp_may_prefer_gmem =
++      tu_yz_autotune_on() && rp_state->drawcall_count > 0 &&
++      (static_cast<uint64_t>(pass->sysmem_bandwidth_per_pixel) +
++       rp_state->drawcall_bandwidth_per_sample_sum) * 10 >
++      static_cast<uint64_t>(pass->gmem_bandwidth_per_pixel) * 11 +
++      rp_state->drawcall_bandwidth_per_sample_sum;
+    bool ignore_small_rp = !config.test(mod_flag::TUNE_SMALL) && rp_state->drawcall_count < 5 &&
++                          !small_rp_may_prefer_gmem &&
+                           (!latency_info || !latency_info->seen_latency_spike);
+ 
+    if (!enabled || simultaneous_use || ignore_small_rp)
+diff --git a/src/freedreno/vulkan/tu_autotune.h b/src/freedreno/vulkan/tu_autotune.h
+index 8bf231e..750e5fd 100644
+--- a/src/freedreno/vulkan/tu_autotune.h
++++ b/src/freedreno/vulkan/tu_autotune.h
+@@ -18,6 +18,39 @@
+ #include "tu_cs.h"
+ #include "tu_suballoc.h"
+ 
++#ifdef __APPLE__
++#include <string.h>
++#include <sys/sysctl.h>
++#endif
++
++/* SURV10G lane M (13 Dec 2026): the two yzddmr6 autotune rules below (patches 0016 and 0047, MIT) are built in and on; the boot argument
++ * tu-yz-at=0 (read like the plug-in's tum=) turns both off, restoring Mesa's own choice. A token match on a word start, as tum=. */
++static inline bool
++tu_yz_autotune_on()
++{
++#ifdef __APPLE__
++   static int on = -1;
++   if (on < 0) {
++      char args[1100] = {};
++      size_t size = sizeof args - 1;
++      const char *at = sysctlbyname("kern.bootargs", args, &size, nullptr, 0) == 0 ? args : nullptr;
++      while (at && (at = strstr(at, "tu-yz-at=")) && at != args && at[-1] != ' ')
++         at += 9;
++      on = !(at && at[9] == '0');
++   }
++   return on != 0;
++#else
++   return true;
++#endif
++}
++
++struct tu_image_view;
++/* yzddmr6 0043 (MIT; origin Thxsry unixnu-elden f1609a8 turnip-r40-linear-cost-autotune, the lazy attachment key only), hand-rebased onto this
++ * pin, whose rp_key hashes an attachment by image iova + view offset: a lazy (transient, Metal memoryless) attachment has no memory yet or a
++ * fresh one every frame, so its key never repeats and its pass never gains history. Normalize it by (format, width, height) with bit 63
++ * set so recreated transient attachments share one rp_history. Off with tu-yz-at=0. */
++
++
+ /* Autotune allows for us to tune rendering parameters (such as GMEM vs SYSMEM, tile size divisor, etc.) based on
+  * dynamic analysis of the rendering workload via on-GPU profiling. This lets us make much better decisions than static
+  * analysis, since we can adapt to the actual workload rather than relying on heuristics.
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index c02ac03..0e3a550 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -8664,6 +8664,23 @@ tu6_draw_common(struct tu_cmd_buffer *cmd,
+    rp->drawcall_bandwidth_per_sample_sum +=
+       cmd->state.bandwidth.color_bandwidth_per_sample;
+ 
++   /* yzddmr6 0046 (MIT), hand-rebased: a draw in a subpass that reads one of its own colour attachments back through an input attachment
++    * (Metal framebuffer fetch as metal2vulkan lowers it: Core Animation's glass, backdrop and vibrancy layers) reads every covered
++    * sample of its target, in sysmem a second access to memory like blending's destination read, which the estimate counted as a write
++    * only. Counted here for the subpass as a whole (yz's tree decides per draw from the fragment shader). Off with tu-yz-at=0. */
++   if (tu_yz_autotune_on() && cmd->state.subpass) {
++      const struct tu_subpass *sp = cmd->state.subpass;
++      bool reads_own = false;
++      for (uint32_t i = 0; i < sp->input_count && !reads_own; i++) {
++         if (sp->input_attachments[i].attachment == VK_ATTACHMENT_UNUSED)
++            continue;
++         for (uint32_t j = 0; j < sp->color_count; j++)
++            if (sp->color_attachments[j].attachment == sp->input_attachments[i].attachment) { reads_own = true; break; }
++      }
++      if (reads_own)
++         rp->drawcall_bandwidth_per_sample_sum += cmd->state.bandwidth.color_bandwidth_per_sample;
++   }
++
+    /* add depth memory bandwidth cost */
+    const uint32_t depth_bandwidth = cmd->state.bandwidth.depth_cpp_per_sample;
+    if (cmd->vk.dynamic_graphics_state.ds.depth.write_enable)

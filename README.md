@@ -29,12 +29,14 @@ MIT upstream file under that file's licence. Each file's header says why it exis
 | `adrenometal-half-each-operation.patch` | AdrenoMetal | ours (fact from upstream ce37cbc and ce8986f, MIT), macOS only: with boot-arg `agx-half-each=1` the translator states every `half` operation in `float` with its conversion (`HalfChainPolicy::EachOperation`) instead of leaving it to the GPU's 16-bit registers; a comparison switch, off by default |
 | `adrenometal-recovered-object-restart.patch` | AdrenoMetal | upstream adddc7b's second hunk (MIT): the render server ends itself, for launchd to start it again, when a command buffer is refused with `MadeBeforeRecovery` (objects kept from before the runtime recovered its device) |
 | `adrenometal-gpu-prime-switch.patch` | AdrenoMetal | ours (fact from upstream c890147, MIT), macOS only: with boot-arg `gpu-prime=0` the render server starts no shader priming thread; a diagnostic for pacing comparisons |
+| `adrenometal-id-mock.patch` | AdrenoMetal, after the above | MTLDevice name / productName "Apple M3" and gpuCoreCount 10 (names only, no family), built in and on, boot argument `agx-id-mock=0` restores the Vulkan device name and 8 cores (SURV10G lane M, M-ID1); matches NativeMetal patch 0110 |
 | `mesa-iceland-1-bo-finish-order.patch` | Mesa, after UniXNU's record | a freed BO's slot is zeroed inside the retire lock, before its handle can be handed out again |
 | `mesa-iceland-2-ir3-round-default.patch` | Mesa, after UniXNU's record | `cov` rounds to nearest even when no rounding mode is declared (it truncated) |
 | `mesa-iceland-4-macos-service.patch` | Mesa, after UniXNU's record | Turnip's own default service on macOS is `AGXAccelerator` |
 | `mesa-iceland-5-dsb-submit.patch` | Mesa, after UniXNU's record | `dsb sy` before every Submit and at the end of `vkEndCommandBuffer` |
 | `mesa-c1-tu-cs-failed-stream-pr206.patch` | Mesa, after UniXNU's + iceland record | failed-stream machinery backport to the c1 pin (no `tu_cs.status` at `85fda3b3`) + PR206 `tu_cs_reset` clears status before the EXTERNAL early-return and drops the fail-sink cursor |
 | `mesa-c1-tu-builtin-pack-pr134-delta.patch` | Mesa, after the above | PR134-final builtin shader pack as a delta over UniXNU's old pack patch: atomic validate-or-JIT decode, eligibility gates, empty-FS cached variants; c1 blob adaptations (17 variants, not 23) |
+| `mesa-c1-tu-autotune-yz.patch` | Mesa, after the above | yzddmr6 autotune rules 0016, 0043 (hand-rebased), 0046 (hand-rebased), 0047, MIT, built in and on, boot argument `tu-yz-at=0` turns both off (SURV10G lane M, M-AT1) |
 
 The Mesa patches are appended to UniXNU's own record (`scripts/data/adreno-compiler-inputs.json`) in the checkout, so
 UniXNU's build guard (`scripts/mesa_patch_identity.py`) checks them with the rest. Not carried, on purpose:

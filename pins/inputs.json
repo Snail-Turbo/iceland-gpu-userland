@@ -66,6 +66,11 @@
       "path": "patches/adrenometal-gpu-prime-switch.patch",
       "applies_to": "drivers/AdrenoMetal",
       "sha256": "8f23748165681e3fa81dffaaf5ddbdeaff46c5d31aa595569d8bb971a4eabc8d"
+    },
+    "adrenometal_id_mock": {
+      "path": "patches/adrenometal-id-mock.patch",
+      "applies_to": "drivers/AdrenoMetal",
+      "sha256": "6b8cb1724341027a95557274765ad5ad1685a50deeee73e5135ac772cea528c1"
     }
   },
   "mesa_patches": {
@@ -92,6 +97,10 @@
     "mesa_c1_tu_builtin_pack_delta": {
       "path": "patches/mesa-c1-tu-builtin-pack-pr134-delta.patch",
       "sha256": "136e4cf384ad0f918fc55957517e96a009d90d0343a81e2670a8bf3cb0a37808"
+    },
+    "mesa_c1_tu_autotune_yz": {
+      "path": "patches/mesa-c1-tu-autotune-yz.patch",
+      "sha256": "5720899c17aa6a3fcd12c1a27a2b2a5b333cdb1679a6529779350713f4b80943"
     }
   },
   "shader_check": {
