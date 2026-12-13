@@ -213,6 +213,14 @@ LICENSE-BASIS.md.
     slab textures) carry no third-party text.
     Copyright (c) their authors and the NativeMetal contributors. MIT licence (text below).
 
+21. Patch 0113 (boot word nm-seed-cache=0, the device spelling of NATIVE_METAL_DISABLE_SEED_CACHE) and the
+    embedded A840 seed shader cache (NMAdrenoMetal.bundle/Contents/Resources/air-cache, built from entries
+    our own binary compiled, keyed with the build tag of patch 0032) follow the shape of UniXNU-caihong
+    ff3f7ef "SeedCache telemetry & NATIVE_METAL_DISABLE_SEED_CACHE toggle for 273 embedded A750 system .nmir3
+    shaders" (https://github.com/breezeczz/UniXNU-caihong, by breezecz; NativeAdrenoMetalV2.mm, SPDX MIT;
+    the repository is BSD-2-Clause-Patent). The method is used; no shader blob of theirs is shipped (A750).
+    Copyright (c) its author (breezecz) and the NativeMetal contributors. MIT licence (text below).
+
 Changes in patches/nativemetal-nm/0001-0059 (no 0013 and 0023 since 8 Dec 2026) are by the iceland project,
 except patch 0036, which is the commit of item 14 by its own author (patch 0001 imports item 2; patch 0025
 ports item 6; patches 0048-0050 restore item 20's code of item 1), and are offered
