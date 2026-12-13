@@ -221,6 +221,17 @@ LICENSE-BASIS.md.
     the repository is BSD-2-Clause-Patent). The method is used; no shader blob of theirs is shipped (A750).
     Copyright (c) its author (breezecz) and the NativeMetal contributors. MIT licence (text below).
 
+22. Patches 0114-0119 (SURV10G lane N3) take NativeMetal's own changes from the zus12873 / huanmeng
+    per-commit views of UniXNU/NativeMetal pull request 73 (squashed upstream in e82098e; huanmeng), all
+    taken from commits that predate 63cde7a and carry SPDX MIT: 2764e42 + c45661b (air.abs_diff and quadgroup
+    system values, 0114), 7fe4330 (empty inline asm, MTLB v2.2 without MDSZ, METADATA_OLD_NODE, 0115),
+    06331be (UseResource stage narrowing and compute texture barrier tagging, 0116; cache-clean-only
+    barriers, 0118), 8a563a8 (scoped MTLFence sync, 0117; submit-end trim, 0119). The A740 / A750 parts are
+    adapted to the Adreno 840 (events by name from Mesa Turnip's tables, MIT, in the pinned tree; the
+    gen8 dirty-domain model of patch 0107), each behind an off word (nm-scoped-fence=0, nm-cache-clean-only=0,
+    nm-fast-submit-end=0, nm-useresrc-sp=0, nm-cstex-membarrier=0); 0114 and 0115 are pure compiler fixes.
+    Copyright (c) its authors (huanmeng and the NativeMetal contributors). MIT licence (text below).
+
 Changes in patches/nativemetal-nm/0001-0059 (no 0013 and 0023 since 8 Dec 2026) are by the iceland project,
 except patch 0036, which is the commit of item 14 by its own author (patch 0001 imports item 2; patch 0025
 ports item 6; patches 0048-0050 restore item 20's code of item 1), and are offered

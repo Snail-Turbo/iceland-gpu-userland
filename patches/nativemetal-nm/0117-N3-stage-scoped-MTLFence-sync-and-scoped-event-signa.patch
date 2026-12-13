@@ -1,0 +1,1059 @@
+From 49d5baf58bd518bc52e45849717196227b91560a Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 08:07:27 +0200
+Subject: [PATCH 4/6] N3: stage-scoped MTLFence sync and scoped event-signal
+ (nm-scoped-fence=0), adapted from 8a563a8 (A7xx) to A840
+
+MTLFence update/wait and non-render-encoder memoryBarrier carry their stage masks to the emitter,
+which sends them through emit_a740_barrier_ex (the per-chip body supplies the gen8 events:
+CACHE_CLEAN, CCU_CLEAN_COLOR/DEPTH). An event-carrying signal takes the flush-only
+barrier_ex(true,false) only on the A840 per-domain FastSync path (or A740 FastSync, upstream's
+!is_a750 gate); A750, A830, FastSync-off and untagged fences keep the full barrier, because the
+gen8 dirty model (patch 0107) cannot prove the narrower form there. The scoped wait keeps the
+trailing CP_WAIT_FOR_ME. No A7xx register literal is emitted. GMEM-hoisted fences stay full.
+
+Off-word nm-scoped-fence=0 (NATIVE_METAL_DISABLE_SCOPED_FENCE_SYNC=1), built in ON, in the
+nmv2-gains line as scoped_fence. Source MIT (per-commit sha before the BSD-2-Clause-Patent switch).
+
+Host: with the off-word the emitted word stream is byte-identical to the pre-change stream
+(baseline-emitter harness, fence / untagged / event on A840 and A830 slices); with it on, only the
+A840 slices differ (CCU_INVALIDATE_COLOR/DEPTH dropped from the scoped fence, CACHE_INVALIDATE7
+dropped from the event signal). a8xx scoped-on/scoped-off PASS; pm4_a740_test scoped case PASS
+(that binary then aborts at the pre-existing pm4_a740_test.cpp:773, same as the baseline);
+cargo: metal-plan 55 pass, ffi 47 pass, known failures unchanged. The .mm part is not compiled here.
+---
+ cpp/pm4-a740/src/emitter.cpp                  |  72 ++++++-
+ cpp/pm4-a740/tests/pm4_a740_test.cpp          | 144 ++++++++++++++
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   | 188 +++++++++++++++++-
+ .../NativeAdrenoMetalV2.mm                    |  88 +++++++-
+ objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h   |  17 ++
+ rust/metal-plan/src/batch_builder.rs          | 116 ++++++++++-
+ rust/native-metal-v2-ffi/src/lib.rs           |  62 +++++-
+ 7 files changed, 666 insertions(+), 21 deletions(-)
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 9a61628..0b9f381 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1163,6 +1163,25 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         const char *e = getenv("NATIVE_METAL_DISABLE_CS_UCHE_LOOKAHEAD");
+         return e && e[0] != '\0' && e[0] != '0';
+     }();
++    // Stage-scoped MTLFence sync + scoped event-signal, adapted from 8a563a8 (A7xx) to A840
++    // (MIT at the per-commit sha; upstream UniXNU/NativeMetal 8a563a8, squashed in e82098e).
++    // A fence with packed [src,dst,hints] (inline_args[1]/[2], event_va==0) goes through
++    // emit_a740_barrier_ex, whose per-chip body supplies the gen8 event forms (CACHE_CLEAN,
++    // CCU_CLEAN_COLOR/DEPTH, one-wait order) -- no A7xx literal is emitted here. An event
++    // signal (event_va!=0) takes the flush-only barrier_ex(true,false) only where that form
++    // is proven: the A840 per-domain FastSync path (a840_fastsync_active) or the A740 FastSync
++    // path (upstream's !is_a750 gate). A750, the A830, and every FastSync-off form keep the
++    // full barrier: their barrier_ex would re-invalidate UCHE or cannot prove the narrower
++    // form, and the gen8 dirty model sets NM_DIRTY_ALL after ordinary draws, so untracked
++    // (bit-5) scopes keep their CCU cleans in the barrier body. Off: NATIVE_METAL_DISABLE_SCOPED_FENCE_SYNC=1.
++    static const bool sDisableScopedFenceSync = []() {
++        const char *e = getenv("NATIVE_METAL_DISABLE_SCOPED_FENCE_SYNC");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    static const bool sDisableFastSyncForScopedEvent = []() {
++        const char *e = getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
+     auto cs_cmd_touches_ubwc = [&](uint32_t idx) -> bool {
+         const auto rspan = relocs_by_cmd[idx];
+         for (const auto &rel : rspan) {
+@@ -2340,13 +2359,21 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     rs = dst_writer.ensure_budget(24, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
++                // Scoped in-pass fence (adapted from 8a563a8 (A7xx) to A840): packed stages only;
++                // an event-carrying or untagged fence keeps the full barrier.
++                if (!sDisableScopedFenceSync && c.inline_args[0] == 0ULL && c.inline_args[1] != 0ULL) {
++                    const uint32_t f_src = static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu);
++                    const uint32_t f_dst = static_cast<uint32_t>((c.inline_args[1] >> 32u) & 0xFFFFFFFFu);
++                    const uint32_t f_hints = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
++                    return dst_writer.emit_a740_barrier_ex(true, true, !record_only, f_src, f_dst, f_hints);
++                }
+                 return dst_writer.emit_a740_barrier(true, true, !record_only);
+             }
+             case NM_CMD_BARRIER: {
+                 pstate.indirect_wfm_done = false;
+                 const bool flush = (c.flags & NM_CMD_FLAG_REQUIRES_CACHE_FLUSH) != 0;
+                 const bool inv = (c.flags & NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE) != 0;
+-                const bool fb_fetch_only = (c.inline_args[0] == 1ULL);
++                const bool fb_fetch_only = (c.inline_args[0] == 1ULL && c.inline_args[1] == 0ULL);
+                 if (!record_only) {
+                     if (fb_fetch_only) {
+                         rs = dst_writer.ensure_budget(32, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
+@@ -2355,6 +2382,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     }
+                     rs = dst_writer.ensure_budget(32, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
+                     if (rs != NM_EMIT_OK) return rs;
++                    if (!sDisableScopedFenceSync && c.inline_args[0] != 0ULL && c.inline_args[1] != 0ULL) {
++                        const uint32_t b_src = static_cast<uint32_t>(c.inline_args[0] & 0xFFFFFFFFu);
++                        const uint32_t b_dst = static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu);
++                        const uint32_t b_hints = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
++                        return dst_writer.emit_a740_barrier_ex(flush, inv, flush || inv, b_src, b_dst, b_hints);
++                    }
+                     return dst_writer.emit_a740_barrier(flush, inv, flush || inv);
+                 }
+                 // OPT-NM1: Inside a GMEM tile replay, FB-fetch coherency needs only on-chip
+@@ -2362,6 +2395,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 if (fb_fetch_only) {
+                     return dst_writer.emit_a740_gmem_fb_fetch_barrier();
+                 }
++                if (!sDisableScopedFenceSync && c.inline_args[0] != 0ULL && c.inline_args[1] != 0ULL) {
++                    const uint32_t b_src = static_cast<uint32_t>(c.inline_args[0] & 0xFFFFFFFFu);
++                    const uint32_t b_dst = static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu);
++                    const uint32_t b_hints = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
++                    return dst_writer.emit_a740_barrier_ex(flush, inv, false, b_src, b_dst, b_hints);
++                }
+                 // Inside a GMEM tile replay: sync UCHE/WFI without flushing CCU to SYSMEM mid-tile.
+                 return dst_writer.emit_a740_barrier(flush, inv, false);
+             }
+@@ -7888,7 +7927,23 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     if (st != NM_EMIT_OK) return st;
+                     break;
+                 }
+-                st = writer.emit_a740_barrier(true, true, true);
++                if (!sDisableScopedFenceSync && event_va == 0ULL && cmd.inline_args[1] != 0ULL) {
++                    const uint32_t f_src = static_cast<uint32_t>(cmd.inline_args[1] & 0xFFFFFFFFu);
++                    const uint32_t f_dst = static_cast<uint32_t>((cmd.inline_args[1] >> 32u) & 0xFFFFFFFFu);
++                    const uint32_t f_hints = static_cast<uint32_t>(cmd.inline_args[2] & 0xFFFFFFFFu);
++                    st = writer.emit_a740_barrier_ex(true, true, true, f_src, f_dst, f_hints);
++                } else if (!sDisableScopedFenceSync && event_va != 0ULL &&
++                           (writer.a840_fastsync_active() ||
++                            (!nm::kPm4Gen8 && !writer.is_a750() && !sDisableFastSyncForScopedEvent))) {
++                    // Scoped event-signal (adapted from 8a563a8 (A7xx) to A840): publishing only
++                    // needs the dirty-domain cleans (+WMW/WFI in the barrier body) before the
++                    // CP_MEM_WRITE below; the waiter invalidates (same-submit wait barrier,
++                    // cross-submit ring prologue). Gated above to the paths whose barrier_ex
++                    // honors invalidate=false as flush-only.
++                    st = writer.emit_a740_barrier_ex(true, false, true, 0u, 0u, 0u);
++                } else {
++                    st = writer.emit_a740_barrier(true, true, true);
++                }
+                 if (st != NM_EMIT_OK) return st;
+                 if (event_va != 0ULL) {
+                     const uint32_t mw_pkt[4] = {
+@@ -7934,6 +7989,19 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     if (st != NM_EMIT_OK) return st;
+                     break;
+                 }
++                if (!sDisableScopedFenceSync && event_va == 0ULL && cmd.inline_args[1] != 0ULL) {
++                    const uint32_t f_src = static_cast<uint32_t>(cmd.inline_args[1] & 0xFFFFFFFFu);
++                    const uint32_t f_dst = static_cast<uint32_t>((cmd.inline_args[1] >> 32u) & 0xFFFFFFFFu);
++                    const uint32_t f_hints = static_cast<uint32_t>(cmd.inline_args[2] & 0xFFFFFFFFu);
++                    st = writer.emit_a740_barrier_ex(true, true, true, f_src, f_dst, f_hints);
++                    if (st != NM_EMIT_OK) return st;
++                    // Keep the trailing CP_WAIT_FOR_ME (upstream drops it when both stages are
++                    // nonzero): on gen8 a coalesced scoped barrier may emit no packet at all,
++                    // and the wait must still order CP reads of the preceding packets.
++                    st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
++                    if (st != NM_EMIT_OK) return st;
++                    break;
++                }
+                 if (event_va != 0ULL && gpu_poll) {
+                     // Explicit same-submit GPU memory wait via CP_WAIT_REG_MEM(WRITE_GE, POLL_MEMORY).
+                     const uint32_t wrm[6] = {
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+index bc531a4..31a9f4d 100644
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -13684,6 +13684,149 @@ void test_occlusion_queries() {
+     std::printf("PASS: test_occlusion_queries (ZeroOverhead/Counting/Boolean/Reset/Accumulate/GmemMultiBin/Reuse/AutoClose/Negatives)\n");
+ }
+ 
++// Stage-scoped MTLFence sync + scoped event-signal, adapted from 8a563a8 (A7xx) to A840
++// (upstream Track G shape; the A840 gen8 cases live in cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp).
++// On this A7XX instance: a COMPUTE->COMPUTE fence tagged hints=4 (buffer-only, tracked) after a
++// compute dispatch takes Fast Path A (WFI + CP_CCHE_INVALIDATE, no CACHE_FLUSH7/CACHE_INVALIDATE7
++// in the slice) when scoped sync is on; with NATIVE_METAL_DISABLE_SCOPED_FENCE_SYNC=1 (the
++// nm-scoped-fence=0 form) the same batch emits the full barrier. An event signal on the A740 is
++// flush-only (no invalidate in the slice before CP_MEM_WRITE); on the A750 it stays full in both
++// modes (upstream's !is_a750 gate). An untagged fence stays full in both modes.
++void test_scoped_fence_sync() {
++    const bool scoped_off = []() {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_SCOPED_FENCE_SYNC");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    const bool fast_off = []() {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    const bool fast_on = !scoped_off && !fast_off;
++    struct Slice {
++        int cche = 0, flush7 = 0, inv7 = 0, ccu_inv = 0, mem_write = 0, wfm = 0;
++    };
++    auto slice_between = [](const std::vector<uint32_t> &w, uint32_t end_op, Slice &out) {
++        size_t i = 0;
++        bool started = false;
++        while (i < w.size()) {
++            const uint32_t hdr = w[i];
++            const uint32_t ty = hdr >> 28u;
++            if (ty == 7u) {
++                const uint32_t op = (hdr >> 16u) & 0x7Fu;
++                const uint32_t cnt = hdr & 0x7FFFu;
++                const uint32_t ev = (op == CP_EVENT_WRITE7 && cnt >= 1u && i + 1u < w.size())
++                                      ? ((w[i + 1u] >> CP_EVENT_WRITE7_0_EVENT__SHIFT) & CP_EVENT_WRITE7_0_EVENT__MASK)
++                                      : 0u;
++                if (!started && op == CP_EXEC_CS) started = true;
++                else if (started) {
++                    if (op == CP_CCHE_INVALIDATE) ++out.cche;
++                    if (op == CP_MEM_WRITE) ++out.mem_write;
++                    if (op == CP_WAIT_FOR_ME) ++out.wfm;
++                    if (op == CP_EVENT_WRITE7 && ev == CACHE_FLUSH7) ++out.flush7;
++                    if (op == CP_EVENT_WRITE7 && ev == CACHE_INVALIDATE7) ++out.inv7;
++                    if (op == CP_EVENT_WRITE7 && (ev == CCU_INVALIDATE_COLOR || ev == CCU_INVALIDATE_DEPTH)) ++out.ccu_inv;
++                    if (op == end_op) break;
++                }
++                i += 1u + cnt;
++            } else if (ty == 4u) {
++                i += 1u + (hdr & 0x7Fu);
++            } else {
++                ++i;
++            }
++        }
++    };
++    const uint64_t as_gen = 997;
++    std::vector<NmResourceDescriptor> ress = {
++        make_res(9971, NM_RES_SHADER_BINARY, 0x0000000199700000ULL, 4096, as_gen),
++        make_res(9972, NM_RES_BUFFER, 0x0000000199800000ULL, 4096, as_gen),
++    };
++    NmCommandRecord bind{};
++    bind.opcode = NM_CMD_BIND_COMPUTE_PIPELINE;
++    bind.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
++    bind.resource_start = 0;
++    bind.resource_count = 1;
++    bind.inline_args[0] = ress[0].gpu_addr.va;
++    bind.inline_args[1] = 2;
++    bind.inline_args[2] = 4;
++    bind.inline_args[3] = 0;
++    bind.inline_args[4] = 1;
++    NmCommandRecord disp{};
++    disp.opcode = NM_CMD_DISPATCH_COMPUTE;
++    disp.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
++    disp.inline_args[0] = 1ULL | (1ULL << 32);
++    disp.inline_args[1] = 1ULL;
++    disp.inline_args[2] = 8ULL | (8ULL << 32);
++    disp.inline_args[3] = 1ULL;
++    auto emit_cfg = [&](uint32_t chip, const std::vector<NmCommandRecord> &cmds,
++                        const std::vector<NmRelocEntry> &rels, Slice &slice, uint32_t end_op) {
++        auto b = build_batch(as_gen, cmds, ress, rels, {}, {});
++        NmPm4EmitConfig cfg{4096, 64, 64, 16, chip, 0u};
++        NmPm4SegmentedResult res{};
++        assert(nm_pm4_a740_emit_batch(b.data(), b.size(), as_gen, &cfg, &res) == NM_EMIT_OK);
++        std::vector<uint32_t> words(res.words, res.words + res.word_count);
++        slice_between(words, end_op, slice);
++        nm_pm4_a740_result_free(&res);
++    };
++    const std::vector<NmRelocEntry> bind_rel{{0, 0, 0, ress[0].gpu_addr.va, 4, 0}};
++    // 1. Scoped COMPUTE fence (hints=4): Fast Path A on, full barrier off.
++    {
++        NmCommandRecord sig{};
++        sig.opcode = NM_CMD_SIGNAL_FENCE;
++        sig.inline_args[1] = static_cast<uint64_t>(NM_STAGE_COMPUTE) |
++                             (static_cast<uint64_t>(NM_STAGE_COMPUTE) << 32u);
++        sig.inline_args[2] = 4ULL;
++        NmCommandRecord wait = sig;
++        wait.opcode = NM_CMD_WAIT_FENCE;
++        Slice s{};
++        emit_cfg(NM_ADRENO740_CHIP_ID, {bind, disp, sig, wait}, bind_rel, s, CP_WAIT_FOR_ME);
++        if (fast_on) {
++            assert(s.cche >= 1 && s.flush7 == 0 && s.inv7 == 0);
++        } else {
++            assert(s.flush7 >= 1 && s.inv7 >= 1 && s.cche == 0);
++        }
++        assert(s.wfm >= 1);
++    }
++    // 2. Event signal: A740 flush-only on, full off; A750 full in both modes.
++    {
++        NmCommandRecord sig{};
++        sig.opcode = NM_CMD_SIGNAL_FENCE;
++        sig.resource_start = 1;
++        sig.resource_count = 1;
++        sig.inline_args[0] = ress[1].gpu_addr.va;
++        sig.inline_args[1] = 7ULL;
++        std::vector<NmRelocEntry> rels = bind_rel;
++        rels.push_back(NmRelocEntry{2, 1, 0, ress[1].gpu_addr.va, 2, 0});
++        Slice s740{};
++        emit_cfg(NM_ADRENO740_CHIP_ID, {bind, disp, sig, disp}, rels, s740, CP_MEM_WRITE);
++        std::printf("scoped-fence event slice A740: cche=%d flush7=%d inv7=%d ccu_inv=%d mem_write=%d\n",
++                    s740.cche, s740.flush7, s740.inv7, s740.ccu_inv, s740.mem_write);
++        std::fflush(stdout);
++        assert(s740.mem_write >= 1);
++        if (fast_on) {
++            assert(s740.flush7 >= 1 && s740.inv7 == 0 && s740.ccu_inv == 0);
++        } else {
++            // Pre-change full barrier: UCHE clean+invalidate (CCU inv is skipped by the
++            // A7xx FastSync body itself when no CCU domain is dirty).
++            assert(s740.flush7 >= 1 && s740.inv7 >= 1);
++        }
++        Slice s750{};
++        emit_cfg(NM_ADRENO750_CHIP_ID, {bind, disp, sig, disp}, rels, s750, CP_MEM_WRITE);
++        assert(s750.mem_write >= 1 && s750.inv7 >= 1);
++    }
++    // 3. Untagged fence: full barrier in both modes.
++    {
++        NmCommandRecord sig{};
++        sig.opcode = NM_CMD_SIGNAL_FENCE;
++        NmCommandRecord wait{};
++        wait.opcode = NM_CMD_WAIT_FENCE;
++        Slice s{};
++        emit_cfg(NM_ADRENO740_CHIP_ID, {bind, disp, sig, wait}, bind_rel, s, CP_WAIT_FOR_ME);
++        assert(s.flush7 >= 1 && s.inv7 >= 1);
++    }
++    std::printf("PASS: scoped fence sync (scoped_off=%d fast_off=%d)\n", scoped_off ? 1 : 0, fast_off ? 1 : 0);
++    std::fflush(stdout);
++}
++
+ int main(int argc, char **argv) {
+     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;
+     const char *split_rd = (argc >= 3) ? argv[2] : nullptr;
+@@ -13701,6 +13844,7 @@ int main(int argc, char **argv) {
+     test_negative_alignment_and_segment_limit();
+     test_164_hardware_and_split_regressions();
+     test_179_shared_size_and_cs_config_bounds();
++    test_scoped_fence_sync();
+     test_phase3_layer1_sysmem_3d_and_negatives(rd_3d);
+     test_layer15_a740_bindless_descriptors();
+     test_phase3_layer2_gmem_binning_and_resolve(rd_gmem);
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index c86c6b9..450e69b 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -50,7 +50,7 @@
+ // nm_pm4_a8xx_get_a840_sysmem_first (passes, and scissored passes it left in GMEM in mode 1).
+ //
+ // usage: a8xx_perf_rules_test on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|fbd-all
+-//        |fbd-spm|first-off|first-2|vsc-on|vsc-off|lrzdir-on|lrzdir-off|perfctr-on|perfctr-off [batch-dir]
++//        |fbd-spm|first-off|first-2|vsc-on|vsc-off|lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|scoped-on|scoped-off [batch-dir]
+ //   first-off the caller has set only NATIVE_METAL_A840_SYSMEM_FIRST=0; first-2 only NATIVE_METAL_A840_SYSMEM_FIRST=2
+ //   (off: the caller has also set NATIVE_METAL_A840_SYSMEM_FIRST=0)
+ //   batch-dir: the A840 UBWC cases' batches are also written there (<case>.batch), for pm4_batch_to_rd and cffdump
+@@ -89,6 +89,10 @@
+ //   hazard-on only the N5 hazard SP->SP Fast Path A cases run, with no switch set (default on)
+ //   hazard-off only those cases run, with only NATIVE_METAL_DISABLE_HAZARD_SP_FAST_SYNC=1 set
+ //        (the pre-N5 stream for the hazard case; untracked/UBWC unchanged)
++//   scoped-on  only the stage-scoped MTLFence / scoped event-signal cases run, with no switch set
++//        (default on: adapted from 8a563a8 (A7xx) to A840)
++//   scoped-off only those cases run, with only NATIVE_METAL_DISABLE_SCOPED_FENCE_SYNC=1 set
++//        (the pre-change full-barrier stream, byte-identical)
+ // The switches are read once per process, so the states are separate runs.
+ //
+ // Framebuffer-fetch drain (iceland 0038; lenzhang/UniXNU-xiaomipad8pro Turnip patch 0007, MIT): in an A840 sysmem
+@@ -956,6 +960,166 @@ void test_hazard_sp_fast_sync(bool on) {
+     }
+ }
+ 
++// Stage-scoped MTLFence sync + scoped event-signal, adapted from 8a563a8 (A7xx) to A840
++// (upstream UniXNU/NativeMetal 8a563a8, MIT at the per-commit sha). Shape: bind compute,
++// dispatch, fence/event, dispatch; only the slice between the two CP_EXEC_CS packets (or up
++// to CP_MEM_WRITE for the event case) is counted, so preamble/close barriers cancel out.
++// scoped-on (default): the A840 scoped COMPUTE fence (hints=1|2|32 untracked) cleans the dirty
++// CCU/UCHE domains (gen8 CACHE_CLEAN 0x31, CCU_CLEAN_COLOR/DEPTH) but emits no CCU_INVALIDATE_*;
++// the A840 event signal is flush-only (no CACHE_INVALIDATE7/CCU_INVALIDATE_* before CP_MEM_WRITE).
++// scoped-off (NATIVE_METAL_DISABLE_SCOPED_FENCE_SYNC=1): every case keeps the pre-change full
++// barrier. The A830 event signal and an untagged fence keep the full barrier in both modes
++// (the flush-only gate is the A840 per-domain path only; with NM_A840_FASTSYNC=0 or
++// NATIVE_METAL_DISABLE_FAST_SYNC=1 the A840 cases also stay full, by the same gate).
++void test_scoped_fence(bool on) {
++    constexpr uint32_t kA840 = 0x44050a31u;
++    const char *fs_env = std::getenv("NM_A840_FASTSYNC");
++    const bool fastsync_new = !(fs_env && fs_env[0] == '0');
++    const char *fd_env = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
++    const bool fastsync_disabled_env = fd_env && fd_env[0] != '\0' && fd_env[0] != '0';
++    const bool scoped = on && fastsync_new && !fastsync_disabled_env;
++    struct Slice {
++        int cache_clean = 0, flush7 = 0, inv7 = 0, ccu_clean_color = 0, ccu_inv = 0, mem_write = 0;
++    };
++    const uint64_t kShaderVa = 0x000000011a000000ULL;
++    const uint64_t kEventVa = 0x000000011a100000ULL;
++    std::vector<NmResourceDescriptor> ress = {
++        make_res(21, NM_RES_SHADER_BINARY, kShaderVa, 4096),
++        make_res(22, NM_RES_BUFFER, kEventVa, 4096),
++    };
++    NmCommandRecord bind{};
++    bind.opcode = NM_CMD_BIND_COMPUTE_PIPELINE;
++    bind.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
++    bind.resource_start = 0;
++    bind.resource_count = 1;
++    bind.inline_args[0] = kShaderVa;
++    bind.inline_args[1] = 2;
++    bind.inline_args[2] = 4;
++    bind.inline_args[3] = 0;
++    bind.inline_args[4] = 1;
++    NmCommandRecord disp{};
++    disp.opcode = NM_CMD_DISPATCH_COMPUTE;
++    disp.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
++    disp.inline_args[0] = 1ULL | (1ULL << 32);
++    disp.inline_args[1] = 1ULL;
++    disp.inline_args[2] = 8ULL | (8ULL << 32);
++    disp.inline_args[3] = 1ULL;
++    auto slice_counts = [&](uint32_t chip, const std::vector<NmCommandRecord> &extra, bool event_case,
++                            Slice &out) {
++        std::vector<NmCommandRecord> cmds{bind, disp};
++        std::vector<NmRelocEntry> rels{{0, 0, 0, kShaderVa, 4, 0}};
++        for (auto &c : extra) {
++            if (event_case && c.opcode == NM_CMD_SIGNAL_FENCE) {
++                rels.push_back(NmRelocEntry{static_cast<uint32_t>(cmds.size()), 1, 0, kEventVa, 2, 0});
++            }
++            cmds.push_back(c);
++        }
++        cmds.push_back(disp);
++        const std::vector<uint8_t> batch = build_batch(cmds, ress, rels, {});
++        std::vector<uint32_t> words;
++        const NmEmitStatus st = emit(chip, true, batch, &words);
++        CHECK(st == NM_EMIT_OK && !words.empty(), "scoped fence: emit rc=%d [%s]", static_cast<int>(st),
++              nm_pm4_a8xx_last_error_detail());
++        const std::vector<Op> ops = decode_pkt7(words);
++        size_t d0 = ops.size(), d1 = ops.size();
++        for (size_t i = 0; i < ops.size(); ++i) {
++            if (ops[i].opcode != CP_EXEC_CS) continue;
++            if (d0 == ops.size()) d0 = i;
++            else { d1 = i; break; }
++        }
++        CHECK(d0 != ops.size(), "scoped fence: want a dispatch in the stream");
++        size_t end = (d1 == ops.size()) ? ops.size() : d1;
++        if (event_case) {
++            end = ops.size();
++            for (size_t i = d0 + 1u; i < ops.size(); ++i) {
++                if (ops[i].opcode == CP_MEM_WRITE) { end = i; break; }
++            }
++            CHECK(end != ops.size(), "scoped fence: want CP_MEM_WRITE in the stream");
++        }
++        for (size_t j = d0 + 1u; j < end; ++j) {
++            if (ops[j].opcode == CP_MEM_WRITE) ++out.mem_write;
++            if (ops[j].opcode != CP_EVENT_WRITE7) continue;
++            if (ops[j].event == CACHE_CLEAN) ++out.cache_clean;
++            if (ops[j].event == CACHE_FLUSH7) ++out.flush7;
++            if (ops[j].event == CACHE_INVALIDATE7) ++out.inv7;
++            if (ops[j].event == CCU_CLEAN_COLOR) ++out.ccu_clean_color;
++            if (ops[j].event == CCU_INVALIDATE_COLOR || ops[j].event == CCU_INVALIDATE_DEPTH) ++out.ccu_inv;
++        }
++    };
++    auto scoped_fence_cmd = [](bool signal) {
++        NmCommandRecord c{};
++        c.opcode = signal ? NM_CMD_SIGNAL_FENCE : NM_CMD_WAIT_FENCE;
++        c.inline_args[1] = static_cast<uint64_t>(NM_STAGE_COMPUTE) |
++                           (static_cast<uint64_t>(NM_STAGE_COMPUTE) << 32u);
++        c.inline_args[2] = 1ULL | 2ULL | 32ULL;
++        return c;
++    };
++    // 1. Scoped COMPUTE fence: on -> cleans, no CCU invalidate; off -> full barrier.
++    {
++        Slice s{};
++        slice_counts(kA840, {scoped_fence_cmd(true), scoped_fence_cmd(false)}, false, s);
++        CHECK(s.flush7 == 0, "scoped fence A840: gen8 must never emit CACHE_FLUSH7 (flush7=%d)", s.flush7);
++        if (scoped) {
++            CHECK(s.cache_clean >= 1 && s.ccu_clean_color >= 1 && s.ccu_inv == 0,
++                  "scoped fence A840 on: want dirty-domain cleans, no CCU invalidate "
++                  "(cache_clean=%d ccu_clean_color=%d ccu_inv=%d inv7=%d)",
++                  s.cache_clean, s.ccu_clean_color, s.ccu_inv, s.inv7);
++        } else {
++            CHECK(s.ccu_inv >= 1,
++                  "scoped fence A840 off: want full barrier with CCU invalidate (ccu_inv=%d cache_clean=%d)",
++                  s.ccu_inv, s.cache_clean);
++        }
++        std::printf("scoped fence A840 scoped=%d cache_clean=%d ccu_clean_color=%d ccu_inv=%d inv7=%d\n",
++                    scoped ? 1 : 0, s.cache_clean, s.ccu_clean_color, s.ccu_inv, s.inv7);
++    }
++    // 2. Event signal: A840 flush-only on, full off.
++    {
++        NmCommandRecord sig{};
++        sig.opcode = NM_CMD_SIGNAL_FENCE;
++        sig.resource_start = 1;
++        sig.resource_count = 1;
++        sig.inline_args[0] = kEventVa;
++        sig.inline_args[1] = 7ULL;
++        Slice s{};
++        slice_counts(kA840, {sig}, true, s);
++        CHECK(s.flush7 == 0, "event A840: gen8 must never emit CACHE_FLUSH7 (flush7=%d)", s.flush7);
++        if (scoped) {
++            CHECK(s.cache_clean >= 1 && s.ccu_clean_color >= 1 && s.inv7 == 0 && s.ccu_inv == 0,
++                  "event A840 on: want flush-only slice (cache_clean=%d ccu_clean_color=%d inv7=%d ccu_inv=%d)",
++                  s.cache_clean, s.ccu_clean_color, s.inv7, s.ccu_inv);
++        } else {
++            CHECK(s.inv7 >= 1 && s.ccu_inv >= 1,
++                  "event A840 off: want full barrier (inv7=%d ccu_inv=%d)", s.inv7, s.ccu_inv);
++        }
++        std::printf("event A840 scoped=%d cache_clean=%d inv7=%d ccu_inv=%d\n", scoped ? 1 : 0,
++                    s.cache_clean, s.inv7, s.ccu_inv);
++    }
++    // 3. Event signal on the A830: full barrier in both modes (flush-only is A840-gated).
++    {
++        NmCommandRecord sig{};
++        sig.opcode = NM_CMD_SIGNAL_FENCE;
++        sig.resource_start = 1;
++        sig.resource_count = 1;
++        sig.inline_args[0] = kEventVa;
++        sig.inline_args[1] = 7ULL;
++        Slice s{};
++        slice_counts(NM_ADRENO830_CHIP_ID, {sig}, true, s);
++        CHECK(s.inv7 >= 1 && s.ccu_inv >= 1 && s.flush7 == 0,
++              "event A830: want full barrier in both modes (inv7=%d ccu_inv=%d flush7=%d)",
++              s.inv7, s.ccu_inv, s.flush7);
++    }
++    // 4. Untagged fence: full barrier in both modes.
++    {
++        NmCommandRecord sig{};
++        sig.opcode = NM_CMD_SIGNAL_FENCE;
++        NmCommandRecord wait{};
++        wait.opcode = NM_CMD_WAIT_FENCE;
++        Slice s{};
++        slice_counts(kA840, {sig, wait}, false, s);
++        CHECK(s.ccu_inv >= 1, "untagged fence A840: want full barrier (ccu_inv=%d)", s.ccu_inv);
++    }
++}
++
+ // Register writes of an IB1 stream, in order: type-4 packets and CP_CONTEXT_REG_BUNCH pairs.
+ std::vector<std::pair<uint32_t, uint32_t>> reg_writes(const std::vector<uint32_t> &words) {
+     std::vector<std::pair<uint32_t, uint32_t>> regs;
+@@ -2807,14 +2971,14 @@ int main(int argc, char **argv) {
+                                          "lrzdir-on", "lrzdir-off", "perfctr-on", "perfctr-off", "dsres-on", "dsres-off",
+                                          "ubwc-mip-on", "ubwc-mip-off", "prof-on", "prof-off", "gmemlrz-on",
+                                          "gmemlrz-off", "fewdraw-on", "fewdraw-off", "compvsc-on", "compvsc-off", "learn-on", "learn-off",
+-                                         "hazard-on", "hazard-off"};
++                                         "hazard-on", "hazard-off", "scoped-on", "scoped-off"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+         std::fprintf(stderr,
+                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+                      "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
+-                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off [batch-dir]\n",
++                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off [batch-dir]\n",
+                      argv[0]);
+         return 2;
+     }
+@@ -3034,6 +3198,24 @@ int main(int argc, char **argv) {
+                                 "pre-N5 full stream; untracked/UBWC unchanged");
+         return 0;
+     }
++    // Scoped fence: scoped-on/scoped-off run only the stage-scoped MTLFence / scoped
++    // event-signal cases (the caller sets NATIVE_METAL_DISABLE_SCOPED_FENCE_SYNC=1 for
++    // scoped-off; the switch is read once per process).
++    const bool scoped_on = std::strcmp(argv[1], "scoped-on") == 0;
++    const bool scoped_off = std::strcmp(argv[1], "scoped-off") == 0;
++    if (scoped_on || scoped_off) {
++        test_scoped_fence(scoped_on);
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: scoped fence sync %s: %s\n", argv[1],
++                    scoped_on ? "A840 scoped COMPUTE fence cleans dirty domains with no CCU "
++                                "invalidate; A840 event signal is flush-only; A830 and untagged stay full"
++                              : "NATIVE_METAL_DISABLE_SCOPED_FENCE_SYNC=1: full-barrier stream "
++                                "unchanged in every case");
++        return 0;
++    }
+     const bool comp_off = std::strcmp(argv[1], "comp-off") == 0;
+     const bool lrz_off = std::strcmp(argv[1], "lrz-off") == 0;
+     const bool clear_off = std::strcmp(argv[1], "clear-off") == 0;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 5ac64de..bd4b3b5 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2969,6 +2969,15 @@ __attribute__((constructor)) static void nm_v2_cstex_membarrier_bridge(void) {
+     if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_CS_TEX_MEMBARRIER", "nm-cstex-membarrier=0"))
+         setenv("NATIVE_METAL_DISABLE_CS_TEX_MEMBARRIER", "1", 0);
+ }
++// Stage-scoped MTLFence sync + scoped event-signal, adapted from 8a563a8 (A7xx) to A840
++// (upstream UniXNU/NativeMetal 8a563a8, squashed in e82098e; MIT, see the SPDX header at
++// the top of this file): built in and on (scene tagging here, barrier narrowing in the
++// PM4 emitter); nm-scoped-fence=0 on the boot line turns it off for every process by
++// translating to NATIVE_METAL_DISABLE_SCOPED_FENCE_SYNC=1 at dylib load, same bridge shape.
++__attribute__((constructor)) static void nm_v2_scoped_fence_bridge(void) {
++    if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_SCOPED_FENCE_SYNC", "nm-scoped-fence=0"))
++        setenv("NATIVE_METAL_DISABLE_SCOPED_FENCE_SYNC", "1", 0);
++}
+ // FPSPROG-2 (12 Dec 2026): device spellings for the two emitter switches of this lane, same bridge
+ // shape as above (the gesture lines fit the short boot words, not the exec_env spellings):
+ // nm-compositor-vsc=0 -> NM_A840_COMPOSITOR_VSC=0 (compositor VSC exception off, DESKFPS#2;
+@@ -7727,7 +7736,7 @@ nmv2_ios_root_unlocked:
+                                 return (e && e[0] == '1') ? 0u : 1u;
+                             };
+                             os_log(nm_v2_os_log(),
+-                                   "nmv2-gains elided_empty=%llu empty_elide=%u destroy_queue=%u hazard_fastsync=%u syncres_noinv=%u gpu_class=%u id_mock=%u seed_cache=%u useresrc_sp=%u cstex_membarrier=%u",
++                                   "nmv2-gains elided_empty=%llu empty_elide=%u destroy_queue=%u hazard_fastsync=%u syncres_noinv=%u gpu_class=%u id_mock=%u seed_cache=%u useresrc_sp=%u cstex_membarrier=%u scoped_fence=%u",
+                                    (unsigned long long)gsnap.elided_empty,
+                                    nmxOn("NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE"),
+                                    nmxOn("NATIVE_METAL_DISABLE_DESTROY_QUEUE"),
+@@ -7737,7 +7746,8 @@ nmv2_ios_root_unlocked:
+                                    nm_v2_id_mock_on() ? 1u : 0u,
+                                    nmxOn("NATIVE_METAL_DISABLE_SEED_CACHE"),
+                                    nmxOn("NATIVE_METAL_DISABLE_USERESOURCE_SP_STAGES"),
+-                                   nmxOn("NATIVE_METAL_DISABLE_CS_TEX_MEMBARRIER"));
++                                   nmxOn("NATIVE_METAL_DISABLE_CS_TEX_MEMBARRIER"),
++                                   nmxOn("NATIVE_METAL_DISABLE_SCOPED_FENCE_SYNC"));
+                         }
+                     }
+                 }
+@@ -10387,9 +10397,20 @@ static id<MTLSamplerState> nm_v2_sampler_with_lod(id<MTLSamplerState> sampler, f
+ - (uint64_t)labelTraceID;
+ @end
+ 
++// Render-fence stage mapping for scoped MTLFence (upstream 8a563a8): a vertex-only
++// fence scopes to VERTEX; every other stage set scopes to the full render set.
++static inline uint32_t nm_v2_map_render_fence_stages(MTLRenderStages stages) {
++    if (stages == MTLRenderStageVertex) {
++        return NM_V2_STAGE_VERTEX;
++    }
++    return NM_V2_STAGE_VERTEX | NM_V2_STAGE_FRAGMENT |
++           NM_V2_STAGE_COLOR_OUTPUT | NM_V2_STAGE_DEPTH_STENCIL;
++}
++
+ @interface NMV2Fence : NMV2Object <MTLFence> {
+ @public
+     __weak id<MTLDevice> _device;
++    std::atomic<uint32_t> _lastSignalStages;
+ }
+ @property(copy, nullable) NSString *label;
+ @end
+@@ -26839,14 +26860,18 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+ }
+ - (void)updateFence:(id<MTLFence>)fence {
+     if (![fence isKindOfClass:[NMV2Fence class]] || !_cmdBuf || !_cmdBuf->_batch) return;
++    NMV2Fence *f = (NMV2Fence *)fence;
++    f->_lastSignalStages.store(NM_V2_STAGE_BLIT, std::memory_order_release);
+     [_cmdBuf->_retainedObjects addObject:fence];
+-    nm_v2_batch_fence_sync(_cmdBuf->_batch, 1u);
++    nm_v2_batch_fence_sync_scoped(_cmdBuf->_batch, 1u, NM_V2_STAGE_BLIT, 0u, 0u);
+     _cmdBuf->_hasGpuCommands = YES;
+ }
+ - (void)waitForFence:(id<MTLFence>)fence {
+     if (![fence isKindOfClass:[NMV2Fence class]] || !_cmdBuf || !_cmdBuf->_batch) return;
++    NMV2Fence *f = (NMV2Fence *)fence;
++    const uint32_t src = f->_lastSignalStages.load(std::memory_order_acquire);
+     [_cmdBuf->_retainedObjects addObject:fence];
+-    nm_v2_batch_fence_sync(_cmdBuf->_batch, 0u);
++    nm_v2_batch_fence_sync_scoped(_cmdBuf->_batch, 0u, src, NM_V2_STAGE_BLIT, 0u);
+     _cmdBuf->_hasGpuCommands = YES;
+ }
+ @end
+@@ -28435,14 +28460,23 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+ }
+ - (void)updateFence:(id<MTLFence>)fence {
+     if (![fence isKindOfClass:[NMV2Fence class]] || !_cmdBuf || !_cmdBuf->_batch) return;
++    NMV2Fence *f = (NMV2Fence *)fence;
++    f->_lastSignalStages.store(NM_V2_STAGE_COMPUTE, std::memory_order_release);
+     [_cmdBuf->_retainedObjects addObject:fence];
+-    nm_v2_batch_fence_sync(_cmdBuf->_batch, 1u);
++    // Compute writes stay in L2 UCHE coherently (bit 5 = untracked explicit scope so dirty CCU
++    // flushes conservatively in the gen8 barrier body while clean-CCU SP->SP stays UCHE-coherent).
++    nm_v2_batch_fence_sync_scoped(_cmdBuf->_batch, 1u, NM_V2_STAGE_COMPUTE, NM_V2_STAGE_COMPUTE,
++                                  1u | 2u | 32u);
+     _cmdBuf->_hasGpuCommands = YES;
+ }
+ - (void)waitForFence:(id<MTLFence>)fence {
+     if (![fence isKindOfClass:[NMV2Fence class]] || !_cmdBuf || !_cmdBuf->_batch) return;
++    NMV2Fence *f = (NMV2Fence *)fence;
++    const uint32_t src = f->_lastSignalStages.load(std::memory_order_acquire);
++    const uint32_t spStages = NM_V2_STAGE_COMPUTE | NM_V2_STAGE_VERTEX | NM_V2_STAGE_FRAGMENT;
++    const uint32_t hints = (src != 0u && (src & ~spStages) == 0u) ? (1u | 2u | 32u) : 0u;
+     [_cmdBuf->_retainedObjects addObject:fence];
+-    nm_v2_batch_fence_sync(_cmdBuf->_batch, 0u);
++    nm_v2_batch_fence_sync_scoped(_cmdBuf->_batch, 0u, src, NM_V2_STAGE_COMPUTE, hints);
+     _cmdBuf->_hasGpuCommands = YES;
+ }
+ @end
+@@ -28759,7 +28793,25 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+                        (unsigned long long)nb, (unsigned long long)nrt);
+             }
+         }
+-        const int32_t rc = nm_v2_batch_barrier(_cmdBuf->_batch, nm_v2_render_barrier_flush_arg(fbFetchOnly, drain), 1u);
++        // Scoped non-RenderTargets barrier (upstream 8a563a8): exact Vertex/Fragment stages.
++        // Skipped for the A840 RB drain (0039) and for fb-fetch-only barriers, which keep
++        // their existing full/fb-fetch forms above.
++        int32_t rc = NM_V2_OK;
++        if (!fbFetchOnly && !drain && (scope & MTLBarrierScopeRenderTargets) == 0 &&
++            (scope & (MTLBarrierScopeBuffers | MTLBarrierScopeTextures)) != 0) {
++            uint32_t src = 0u;
++            if (after & MTLRenderStageVertex) src |= NM_V2_STAGE_VERTEX;
++            if (after & MTLRenderStageFragment) src |= NM_V2_STAGE_FRAGMENT;
++            if (src == 0u) src = NM_V2_STAGE_VERTEX | NM_V2_STAGE_FRAGMENT;
++            uint32_t dst = 0u;
++            if (before & MTLRenderStageVertex) dst |= NM_V2_STAGE_VERTEX;
++            if (before & MTLRenderStageFragment) dst |= NM_V2_STAGE_FRAGMENT;
++            if (dst == 0u) dst = NM_V2_STAGE_VERTEX | NM_V2_STAGE_FRAGMENT;
++            const uint32_t hints = ((scope & MTLBarrierScopeTextures) != 0) ? (1u | 2u | 32u) : 4u;
++            rc = nm_v2_batch_barrier_scoped(_cmdBuf->_batch, 1u, 1u, src, dst, hints);
++        } else {
++            rc = nm_v2_batch_barrier(_cmdBuf->_batch, nm_v2_render_barrier_flush_arg(fbFetchOnly, drain), 1u);
++        }
+         if (rc != NM_V2_OK) {
+             [self _recordError:rc message:@"render memoryBarrier failed"];
+             return;
+@@ -30725,19 +30777,32 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+     [self useHeaps:heaps count:count stages:(MTLRenderStageVertex | MTLRenderStageFragment)];
+ }
+ - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages {
+-    (void)stages;
+     if (_ended || ![fence isKindOfClass:[NMV2Fence class]] || !_cmdBuf || !_cmdBuf->_batch) return;
+     if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return;
++    NMV2Fence *f = (NMV2Fence *)fence;
++    const uint32_t src = nm_v2_map_render_fence_stages(stages);
++    f->_lastSignalStages.store(src, std::memory_order_release);
+     [_cmdBuf->_retainedObjects addObject:fence];
+-    nm_v2_batch_fence_sync(_cmdBuf->_batch, 1u);
++    if (src == NM_V2_STAGE_VERTEX) {
++        nm_v2_batch_fence_sync_scoped(_cmdBuf->_batch, 1u, NM_V2_STAGE_VERTEX, NM_V2_STAGE_VERTEX,
++                                      1u | 2u | 32u);
++    } else {
++        nm_v2_batch_fence_sync_scoped(_cmdBuf->_batch, 1u, src, 0u, 0u);
++    }
+     _cmdBuf->_hasGpuCommands = YES;
+ }
+ - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages {
+-    (void)stages;
+     if (_ended || ![fence isKindOfClass:[NMV2Fence class]] || !_cmdBuf || !_cmdBuf->_batch) return;
+     if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return;
++    NMV2Fence *f = (NMV2Fence *)fence;
++    const uint32_t src = f->_lastSignalStages.load(std::memory_order_acquire);
++    const uint32_t dst = nm_v2_map_render_fence_stages(stages);
++    const uint32_t spStages = NM_V2_STAGE_COMPUTE | NM_V2_STAGE_VERTEX | NM_V2_STAGE_FRAGMENT;
++    const uint32_t hints = (src != 0u && (src & ~spStages) == 0u && (dst & ~spStages) == 0u)
++        ? (1u | 2u | 32u)
++        : 0u;
+     [_cmdBuf->_retainedObjects addObject:fence];
+-    nm_v2_batch_fence_sync(_cmdBuf->_batch, 0u);
++    nm_v2_batch_fence_sync_scoped(_cmdBuf->_batch, 0u, src, dst, hints);
+     _cmdBuf->_hasGpuCommands = YES;
+ }
+ 
+@@ -38423,6 +38488,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+ - (id<MTLFence>)newFence {
+     NMV2Fence *f = [[NMV2Fence alloc] init];
+     f->_device = (id<MTLDevice>)self;
++    f->_lastSignalStages.store(0u, std::memory_order_relaxed);
+     return f;
+ }
+ 
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index 39fb5ad..e6ea529 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -705,7 +705,21 @@ int32_t nm_v2_batch_sample_perf_counters(NmV2CommandBatch *batch, uint64_t dst_i
+ int32_t nm_v2_batch_wait_event(NmV2CommandBatch *batch, uint64_t ev_id, uint32_t ev_gen,
+                                uint16_t ev_kind, uint16_t ev_flags, uint64_t ev_offset,
+                                uint64_t value, uint32_t gpu_poll);
++/* Stage masks matching schema/include/native_metal/fence_contract.h (NmStageMask). */
++#define NM_V2_STAGE_TOP_OF_PIPE   (1u << 0)
++#define NM_V2_STAGE_VERTEX        (1u << 1)
++#define NM_V2_STAGE_FRAGMENT      (1u << 2)
++#define NM_V2_STAGE_COMPUTE       (1u << 3)
++#define NM_V2_STAGE_BLIT          (1u << 4)
++#define NM_V2_STAGE_COLOR_OUTPUT  (1u << 5)
++#define NM_V2_STAGE_DEPTH_STENCIL (1u << 6)
++#define NM_V2_STAGE_HOST          (1u << 7)
++#define NM_V2_STAGE_ALL_COMMANDS  0xFFu
++
+ int32_t nm_v2_batch_fence_sync(NmV2CommandBatch *batch, uint32_t is_signal);
++int32_t nm_v2_batch_fence_sync_scoped(NmV2CommandBatch *batch, uint32_t is_signal,
++                                      uint32_t src_stages, uint32_t dst_stages,
++                                      uint32_t res_hints);
+ int32_t nm_v2_batch_begin_render_pass_mrt(NmV2CommandBatch *batch, const NmV2RenderPassDesc *desc,
+                                           const NmV2RenderAttachmentDesc *resolves_8,
+                                           uint32_t resolve_mask);
+@@ -1099,6 +1113,9 @@ int32_t nm_v2_batch_dispatch_compute_indirect_ex2(NmV2CommandBatch *batch,
+                                                   uint64_t scratch_offset);
+ int32_t nm_v2_batch_barrier(NmV2CommandBatch *batch, uint32_t flush_cache,
+                             uint32_t invalidate_cache);
++int32_t nm_v2_batch_barrier_scoped(NmV2CommandBatch *batch, uint32_t flush_cache,
++                                   uint32_t invalidate_cache, uint32_t src_stages,
++                                   uint32_t dst_stages, uint32_t res_hints);
+ 
+ /* Phase 3 Layer 8A: Depth Bias / Depth Clip Mode + Buffer <-> Texture Blit Copies. */
+ int32_t nm_v2_batch_set_depth_bias(NmV2CommandBatch *batch, float depth_bias, float slope_scale,
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 2d2d669..adb0ad4 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -551,6 +551,9 @@ enum PlannedOp {
+     } = 31102,
+     FenceSync {
+         is_signal: bool,
++        src_stages: u32,
++        dst_stages: u32,
++        res_hints: u32,
+     } = 31904,
+     ExplicitBarrier {
+         flush_cache: bool,
+@@ -558,6 +561,9 @@ enum PlannedOp {
+         fb_fetch_only: bool,
+         cs_buf_only: bool,
+         cs_tex_scope: bool,
++        src_stages: u32,
++        dst_stages: u32,
++        res_hints: u32,
+     } = 32968,
+     WriteTimestamp {
+         dst: NmResourceToken,
+@@ -2583,7 +2589,19 @@ impl CommandPlan {
+     /// Phase 3 Layer 7: Encode `MTLFence` `updateFence:` (`is_signal=true`) or `waitForFence:` (`is_signal=false`),
+     /// legal both inside and outside a render pass.
+     pub fn fence_sync(&mut self, is_signal: bool) {
+-        self.ops.push(PlannedOp::FenceSync { is_signal });
++        self.fence_sync_scoped(is_signal, 0, 0, 0);
++    }
++
++    // Stage-scoped MTLFence sync (upstream UniXNU/NativeMetal 8a563a8, MIT at the per-commit
++    // sha; adapted from 8a563a8 (A7xx) to A840 in the emitter): src/dst are the NmStageMask
++    // stages actually involved, res_hints bit 5 (32u) marks untracked explicit scopes.
++    pub fn fence_sync_scoped(&mut self, is_signal: bool, src_stages: u32, dst_stages: u32, res_hints: u32) {
++        self.ops.push(PlannedOp::FenceSync {
++            is_signal,
++            src_stages,
++            dst_stages,
++            res_hints,
++        });
+     }
+ 
+     pub fn explicit_barrier(&mut self, flush_cache: bool, invalidate_cache: bool) {
+@@ -2629,6 +2647,29 @@ impl CommandPlan {
+             fb_fetch_only,
+             cs_buf_only,
+             cs_tex_scope,
++            src_stages: 0,
++            dst_stages: 0,
++            res_hints: 0,
++        });
++    }
++
++    pub fn explicit_barrier_stages(
++        &mut self,
++        flush_cache: bool,
++        invalidate_cache: bool,
++        src_stages: u32,
++        dst_stages: u32,
++        res_hints: u32,
++    ) {
++        self.ops.push(PlannedOp::ExplicitBarrier {
++            flush_cache,
++            invalidate_cache,
++            fb_fetch_only: false,
++            cs_buf_only: false,
++            cs_tex_scope: false,
++            src_stages,
++            dst_stages,
++            res_hints,
+         });
+     }
+ 
+@@ -7033,12 +7074,18 @@ impl CommandPlan {
+                         });
+                     }
+                 }
+-                PlannedOp::FenceSync { is_signal } => {
++                PlannedOp::FenceSync {
++                    is_signal,
++                    src_stages,
++                    dst_stages,
++                    res_hints,
++                } => {
+                     let opcode = if is_signal {
+                         CommandOpcode::SignalFence
+                     } else {
+                         CommandOpcode::WaitFence
+                     };
++                    let packed_stages = u64::from(src_stages) | (u64::from(dst_stages) << 32);
+                     commands.push(NmCommandRecord {
+                         opcode: opcode as u16,
+                         flags: base_flags,
+@@ -7047,7 +7094,7 @@ impl CommandPlan {
+                         resource_count: 0,
+                         payload_offset: 0,
+                         payload_bytes: 0,
+-                        inline_args: [0, 0, 0, 0, 0],
++                        inline_args: [0, packed_stages, u64::from(res_hints), 0, 0],
+                     });
+                 }
+                 PlannedOp::ExplicitBarrier {
+@@ -7056,6 +7103,9 @@ impl CommandPlan {
+                     fb_fetch_only,
+                     cs_buf_only,
+                     cs_tex_scope,
++                    src_stages,
++                    dst_stages,
++                    res_hints,
+                 } => {
+                     pass_read_synced.clear();
+                     let mut bflags = base_flags;
+@@ -7090,6 +7140,17 @@ impl CommandPlan {
+                             0,
+                             0,
+                         ]
++                    } else if !fb_fetch_only && src_stages != 0 && dst_stages != 0 {
++                        // Stage-scoped explicit barrier (render-encoder non-RenderTargets
++                        // memoryBarrierWithScope, upstream 8a563a8): exact producer/consumer
++                        // stages + hints, in or out of a pass.
++                        [
++                            u64::from(src_stages),
++                            u64::from(dst_stages),
++                            u64::from(res_hints),
++                            0,
++                            0,
++                        ]
+                     } else if fb_fetch_only {
+                         [u64::from(fb_fetch_only), 0, 0, 0, 0]
+                     } else {
+@@ -10023,7 +10084,12 @@ mod plan_arena_tests {
+         let begin = PlannedOp::BeginPass { pass_id: 0, unsplittable: false, desc: None, array_len: 0 };
+         let end = PlannedOp::EndPass { pass_id: 0 };
+         let fill = PlannedOp::BlitFillBuffer { dst: tok, dst_offset: 0, size_bytes: 0, fill_dword: 0 };
+-        let fence = PlannedOp::FenceSync { is_signal: true };
++        let fence = PlannedOp::FenceSync {
++            is_signal: true,
++            src_stages: 0,
++            dst_stages: 0,
++            res_hints: 0,
++        };
+         assert_eq!(disc(begin), 0);
+         assert_eq!(disc(end), 1128);
+         assert_eq!(disc(fill), 23110);
+@@ -10608,6 +10674,48 @@ mod occlusion_query_tests {
+         );
+     }
+ 
++    #[test]
++    fn scoped_fence_and_staged_barrier_packing() {
++        // Stage-scoped MTLFence + staged explicit barrier (upstream UniXNU/NativeMetal
++        // 8a563a8 cd88bu shape; adapted from 8a563a8 (A7xx) to A840 in the emitter):
++        // fence_sync_scoped packs [src,dst] into inline_args[1] and hints into [2];
++        // explicit_barrier_stages emits [src,dst,hints] verbatim.
++        let reg = ResourceRegistry::new(1, MemoryLimits::default());
++        let mut plan = CommandPlan::new(88, BackendKind::XnuAdreno, 0, 0);
++        plan.fence_sync_scoped(true, stage_mask::COMPUTE, stage_mask::COMPUTE, 1 | 2 | 32);
++        plan.fence_sync_scoped(false, stage_mask::COMPUTE, stage_mask::COMPUTE, 1 | 2 | 32);
++        plan.explicit_barrier_stages(true, true, stage_mask::VERTEX, stage_mask::FRAGMENT, 4);
++        plan.fence_sync(true);
++        let mut cache = CacheOwnershipTracker::default();
++        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++        let (cmds, _) = decode_batch(&frozen.batch_bytes);
++        let packed_cs = u64::from(stage_mask::COMPUTE) | (u64::from(stage_mask::COMPUTE) << 32);
++        assert!(cmds.iter().any(|c| {
++            c.opcode == CommandOpcode::SignalFence as u16
++                && c.inline_args[0] == 0
++                && c.inline_args[1] == packed_cs
++                && c.inline_args[2] == (1 | 2 | 32)
++        }));
++        assert!(cmds.iter().any(|c| {
++            c.opcode == CommandOpcode::WaitFence as u16
++                && c.inline_args[0] == 0
++                && c.inline_args[1] == packed_cs
++                && c.inline_args[2] == (1 | 2 | 32)
++        }));
++        assert!(cmds.iter().any(|c| {
++            c.opcode == CommandOpcode::Barrier as u16
++                && c.inline_args[0] as u32 == stage_mask::VERTEX
++                && c.inline_args[1] as u32 == stage_mask::FRAGMENT
++                && c.inline_args[2] == 4
++        }));
++        // Unscoped fence_sync stays untagged ([0,0,0]) so the emitter keeps the full barrier.
++        assert!(cmds.iter().any(|c| {
++            c.opcode == CommandOpcode::SignalFence as u16
++                && c.inline_args[1] == 0
++                && c.inline_args[2] == 0
++        }));
++    }
++
+     #[test]
+     fn use_resource_sp_stages_cs_tex_barrier() {
+         // Upstream UniXNU/NativeMetal 06331be (squashed in e82098e), host plan test
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index ef397e2..1baab51 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -6890,6 +6890,17 @@ pub extern "C" fn nm_v2_batch_wait_event(
+ pub extern "C" fn nm_v2_batch_fence_sync(
+     batch: *mut NmV2CommandBatch,
+     is_signal: u32,
++) -> i32 {
++    nm_v2_batch_fence_sync_scoped(batch, is_signal, 0, 0, 0)
++}
++
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_batch_fence_sync_scoped(
++    batch: *mut NmV2CommandBatch,
++    is_signal: u32,
++    src_stages: u32,
++    dst_stages: u32,
++    res_hints: u32,
+ ) -> i32 {
+     guard_ffi(|| {
+         if batch.is_null() {
+@@ -6899,7 +6910,7 @@ pub extern "C" fn nm_v2_batch_fence_sync(
+         let Ok(mut p) = b.plan.lock() else {
+             return NM_V2_ERR_FAULT;
+         };
+-        p.fence_sync(is_signal != 0);
++        p.fence_sync_scoped(is_signal != 0, src_stages, dst_stages, res_hints);
+         NM_V2_OK
+     })
+ }
+@@ -6977,6 +6988,34 @@ pub extern "C" fn nm_v2_batch_barrier(
+     })
+ }
+ 
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_batch_barrier_scoped(
++    batch: *mut NmV2CommandBatch,
++    flush_cache: u32,
++    invalidate_cache: u32,
++    src_stages: u32,
++    dst_stages: u32,
++    res_hints: u32,
++) -> i32 {
++    guard_ffi(|| {
++        if batch.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let b = unsafe { &*batch };
++        let Ok(mut p) = b.plan.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        p.explicit_barrier_stages(
++            flush_cache != 0,
++            invalidate_cache != 0,
++            src_stages,
++            dst_stages,
++            res_hints,
++        );
++        NM_V2_OK
++    })
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_batch_bind_render_pipeline_mrt(
+     batch: *mut NmV2CommandBatch,
+@@ -18025,6 +18064,27 @@ mod tests {
+         let mut b_fence: *mut NmV2CommandBatch = core::ptr::null_mut();
+         assert_eq!(nm_v2_batch_create(dev, &mut b_fence), NM_V2_OK);
+         assert_eq!(nm_v2_batch_fence_sync(b_fence, 1), NM_V2_OK);
++        assert_eq!(
++            nm_v2_batch_fence_sync_scoped(
++                b_fence,
++                0,
++                native_metal_schema::stage_mask::COMPUTE,
++                native_metal_schema::stage_mask::COMPUTE,
++                1 | 2 | 32,
++            ),
++            NM_V2_OK
++        );
++        assert_eq!(
++            nm_v2_batch_barrier_scoped(
++                b_fence,
++                1,
++                1,
++                native_metal_schema::stage_mask::VERTEX,
++                native_metal_schema::stage_mask::FRAGMENT,
++                4,
++            ),
++            NM_V2_OK
++        );
+         let mut f_fence = 0u64;
+         assert_eq!(nm_v2_batch_commit(dev, b_fence, &mut f_fence), NM_V2_OK);
+         nm_v2_batch_destroy(b_fence);
+-- 
+2.43.0
+

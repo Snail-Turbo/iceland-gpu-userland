@@ -1,0 +1,357 @@
+From c24bc363b19483b05783be404081399c83c264d5 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 07:46:25 +0200
+Subject: [PATCH 3/6] N3: UseResource declarations outside a render encoder
+ carry COMPUTE|VERTEX|FRAGMENT; compute texture barriers get a scope tag
+ (nm-useresrc-sp=0, nm-cstex-membarrier=0)
+
+Taken from NativeMetal 06331be (squashed in e82098e, MIT at the per-commit sha). Chip-neutral plan
+tagging only: a bindless useResource outside a render pass no longer carries ALL_COMMANDS, so it
+stops forcing a CCU clean before every later SP to SP barrier (patch 0107 hazard model), and a
+compute memoryBarrier that includes textures is tagged [COMPUTE, COMPUTE, 1|2|32] (flushMode 4;
+bit 5 = untracked, so the gen8 dirty-CCU clean is kept). The A740 UBWC/UCHE allowance and the
+indirect-dispatch clean-only tagging of 06331be are not part of this patch.
+
+Off-words: nm-useresrc-sp=0 (env NATIVE_METAL_DISABLE_USERESOURCE_SP_STAGES=1) and
+nm-cstex-membarrier=0 (NATIVE_METAL_DISABLE_CS_TEX_MEMBARRIER=1), both built in ON, both in the
+nmv2-gains log line. Host: cargo test metal-plan 54 pass, ffi 47 pass; the failures are the
+recorded known sets (metal-plan bc1_to_bc7..., ffi bc1..., stage_b_run9..., test_phase3..., test_r15...).
+The .mm bridge cannot be compiled on Linux: CI is its compile proof.
+---
+ .../NativeAdrenoMetalV2.mm                    |  27 ++-
+ rust/metal-plan/src/batch_builder.rs          | 185 +++++++++++++++++-
+ rust/native-metal-v2-ffi/src/lib.rs           |   9 +-
+ 3 files changed, 216 insertions(+), 5 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index f3457fd..5ac64de 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2954,6 +2954,21 @@ __attribute__((constructor)) static void nm_v2_seed_cache_bridge(void) {
+     if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_SEED_CACHE", "nm-seed-cache=0"))
+         setenv("NATIVE_METAL_DISABLE_SEED_CACHE", "1", 0);
+ }
++// UseResource SP-stage narrowing (upstream UniXNU/NativeMetal 06331be, squashed in e82098e;
++// MIT, see the SPDX header at the top of this file): built in and on in the Rust plan layer;
++// nm-useresrc-sp=0 on the boot line turns it off for every process by translating to
++// NATIVE_METAL_DISABLE_USERESOURCE_SP_STAGES=1 at dylib load, same bridge shape as above.
++__attribute__((constructor)) static void nm_v2_useresrc_sp_bridge(void) {
++    if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_USERESOURCE_SP_STAGES", "nm-useresrc-sp=0"))
++        setenv("NATIVE_METAL_DISABLE_USERESOURCE_SP_STAGES", "1", 0);
++}
++// Compute-texture membarrier tagging (upstream 06331be / e82098e): built in and on in the
++// Rust plan layer; nm-cstex-membarrier=0 on the boot line turns it off for every process by
++// translating to NATIVE_METAL_DISABLE_CS_TEX_MEMBARRIER=1 at dylib load, same bridge shape.
++__attribute__((constructor)) static void nm_v2_cstex_membarrier_bridge(void) {
++    if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_CS_TEX_MEMBARRIER", "nm-cstex-membarrier=0"))
++        setenv("NATIVE_METAL_DISABLE_CS_TEX_MEMBARRIER", "1", 0);
++}
+ // FPSPROG-2 (12 Dec 2026): device spellings for the two emitter switches of this lane, same bridge
+ // shape as above (the gesture lines fit the short boot words, not the exec_env spellings):
+ // nm-compositor-vsc=0 -> NM_A840_COMPOSITOR_VSC=0 (compositor VSC exception off, DESKFPS#2;
+@@ -7712,7 +7727,7 @@ nmv2_ios_root_unlocked:
+                                 return (e && e[0] == '1') ? 0u : 1u;
+                             };
+                             os_log(nm_v2_os_log(),
+-                                   "nmv2-gains elided_empty=%llu empty_elide=%u destroy_queue=%u hazard_fastsync=%u syncres_noinv=%u gpu_class=%u id_mock=%u seed_cache=%u",
++                                   "nmv2-gains elided_empty=%llu empty_elide=%u destroy_queue=%u hazard_fastsync=%u syncres_noinv=%u gpu_class=%u id_mock=%u seed_cache=%u useresrc_sp=%u cstex_membarrier=%u",
+                                    (unsigned long long)gsnap.elided_empty,
+                                    nmxOn("NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE"),
+                                    nmxOn("NATIVE_METAL_DISABLE_DESTROY_QUEUE"),
+@@ -7720,7 +7735,9 @@ nmv2_ios_root_unlocked:
+                                    nmxOn("NATIVE_METAL_DISABLE_SYNC_RES_NO_INV"),
+                                    nmxOn("NATIVE_METAL_DISABLE_GPU_CLASS"),
+                                    nm_v2_id_mock_on() ? 1u : 0u,
+-                                   nmxOn("NATIVE_METAL_DISABLE_SEED_CACHE"));
++                                   nmxOn("NATIVE_METAL_DISABLE_SEED_CACHE"),
++                                   nmxOn("NATIVE_METAL_DISABLE_USERESOURCE_SP_STAGES"),
++                                   nmxOn("NATIVE_METAL_DISABLE_CS_TEX_MEMBARRIER"));
+                         }
+                     }
+                 }
+@@ -26893,7 +26910,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+ }
+ - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
+     if (_cmdBuf && _cmdBuf->_batch) {
+-        const uint32_t flushMode = (scope == MTLBarrierScopeBuffers) ? 3u : 1u;
++        // 3u = standalone buffer-only CS->CS; 4u = compute texture/heap scope, tagged
++        // [COMPUTE, COMPUTE, 1|2|32] in the plan layer (upstream 06331be/e82098e, gen8
++        // untracked + UBWC-conservative). memoryBarrierWithResources: routes here with
++        // Buffers|Textures whenever the resources are not all standalone buffers.
++        const uint32_t flushMode = (scope == MTLBarrierScopeBuffers) ? 3u : 4u;
+         const int32_t rc = nm_v2_batch_barrier(_cmdBuf->_batch, flushMode, 1u);
+         if (rc != NM_V2_OK) {
+             NMV2_LOCK(_cmdBuf) {
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index eb8c418..2d2d669 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -2,6 +2,48 @@
+ //! frozen `CommandBatch` serialization, and completion-driven `BatchLifecycleManager`.
+ 
+ use std::collections::{BTreeMap, BTreeSet, VecDeque};
++use std::sync::OnceLock;
++
++/// Pure env-value predicate for the UseResource SP-stage narrowing off-switch
++/// (upstream UniXNU/NativeMetal 06331be, squashed in e82098e; MIT at that sha):
++/// unset / empty / "0" leave narrowing on; any other value disables it.
++fn disable_useresource_sp_stages_from(value: Option<&str>) -> bool {
++    matches!(value, Some(v) if !v.is_empty() && v != "0")
++}
++
++/// UseResource SP-stage narrowing off-switch (`NATIVE_METAL_DISABLE_USERESOURCE_SP_STAGES`;
++/// the ObjC boot word `nm-useresrc-sp=0` sets it to "1" at dylib load).
++#[inline]
++fn disable_useresource_sp_stages() -> bool {
++    static FLAG: OnceLock<bool> = OnceLock::new();
++    *FLAG.get_or_init(|| {
++        disable_useresource_sp_stages_from(
++            std::env::var("NATIVE_METAL_DISABLE_USERESOURCE_SP_STAGES")
++                .ok()
++                .as_deref(),
++        )
++    })
++}
++
++/// Pure env-value predicate for the compute-texture membarrier tagging off-switch
++/// (upstream 06331be / e82098e): unset / empty / "0" leave tagging on.
++fn disable_cs_tex_membarrier_from(value: Option<&str>) -> bool {
++    matches!(value, Some(v) if !v.is_empty() && v != "0")
++}
++
++/// Compute-texture membarrier off-switch (`NATIVE_METAL_DISABLE_CS_TEX_MEMBARRIER`;
++/// the ObjC boot word `nm-cstex-membarrier=0` sets it to "1" at dylib load).
++#[inline]
++fn disable_cs_tex_membarrier() -> bool {
++    static FLAG: OnceLock<bool> = OnceLock::new();
++    *FLAG.get_or_init(|| {
++        disable_cs_tex_membarrier_from(
++            std::env::var("NATIVE_METAL_DISABLE_CS_TEX_MEMBARRIER")
++                .ok()
++                .as_deref(),
++        )
++    })
++}
+ 
+ std::thread_local! {
+     static LAST_REJECT_DETAIL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+@@ -515,6 +557,7 @@ enum PlannedOp {
+         invalidate_cache: bool,
+         fb_fetch_only: bool,
+         cs_buf_only: bool,
++        cs_tex_scope: bool,
+     } = 32968,
+     WriteTimestamp {
+         dst: NmResourceToken,
+@@ -2562,12 +2605,30 @@ impl CommandPlan {
+         invalidate_cache: bool,
+         fb_fetch_only: bool,
+         cs_buf_only: bool,
++    ) {
++        self.explicit_barrier_scoped_ex(
++            flush_cache,
++            invalidate_cache,
++            fb_fetch_only,
++            cs_buf_only,
++            false,
++        );
++    }
++
++    pub fn explicit_barrier_scoped_ex(
++        &mut self,
++        flush_cache: bool,
++        invalidate_cache: bool,
++        fb_fetch_only: bool,
++        cs_buf_only: bool,
++        cs_tex_scope: bool,
+     ) {
+         self.ops.push(PlannedOp::ExplicitBarrier {
+             flush_cache,
+             invalidate_cache,
+             fb_fetch_only,
+             cs_buf_only,
++            cs_tex_scope,
+         });
+     }
+ 
+@@ -6994,6 +7055,7 @@ impl CommandPlan {
+                     invalidate_cache,
+                     fb_fetch_only,
+                     cs_buf_only,
++                    cs_tex_scope,
+                 } => {
+                     pass_read_synced.clear();
+                     let mut bflags = base_flags;
+@@ -7011,6 +7073,23 @@ impl CommandPlan {
+                             0,
+                             0,
+                         ]
++                    } else if cs_tex_scope && cur_pass_id == 0 && !disable_cs_tex_membarrier() {
++                        // Compute encoder memoryBarrierWithScope/Resources including
++                        // textures/heaps (upstream 06331be/e82098e, flushMode 4): tag
++                        // [COMPUTE, COMPUTE, 1|2|32]. Bit 0 = texture/heap, bit 1 =
++                        // UBWC (conservative on gen8: no A740 UBWC-UCHE allowance is
++                        // ported), bit 5 = untracked explicit scope (patch 0107 model:
++                        // no HazardTracker proof for a specific resource, so dirty CCU
++                        // still cleans conservatively). 06331be originally tagged 1|2
++                        // before the bit-5 untracked model existed; e82098e's squashed
++                        // final tagging is 1|2|32, kept here for gen8 correctness.
++                        [
++                            u64::from(stage_mask::COMPUTE),
++                            u64::from(stage_mask::COMPUTE),
++                            1u64 | 2u64 | 32u64,
++                            0,
++                            0,
++                        ]
+                     } else if fb_fetch_only {
+                         [u64::from(fb_fetch_only), 0, 0, 0, 0]
+                     } else {
+@@ -7218,13 +7297,29 @@ impl CommandPlan {
+                     });
+                 }
+                 PlannedOp::UseResource { token, access_mask } => {
++                    // Bindless/heap residency declarations outside render passes represent
++                    // shader accesses (COMPUTE|VERTEX|FRAGMENT); CCU/Blit/Indirect/Present
++                    // ops record their own non-shader stages explicitly when they touch
++                    // the resource. Avoid poisoning hazards with ALL_COMMANDS (0xFF),
++                    // which breaks FastSync eligibility on shader-to-shader work
++                    // (upstream 06331be/e82098e). This op is only pushed outside a pass
++                    // (`use_resource` routes in-pass declarations to pass_use_resources),
++                    // and HazardTracker elicits a barrier on any RW conflict regardless
++                    // of stages, so a prior Blit/CCU/Indirect producer still barriers
++                    // [producer, SP] here and a later Blit/Present/Indirect consumer
++                    // still barriers [SP, true-stage] there.
++                    let use_stg = if disable_useresource_sp_stages() {
++                        stage_mask::COMPUTE | stage_mask::ALL_COMMANDS
++                    } else {
++                        stage_mask::COMPUTE | stage_mask::VERTEX | stage_mask::FRAGMENT
++                    };
+                     emit_barrier_if_needed(
+                         hazards,
+                         &mut commands,
+                         cur_pass_id,
+                         cur_pass_unsplittable,
+                         token,
+-                        stage_mask::COMPUTE | stage_mask::ALL_COMMANDS,
++                        use_stg,
+                         access_mask,
+                     );
+                 }
+@@ -10512,6 +10607,94 @@ mod occlusion_query_tests {
+             "fb_fetch_only keeps [1, 0, 0]"
+         );
+     }
++
++    #[test]
++    fn use_resource_sp_stages_cs_tex_barrier() {
++        // Upstream UniXNU/NativeMetal 06331be (squashed in e82098e), host plan test
++        // `cd88bs_use_resource_sp_stages_cs_tex_barrier_and_indirect_clean_only`,
++        // adapted: the indirect-clean-only part is A740-specific and not ported, and
++        // the cs_tex hints keep bit 5 (32u, untracked explicit scope per the gen8
++        // hazard model of patch 0107 / e82098e final tagging) where 06331be tagged
++        // 1|2 before bit 5 existed.
++        // Off-switch predicates: unset/empty/"0" keep both gains on (built-in ON).
++        assert!(!disable_useresource_sp_stages_from(None));
++        assert!(!disable_useresource_sp_stages_from(Some("")));
++        assert!(!disable_useresource_sp_stages_from(Some("0")));
++        assert!(disable_useresource_sp_stages_from(Some("1")));
++        assert!(!disable_cs_tex_membarrier_from(None));
++        assert!(!disable_cs_tex_membarrier_from(Some("")));
++        assert!(!disable_cs_tex_membarrier_from(Some("0")));
++        assert!(disable_cs_tex_membarrier_from(Some("1")));
++
++        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
++        let buf = reg_buf(&mut reg, 10, 4096);
++
++        let mut plan = CommandPlan::new(77, BackendKind::XnuAdreno, 0, 0);
++        // 1. Write buf via UseResource, then read buf via UseResource -> SP stages.
++        plan.use_resource(buf, ACCESS_READ | ACCESS_WRITE);
++        plan.use_resource(buf, ACCESS_READ);
++        // 2. Explicit compute texture-scope memory barrier -> [COMPUTE, COMPUTE, 1|2|32].
++        plan.explicit_barrier_scoped_ex(true, true, false, false, true);
++
++        let mut cache = CacheOwnershipTracker::default();
++        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++        let (cmds, _) = decode_batch(&frozen.batch_bytes);
++
++        let sp_stages = stage_mask::COMPUTE | stage_mask::VERTEX | stage_mask::FRAGMENT;
++        let has_use_sp_bar = cmds.iter().any(|c| {
++            c.opcode == CommandOpcode::Barrier as u16
++                && c.inline_args[0] as u32 == sp_stages
++                && c.inline_args[1] as u32 == sp_stages
++                && c.inline_args[2] == 4
++        });
++        assert!(has_use_sp_bar, "UseResource RAW must use SP stages without ALL_COMMANDS");
++
++        let has_cs_tex_mb = cmds.iter().any(|c| {
++            c.opcode == CommandOpcode::Barrier as u16
++                && c.inline_args[0] as u32 == stage_mask::COMPUTE
++                && c.inline_args[1] as u32 == stage_mask::COMPUTE
++                && c.inline_args[2] == (1 | 2 | 32)
++        });
++        assert!(
++            has_cs_tex_mb,
++            "cs_tex_scope ExplicitBarrier must emit [COMPUTE, COMPUTE, 1|2|32] (gen8 untracked)"
++        );
++
++        // Safety of the narrowing under the gen8 hazard model: non-shader producers /
++        // consumers record their true stages, so a Blit write before a UseResource
++        // read still barriers [BLIT, SP], and a UseResource write before a Blit fill
++        // still barriers [SP, BLIT]. The narrowing only changes the UseResource
++        // declaration's own recorded stages, never drops the barrier.
++        let mut plan = CommandPlan::new(78, BackendKind::XnuAdreno, 0, 0);
++        plan.blit_fill_buffer(buf, 0, 64, 0);
++        plan.use_resource(buf, ACCESS_READ);
++        let mut cache = CacheOwnershipTracker::default();
++        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++        let (cmds, _) = decode_batch(&frozen.batch_bytes);
++        assert!(
++            cmds.iter().any(|c| {
++                c.opcode == CommandOpcode::Barrier as u16
++                    && c.inline_args[0] as u32 == stage_mask::BLIT
++                    && c.inline_args[1] as u32 == sp_stages
++            }),
++            "Blit write -> UseResource read must barrier [BLIT, SP]"
++        );
++
++        let mut plan = CommandPlan::new(79, BackendKind::XnuAdreno, 0, 0);
++        plan.use_resource(buf, ACCESS_WRITE);
++        plan.blit_fill_buffer(buf, 0, 64, 0);
++        let mut cache = CacheOwnershipTracker::default();
++        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++        let (cmds, _) = decode_batch(&frozen.batch_bytes);
++        assert!(
++            cmds.iter().any(|c| {
++                c.opcode == CommandOpcode::Barrier as u16
++                    && c.inline_args[0] as u32 == sp_stages
++                    && c.inline_args[1] as u32 == stage_mask::BLIT
++            }),
++            "UseResource write -> Blit fill must barrier [SP, BLIT]"
++        );
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 91ec4ae..ef397e2 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -6965,7 +6965,14 @@ pub extern "C" fn nm_v2_batch_barrier(
+         };
+         let fb_fetch_only = flush_cache == 2;
+         let cs_buf_only = flush_cache == 3;
+-        p.explicit_barrier_scoped(flush_cache != 0, invalidate_cache != 0, fb_fetch_only, cs_buf_only);
++        let cs_tex_scope = flush_cache == 4;
++        p.explicit_barrier_scoped_ex(
++            flush_cache != 0,
++            invalidate_cache != 0,
++            fb_fetch_only,
++            cs_buf_only,
++            cs_tex_scope,
++        );
+         NM_V2_OK
+     })
+ }
+-- 
+2.43.0
+

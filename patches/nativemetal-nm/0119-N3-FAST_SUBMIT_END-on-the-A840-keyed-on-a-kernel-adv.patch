@@ -1,0 +1,705 @@
+From dbc8fe46ec050f4f8f0acdf8c599e028b60e2c8c Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 08:37:28 +0200
+Subject: [PATCH 6/6] N3: FAST_SUBMIT_END on the A840, keyed on a
+ kernel-advertised flag (nm-fast-submit-end=0), adapted from 8a563a8 (A7xx) to
+ A840
+
+The final-segment close of a submit drops the UCHE CACHE_CLEAN/WFI that the kernel's ring epilogue
+repeats, and keeps every dirty-domain CCU clean (CCU_CLEAN_COLOR/DEPTH, CCU_RESOLVE_CLEAN behind
+WMW+WFI) and the CP_MEM_WRITE / CP_REG_TO_MEM / LRZ drains. Events by symbolic name from the pinned
+Mesa tables. It is conditional on a new kernel ABI flag, NM_ABI_FLAG_KERNEL_FULL_EPILOGUE (bit 512 of
+AGXAbiParams.flags, mirrored to NmV2DeviceInfo.abi_flags and to the emitter as
+NM_PM4_EMIT_FLAG_KERNEL_FULL_EPILOGUE): the bit is clear on today's kernel, so the stream is
+byte-identical to before until the kernel lane advertises it. The kernel text (flag value, condition
+iceagx_full=1, the missing CCU clean before the epilogue's CCU invalidate) is in the n-4 KERNEL-GAPS
+section 'K-ready'; no kernel file was edited.
+
+Off-word nm-fast-submit-end=0 (NATIVE_METAL_DISABLE_FAST_SUBMIT_END=1), built in ON, field
+fast_submit_end in nmv2-gains. Source MIT (per-commit sha before the BSD-2-Clause-Patent switch).
+
+Host: flag clear and off-word give byte-identical streams (baseline harness, diff -q clean); flag
+set gives clean=0, CCU cleans kept, pure-compute tail 0 ops; A830 identical; earlier a8xx cases
+PASS; metal-plan 56 pass, ffi 47 pass, backend-xnu-adreno 24 pass, known failures unchanged. The
+.mm and the macOS-only ffi cfg block are not compiled here.
+---
+ cpp/pm4-a740/include/pm4_a740/ib_writer.hpp   |  29 ++-
+ cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h |   6 +
+ cpp/pm4-a740/src/emitter.cpp                  |   1 +
+ cpp/pm4-a740/src/ib_writer.cpp                | 149 +++++++++++++-
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   | 185 +++++++++++++++++-
+ .../NativeAdrenoMetalV2.mm                    |  15 +-
+ objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h   |   5 +
+ rust/backend-xnu-adreno/src/abi.rs            |   7 +
+ rust/native-metal-v2-ffi/src/lib.rs           |  31 ++-
+ 9 files changed, 418 insertions(+), 10 deletions(-)
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index f11a871..697bdfb 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -38,6 +38,14 @@ struct IbLimits {
+     /* iceland NMF3 (NM_A840_BORDER): gen8 TPL1 border-colour table (0 = no BASE registers). */
+     uint64_t border_table_va = 0ULL;
+     uint32_t border_table_bytes = 0u;
++    /* FAST_SUBMIT_END (adapted from 8a563a8 (A7xx) to A840): the kernel advertised
++     * NM_ABI_FLAG_KERNEL_FULL_EPILOGUE (AGXAbiParams.flags bit 512, mirrored to the emitter
++     * as NM_PM4_EMIT_FLAG_KERNEL_FULL_EPILOGUE), i.e. its ring epilogue performs the UCHE
++     * CACHE_CLEAN + CCU invalidate at every submit end. Only then may the final-segment
++     * close drop its UCHE CACHE_CLEAN/WFI (the dirty CCU/blit cleans stay: the kernel's
++     * UCHE clean does not write CCU lines back). False (every kernel today) keeps the
++     * full final close byte-identically. */
++    bool kernel_full_epilogue = false;
+ };
+ 
+ // Optional 64-byte POD compute shader reflection payload passed via
+@@ -394,7 +402,9 @@ private:
+     }
+ 
+     NmEmitStatus open_segment(bool is_continuation);
+-    NmEmitStatus close_current_segment(bool emit_post_barrier);
++    // is_final_segment: only finish() passes true (the submit's last segment); mid-batch
++    // splits keep the full post-barrier (no kernel epilogue runs between segments).
++    NmEmitStatus close_current_segment(bool emit_post_barrier, bool is_final_segment = false);
+     NmEmitStatus claim_ib1_words(uint32_t count);
+     void append_claimed_words(const uint32_t *words, uint32_t count);
+ #if NM_PM4_GEN8
+@@ -408,6 +418,18 @@ private:
+     // stage-blind emit_a840_fast_sync_barrier stream above byte-identical.
+     NmEmitStatus emit_a840_fastsync_barrier_ex(bool flush_writes, bool invalidate_reads, bool clean_ccu,
+                                                uint32_t src_stages, uint32_t dst_stages, uint32_t resource_hints);
++    // FAST_SUBMIT_END, adapted from 8a563a8 (A7xx) to A840 (upstream UniXNU/NativeMetal
++    // emit_a740_submit_end_sync, squashed in e82098e; MIT at the per-commit sha): the
++    // final-segment close when the kernel advertised NM_ABI_FLAG_KERNEL_FULL_EPILOGUE
++    // (limits_.kernel_full_epilogue) and the A840 per-domain path is active. Emits only
++    // the dirty CCU_CLEAN_COLOR/DEPTH + CCU_RESOLVE_CLEAN cleans (behind CP_WAIT_MEM_WRITES
++    // + CP_WAIT_FOR_IDLE) or the CP_MEM_WRITE/CP_REG_TO_MEM drain (CP_WAIT_MEM_WRITES) /
++    // LRZ flush drain (CP_WAIT_FOR_IDLE): zero CACHE_CLEAN / CACHE_INVALIDATE7 /
++    // CCU_INVALIDATE_* (the kernel epilogue owns those) and zero packets on a pure-compute
++    // submit. Events are by symbolic name (Mesa A7XX/A8XX tables). Taken only from the
++    // final-segment close; off-word NATIVE_METAL_DISABLE_FAST_SUBMIT_END=1 restores the
++    // full close byte-identically, as does a clear kernel bit.
++    NmEmitStatus emit_a840_submit_end_sync();
+ #endif
+     void reset_barrier_state() {
+         barrier_uche_flushed_ = false;
+@@ -433,6 +455,11 @@ private:
+     bool barrier_ccu_invalidated_ = false;
+     bool barrier_cche_invalidated_ = false;
+     bool barrier_wfi_done_ = false;
++    // FAST_SUBMIT_END segment drains (upstream 8a563a8 tracking, adapted to the gen8 model):
++    // a CP_REG_TO_MEM / CP_COND_WRITE5 since the last CP_WAIT_MEM_WRITES, and an
++    // LRZ_FLUSH_INVALIDATE / ZPASS_DONE since the last CP_WAIT_FOR_IDLE. Reset per segment.
++    bool seg_had_cp_reg_to_mem_ = false;
++    bool seg_had_lrz_flush_ = false;
+     uint32_t dirty_domains_ = NM_DIRTY_ALL;
+     uint32_t current_segment_ib2_dwords_ = 0;
+     uint32_t active_pass_id_ = 0;
+diff --git a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+index 0738bc7..d361c51 100644
+--- a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
++++ b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+@@ -19,6 +19,12 @@ extern "C" {
+ /* Opt-in flag to skip copying legacy output bo_refs/relocs/fences arrays in NmPm4SegmentedResult
+  * while preserving all internal emitter validation, BO tracking, and hazard/fusion checks. */
+ #define NM_PM4_EMIT_FLAG_NO_RELOC_TABLES (1u << 1)
++/* The kernel advertises (AGXAbiParams.flags NM_ABI_FLAG_KERNEL_FULL_EPILOGUE, 512) that its
++ * ring epilogue performs the UCHE CACHE_CLEAN + CCU invalidate at every submit end, so the
++ * final-segment close may drop its own UCHE CACHE_CLEAN/WFI and keep only the dirty
++ * CCU/blit cleans + drains (FAST_SUBMIT_END, adapted from 8a563a8 (A7xx) to A840). Clear on
++ * any kernel that does not advertise it: the full final close is emitted. */
++#define NM_PM4_EMIT_FLAG_KERNEL_FULL_EPILOGUE (1u << 2)
+ 
+ #define NM_PM4_LRZ_MAX_SLOTS 4u
+ #define NM_PM4_LRZ_TRACKER_FLAG_DISABLE_CROSS_PASS (1u << 0)
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index fddc65a..ed81275 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -8336,6 +8336,7 @@ NmEmitStatus emit_batch_cabi_impl(const uint8_t *batch_bytes, size_t batch_len,
+             if (config->chip_id != 0) limits.chip_id = config->chip_id;
+             limits.enable_gmem_ib2 = (config->flags & NM_PM4_EMIT_FLAG_GMEM_IB2) != 0u;
+             limits.skip_reloc_tables = (config->flags & NM_PM4_EMIT_FLAG_NO_RELOC_TABLES) != 0u;
++            limits.kernel_full_epilogue = (config->flags & NM_PM4_EMIT_FLAG_KERNEL_FULL_EPILOGUE) != 0u;
+             limits.lrz_scratch_va = config->lrz_scratch_va;
+             limits.lrz_scratch_bytes = config->lrz_scratch_bytes;
+             limits.lrz_tracker = config->lrz_tracker;
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index f3c106b..a8df38a 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -24,6 +24,17 @@ bool fast_sync_disabled() {
+     return sDisabled;
+ }
+ 
++// FAST_SUBMIT_END off-word (upstream 8a563a8, adapted to A840): with the kernel bit set,
++// NATIVE_METAL_DISABLE_FAST_SUBMIT_END=1 (boot word nm-fast-submit-end=0, bridged in the
++// .mm) restores the full final-segment close byte-identically.
++[[maybe_unused]] bool fast_submit_end_disabled() {
++    static const bool sDisabled = []() {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_FAST_SUBMIT_END");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    return sDisabled;
++}
++
+ bool log_fast_sync_enabled() {
+     static const bool sLog = []() {
+         const char *e = std::getenv("NATIVE_METAL_LOG_FAST_SYNC");
+@@ -230,6 +241,8 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
+     batch_.segments.push_back(seg);
+     segment_open_ = true;
+     hw_3d_init_emitted_ = false;
++    seg_had_cp_reg_to_mem_ = false;
++    seg_had_lrz_flush_ = false;
+     reset_barrier_state();
+     current_segment_ib2_dwords_ = 0;
+     seg_bo_index_.reset();
+@@ -299,7 +312,7 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
+     return NM_EMIT_OK;
+ }
+ 
+-NmEmitStatus IbWriter::close_current_segment(bool emit_post_barrier) {
++NmEmitStatus IbWriter::close_current_segment(bool emit_post_barrier, bool is_final_segment) {
+     if (!segment_open_ || batch_.segments.empty()) {
+         return NM_EMIT_OK;
+     }
+@@ -311,7 +324,23 @@ NmEmitStatus IbWriter::close_current_segment(bool emit_post_barrier) {
+         // otherwise discard uncleaned dirty 256-byte cache lines from A2D blits / compute!).
+         // iceland NMUP7 (0047): gen8 keeps f884d7e's end-of-segment clean without the invalidate
+         // (Mesa tu_EndCommandBuffer); upstream bd92010 went back to clean + invalidate for the A7XX.
+-        NmEmitStatus st = emit_a740_barrier(true, !nm::kPm4Gen8, true);
++        // FAST_SUBMIT_END, adapted from 8a563a8 (A7xx) to A840: on the final segment only, and
++        // only when the kernel advertised NM_ABI_FLAG_KERNEL_FULL_EPILOGUE (its ring epilogue
++        // performs the UCHE CACHE_CLEAN + CCU invalidate at submit end) and the A840 per-domain
++        // path is active, the close keeps just the dirty CCU/blit cleans + drains. Every other
++        // case (mid-batch split, A830, FastSync off, kernel bit clear, off-word) keeps the full
++        // close below byte-identically.
++        NmEmitStatus st;
++        (void)is_final_segment; // consumed only on the gen8 instance below
++#if NM_PM4_GEN8
++        if (is_final_segment && limits_.kernel_full_epilogue && a840_fastsync_active() &&
++            !fast_submit_end_disabled()) {
++            st = emit_a840_submit_end_sync();
++        } else
++#endif
++        {
++            st = emit_a740_barrier(true, !nm::kPm4Gen8, true);
++        }
+         if (st != NM_EMIT_OK) return st;
+     }
+     segment_open_ = false;
+@@ -685,6 +714,31 @@ NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
+     if (count > 0x3FFFu || (count > 0 && !payload)) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
++#if NM_PM4_GEN8
++    // FAST_SUBMIT_END segment tracking (upstream 8a563a8, adapted to A840; gen8 only, so the
++    // A7XX instance keeps its stream): a CP_WAIT_MEM_WRITES drains a pending CP_REG_TO_MEM,
++    // a CP_WAIT_FOR_IDLE drains an LRZ flush; outside barrier emission CP_REG_TO_MEM /
++    // CP_COND_WRITE5 and the LRZ_FLUSH_INVALIDATE / ZPASS_DONE events raise them. On gen8
++    // those packets already reset the barrier state / dirty ALL below, so this only records
++    // the drains the final-segment close may still owe.
++    if (opcode == CP_WAIT_MEM_WRITES) {
++        seg_had_cp_reg_to_mem_ = false;
++    } else if (opcode == CP_WAIT_FOR_IDLE) {
++        seg_had_lrz_flush_ = false;
++    }
++    if (!in_barrier_emit_) {
++        if (opcode == CP_REG_TO_MEM || opcode == CP_COND_WRITE5) {
++            seg_had_cp_reg_to_mem_ = true;
++        } else if (opcode == CP_EVENT_WRITE7 && count >= 1u && payload) {
++            const uint32_t ev =
++                (payload[0] & CP_EVENT_WRITE7_0_EVENT__MASK) >> CP_EVENT_WRITE7_0_EVENT__SHIFT;
++            if (ev == LRZ_FLUSH_INVALIDATE || ev == ZPASS_DONE) {
++                seg_had_lrz_flush_ = true;
++                barrier_wfi_done_ = false;
++            }
++        }
++    }
++#endif
+     if (!in_barrier_emit_) {
+ #if NM_PM4_GEN8
+         // Gen8 (patch 0025): f884d7e's packet classes. Every packet but these ends the coalescing of two
+@@ -1239,6 +1293,94 @@ NmEmitStatus IbWriter::emit_a840_fastsync_barrier_ex(bool flush_writes, bool inv
+     g_pm4_a840_fast_sync_barriers.fetch_add(1ULL, std::memory_order_relaxed);
+     return NM_EMIT_OK;
+ }
++
++// FAST_SUBMIT_END, adapted from 8a563a8 (A7xx) to A840 (upstream UniXNU/NativeMetal
++// emit_a740_submit_end_sync, squashed in e82098e; MIT at the per-commit sha). Pairs with the
++// kernel ring epilogue the NM_ABI_FLAG_KERNEL_FULL_EPILOGUE bit advertises (iceland
++// submit_ex `full`: CCU_INVALIDATE_DEPTH/COLOR on BR, BV CACHE_CLEAN fence, BR
++// CP_WAIT_TIMESTAMP, BR CACHE_CLEAN + IRQ fence): the epilogue's UCHE CACHE_CLEAN drains
++// UCHE in order and its CCU invalidates follow, so this close emits ZERO CACHE_CLEAN /
++// CACHE_INVALIDATE7 / CCU_INVALIDATE_* and zero packets on a pure-compute submit (only
++// NM_DIRTY_UCHE_WRITE outstanding). What it must still do, because the kernel's UCHE clean
++// does not write CCU lines back and its invalidates would discard them:
++//   1. clean every dirty CCU color/depth/blit domain (CCU_CLEAN_COLOR / CCU_CLEAN_DEPTH /
++//      CCU_RESOLVE_CLEAN, behind CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE);
++//   2. drain a pending CP_MEM_WRITE / CP_REG_TO_MEM (CP_WAIT_MEM_WRITES);
++//   3. drain a pending LRZ flush (CP_WAIT_FOR_IDLE) when no WFI already retired it.
++// Events are by symbolic name from the Mesa A7XX/A8XX tables
++// (cpp/pm4-a740/third_party/mesa-registers/generated), never A7xx literals. Reached only
++// from the final-segment close with limits_.kernel_full_epilogue set and the A840
++// per-domain path active (close_current_segment); the gen8 dirty model is
++// a840_pkt7_dirty_domains plus the seg_had_* drains tracked in emit_pkt7.
++NmEmitStatus IbWriter::emit_a840_submit_end_sync() {
++    const bool dirty_ccu_color = ((dirty_domains_ & NM_DIRTY_CCU_COLOR) != 0u) && !barrier_ccu_flushed_;
++    const bool dirty_ccu_depth = ((dirty_domains_ & NM_DIRTY_CCU_DEPTH) != 0u) && !barrier_ccu_flushed_;
++    const bool dirty_blit = ((dirty_domains_ & NM_DIRTY_BLIT_CACHE) != 0u) && !barrier_ccu_flushed_;
++    const bool need_ccu_clean = dirty_ccu_color || dirty_ccu_depth || dirty_blit;
++    const bool need_cp_wait = ((dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) != 0u) || seg_had_cp_reg_to_mem_;
++    const bool need_lrz_wfi = seg_had_lrz_flush_ && !barrier_wfi_done_;
++
++    if (!need_ccu_clean && !need_cp_wait && !need_lrz_wfi) {
++        return NM_EMIT_OK;
++    }
++    g_pm4_a840_fast_sync_barriers.fetch_add(1ULL, std::memory_order_relaxed);
++
++    struct ScopedBarrierEmit {
++        bool &flag;
++        explicit ScopedBarrierEmit(bool &f) : flag(f) { flag = true; }
++        ~ScopedBarrierEmit() { flag = false; }
++    } scoped_guard(in_barrier_emit_);
++
++    const auto emit_ev = [&](enum vgt_event_type ev) -> NmEmitStatus {
++        const auto ev0 = CP_EVENT_WRITE7_0(
++            .event = ev,
++            .write_src = EV_WRITE_USER_32B,
++            .write_dst = EV_DST_RAM,
++        );
++        const uint32_t w0 = static_cast<uint32_t>(ev0.value);
++        return emit_pkt7(CP_EVENT_WRITE7, &w0, 1);
++    };
++
++    if (need_ccu_clean) {
++        if (dirty_ccu_color) {
++            NmEmitStatus st = emit_ev(CCU_CLEAN_COLOR);
++            if (st != NM_EMIT_OK) return st;
++        }
++        if (dirty_ccu_depth) {
++            NmEmitStatus st = emit_ev(CCU_CLEAN_DEPTH);
++            if (st != NM_EMIT_OK) return st;
++        }
++        if (dirty_blit) {
++            NmEmitStatus st = emit_ev(CCU_RESOLVE_CLEAN);
++            if (st != NM_EMIT_OK) return st;
++        }
++        NmEmitStatus st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
++        if (st != NM_EMIT_OK) return st;
++        st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++        if (st != NM_EMIT_OK) return st;
++        dirty_domains_ &= ~(NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH | NM_DIRTY_BLIT_CACHE |
++                            NM_DIRTY_CP_MEM_WRITE);
++        seg_had_cp_reg_to_mem_ = false;
++        seg_had_lrz_flush_ = false;
++        barrier_ccu_flushed_ = true;
++        barrier_wfi_done_ = true;
++        return NM_EMIT_OK;
++    }
++
++    if (need_cp_wait) {
++        NmEmitStatus st = emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
++        if (st != NM_EMIT_OK) return st;
++        dirty_domains_ &= ~NM_DIRTY_CP_MEM_WRITE;
++        seg_had_cp_reg_to_mem_ = false;
++    }
++    if (need_lrz_wfi) {
++        NmEmitStatus st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++        if (st != NM_EMIT_OK) return st;
++        seg_had_lrz_flush_ = false;
++        barrier_wfi_done_ = true;
++    }
++    return NM_EMIT_OK;
++}
+ #endif
+ 
+ bool IbWriter::a840_fastsync_active() const {
+@@ -2522,7 +2664,8 @@ NmEmitStatus IbWriter::finish(SegmentedBatch &out) {
+         return NM_EMIT_ERR_UNSPLITTABLE_PASS;
+     }
+     if (segment_open_) {
+-        NmEmitStatus st = close_current_segment(true);
++        // The submit's final segment: the only close the kernel epilogue can pair with.
++        NmEmitStatus st = close_current_segment(true, true);
+         if (st != NM_EMIT_OK) return st;
+     }
+     out = std::move(batch_);
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index 42886f5..2c77b57 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -50,7 +50,7 @@
+ // nm_pm4_a8xx_get_a840_sysmem_first (passes, and scissored passes it left in GMEM in mode 1).
+ //
+ // usage: a8xx_perf_rules_test on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|fbd-all
+-//        |fbd-spm|first-off|first-2|vsc-on|vsc-off|lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off [batch-dir]
++//        |fbd-spm|first-off|first-2|vsc-on|vsc-off|lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off [batch-dir]
+ //   first-off the caller has set only NATIVE_METAL_A840_SYSMEM_FIRST=0; first-2 only NATIVE_METAL_A840_SYSMEM_FIRST=2
+ //   (off: the caller has also set NATIVE_METAL_A840_SYSMEM_FIRST=0)
+ //   batch-dir: the A840 UBWC cases' batches are also written there (<case>.batch), for pm4_batch_to_rd and cffdump
+@@ -97,6 +97,10 @@
+ //        adapted from 06331be (A7xx) to A840)
+ //   cleanonly-off only those cases run, with only NATIVE_METAL_DISABLE_CACHE_CLEAN_ONLY=1 set
+ //        (the pre-change full-flush stream, byte-identical)
++//   fastsub-on  only the FAST_SUBMIT_END final-close cases run, with no switch set (the trim is
++//        conditional on the kernel-full-epilogue emit flag, which the cases set per emit)
++//   fastsub-off only those cases run, with only NATIVE_METAL_DISABLE_FAST_SUBMIT_END=1 set
++//        (flagged emits keep the full final close, byte-identical to the unflagged stream)
+ // The switches are read once per process, so the states are separate runs.
+ //
+ // Framebuffer-fetch drain (iceland 0038; lenzhang/UniXNU-xiaomipad8pro Turnip patch 0007, MIT): in an A840 sysmem
+@@ -1303,6 +1307,163 @@ void test_cache_clean_only(bool on) {
+     }
+ }
+ 
++// FAST_SUBMIT_END final-segment close, adapted from 8a563a8 (A7xx) to A840 (upstream
++// UniXNU/NativeMetal emit_a740_submit_end_sync, squashed in e82098e; MIT at the per-commit
++// sha). The trim is conditional on the kernel advertising NM_ABI_FLAG_KERNEL_FULL_EPILOGUE
++// (AGXAbiParams.flags bit 512), mirrored here per emit as NM_PM4_EMIT_FLAG_KERNEL_FULL_EPILOGUE:
++// with it set (and the A840 per-domain path active) the final close emits only the dirty
++// CCU/blit cleans + drains and zero UCHE CACHE_CLEAN (the kernel epilogue owns it); with it
++// clear the stream is the pre-change full close. Compute shapes, counted after the last
++// CP_EXEC_CS (nothing but the final close follows a trailing dispatch): bind+dispatch leaves
++// the gen8 dirty model at NM_DIRTY_ALL, so every CCU/blit clean is owed and kept; after a
++// full barrier a bare dispatch leaves only UCHE outstanding (pure compute: zero packets).
++// fastsub-on (default): flagged A840 emits trim, unflagged keep the full close, the A830
++// keeps the full close even flagged. fastsub-off (NATIVE_METAL_DISABLE_FAST_SUBMIT_END=1):
++// flagged emits are byte-identical to unflagged ones.
++void test_fast_submit_end(bool on) {
++    constexpr uint32_t kA840 = 0x44050a31u;
++    const char *fs_env = std::getenv("NM_A840_FASTSYNC");
++    const bool fastsync_new = !(fs_env && fs_env[0] == '0');
++    const char *fd_env = std::getenv("NATIVE_METAL_DISABLE_FAST_SYNC");
++    const bool fastsync_disabled_env = fd_env && fd_env[0] != '\0' && fd_env[0] != '0';
++    const char *fe_env = std::getenv("NATIVE_METAL_DISABLE_FAST_SUBMIT_END");
++    const bool fast_submit_end_disabled_env = fe_env && fe_env[0] != '\0' && fe_env[0] != '0';
++    const bool trim = on && fastsync_new && !fastsync_disabled_env && !fast_submit_end_disabled_env;
++    struct Tail {
++        int ops = 0, cache_clean = 0, flush7 = 0, inv7 = 0, ccu_clean_color = 0, ccu_clean_depth = 0,
++            resolve_clean = 0, ccu_inv = 0, wmw = 0, wfi = 0;
++    };
++    const uint64_t kShaderVa = 0x000000011a000000ULL;
++    std::vector<NmResourceDescriptor> ress = {make_res(21, NM_RES_SHADER_BINARY, kShaderVa, 4096)};
++    NmCommandRecord bind{};
++    bind.opcode = NM_CMD_BIND_COMPUTE_PIPELINE;
++    bind.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
++    bind.resource_start = 0;
++    bind.resource_count = 1;
++    bind.inline_args[0] = kShaderVa;
++    bind.inline_args[1] = 2;
++    bind.inline_args[2] = 4;
++    bind.inline_args[3] = 0;
++    bind.inline_args[4] = 1;
++    NmCommandRecord disp{};
++    disp.opcode = NM_CMD_DISPATCH_COMPUTE;
++    disp.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
++    disp.inline_args[0] = 1ULL | (1ULL << 32);
++    disp.inline_args[1] = 1ULL;
++    disp.inline_args[2] = 8ULL | (8ULL << 32);
++    disp.inline_args[3] = 1ULL;
++    NmCommandRecord fullbar{};
++    fullbar.opcode = NM_CMD_BARRIER;
++    fullbar.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT | NM_CMD_FLAG_REQUIRES_CACHE_FLUSH |
++                    NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
++    const std::vector<NmRelocEntry> rels{{0, 0, 0, kShaderVa, 4, 0}};
++    auto emit_ep = [&](uint32_t chip, const std::vector<NmCommandRecord> &cmds, bool kernel_full,
++                       std::vector<uint32_t> &words) {
++        NmPm4EmitConfig cfg = live_cfg(chip);
++        if (kernel_full) cfg.flags |= NM_PM4_EMIT_FLAG_KERNEL_FULL_EPILOGUE;
++        NmPm4SegmentedResult r{};
++        const std::vector<uint8_t> batch = build_batch(cmds, ress, rels, {});
++        const NmEmitStatus st =
++            nm_pm4_a8xx_emit_batch_inprocess_borrowed(batch.data(), batch.size(), kAsGen, &cfg, &r);
++        CHECK(st == NM_EMIT_OK && r.words, "fast-submit-end: emit rc=%d [%s]", static_cast<int>(st),
++              nm_pm4_a8xx_last_error_detail());
++        if (r.words) words.assign(r.words, r.words + r.word_count);
++        nm_pm4_a8xx_release_borrowed();
++        return st;
++    };
++    auto tail_counts = [&](const std::vector<uint32_t> &words, Tail &out) {
++        const std::vector<Op> ops = decode_pkt7(words);
++        int last_exec = -1;
++        for (size_t i = 0; i < ops.size(); ++i) {
++            if (ops[i].opcode == CP_EXEC_CS) last_exec = static_cast<int>(i);
++        }
++        CHECK(last_exec >= 0, "fast-submit-end: want a dispatch in the stream");
++        if (last_exec < 0) return;
++        for (size_t j = static_cast<size_t>(last_exec) + 1u; j < ops.size(); ++j) {
++            ++out.ops;
++            if (ops[j].opcode == CP_WAIT_MEM_WRITES) ++out.wmw;
++            if (ops[j].opcode == CP_WAIT_FOR_IDLE) ++out.wfi;
++            if (ops[j].opcode != CP_EVENT_WRITE7) continue;
++            if (ops[j].event == CACHE_CLEAN) ++out.cache_clean;
++            if (ops[j].event == CACHE_FLUSH7) ++out.flush7;
++            if (ops[j].event == CACHE_INVALIDATE7) ++out.inv7;
++            if (ops[j].event == CCU_CLEAN_COLOR) ++out.ccu_clean_color;
++            if (ops[j].event == CCU_CLEAN_DEPTH) ++out.ccu_clean_depth;
++            if (ops[j].event == CCU_RESOLVE_CLEAN) ++out.resolve_clean;
++            if (ops[j].event == CCU_INVALIDATE_COLOR || ops[j].event == CCU_INVALIDATE_DEPTH) ++out.ccu_inv;
++        }
++    };
++    // A. bind+dispatch: dirty CCU/blit/UCHE at the final close.
++    {
++        std::vector<uint32_t> clear_words, set_words;
++        emit_ep(kA840, {bind, disp}, false, clear_words);
++        emit_ep(kA840, {bind, disp}, true, set_words);
++        Tail tclear{}, tset{};
++        tail_counts(clear_words, tclear);
++        tail_counts(set_words, tset);
++        CHECK(tclear.flush7 == 0 && tclear.ccu_clean_color >= 1 && tclear.cache_clean >= 1,
++              "dirty close A840 unflagged: want CCU cleans + UCHE CACHE_CLEAN (ccu_c=%d clean=%d flush7=%d)",
++              tclear.ccu_clean_color, tclear.cache_clean, tclear.flush7);
++        if (trim) {
++            CHECK(tset.cache_clean == 0 && tset.flush7 == 0 && tset.inv7 == 0 && tset.ccu_inv == 0,
++                  "dirty close A840 flagged: want no UCHE clean/invalidate at the final close "
++                  "(clean=%d flush7=%d inv7=%d ccu_inv=%d)",
++                  tset.cache_clean, tset.flush7, tset.inv7, tset.ccu_inv);
++            CHECK(tset.ccu_clean_color >= 1 && tset.ccu_clean_depth >= 1 && tset.resolve_clean >= 1 &&
++                      tset.wmw >= 1 && tset.wfi >= 1,
++                  "dirty close A840 flagged: want every dirty CCU/blit clean kept behind WMW+WFI "
++                  "(ccu_c=%d ccu_d=%d resolve=%d wmw=%d wfi=%d)",
++                  tset.ccu_clean_color, tset.ccu_clean_depth, tset.resolve_clean, tset.wmw, tset.wfi);
++        } else {
++            CHECK(set_words == clear_words,
++                  "dirty close A840 flagged but trim inert: want byte-identical stream (words %u vs %u)",
++                  static_cast<unsigned>(set_words.size()), static_cast<unsigned>(clear_words.size()));
++        }
++        std::printf("%-34s clear[clean=%d ccu_c=%d] set[clean=%d ccu_c=%d ccu_d=%d res=%d wmw=%d wfi=%d]\n",
++                    "A840 bind+dispatch close", tclear.cache_clean, tclear.ccu_clean_color, tset.cache_clean,
++                    tset.ccu_clean_color, tset.ccu_clean_depth, tset.resolve_clean, tset.wmw, tset.wfi);
++    }
++    // B. bind+dispatch+full barrier+dispatch: pure compute, only UCHE outstanding at the close.
++    {
++        std::vector<uint32_t> clear_words, set_words;
++        emit_ep(kA840, {bind, disp, fullbar, disp}, false, clear_words);
++        emit_ep(kA840, {bind, disp, fullbar, disp}, true, set_words);
++        Tail tclear{}, tset{};
++        tail_counts(clear_words, tclear);
++        tail_counts(set_words, tset);
++        CHECK(tclear.cache_clean >= 1,
++              "pure-compute close A840 unflagged: want UCHE CACHE_CLEAN at the final close (clean=%d)",
++              tclear.cache_clean);
++        if (trim) {
++            CHECK(tset.ops == 0,
++                  "pure-compute close A840 flagged: want zero packets after the dispatch (ops=%d)", tset.ops);
++            CHECK(set_words.size() < clear_words.size() &&
++                      std::equal(set_words.begin(), set_words.end(), clear_words.begin()),
++                  "pure-compute close A840 flagged: want the flagged stream a strict prefix of the "
++                  "unflagged one (words %u vs %u)",
++                  static_cast<unsigned>(set_words.size()), static_cast<unsigned>(clear_words.size()));
++        } else {
++            CHECK(set_words == clear_words,
++                  "pure-compute close A840 flagged but trim inert: want byte-identical stream (words %u vs %u)",
++                  static_cast<unsigned>(set_words.size()), static_cast<unsigned>(clear_words.size()));
++        }
++        std::printf("%-34s clear[clean=%d ops=%d] set[ops=%d words=%u/%u]\n", "A840 pure-compute close",
++                    tclear.cache_clean, tclear.ops, tset.ops, static_cast<unsigned>(set_words.size()),
++                    static_cast<unsigned>(clear_words.size()));
++    }
++    // C. The A830 keeps the full close even flagged (the trim gates on the A840 per-domain path).
++    {
++        std::vector<uint32_t> clear_words, set_words;
++        emit_ep(NM_ADRENO830_CHIP_ID, {bind, disp}, false, clear_words);
++        emit_ep(NM_ADRENO830_CHIP_ID, {bind, disp}, true, set_words);
++        CHECK(set_words == clear_words,
++              "A830 flagged: want byte-identical stream in both modes (words %u vs %u)",
++              static_cast<unsigned>(set_words.size()), static_cast<unsigned>(clear_words.size()));
++        std::printf("%-34s words=%u identical=%d\n", "A830 bind+dispatch close",
++                    static_cast<unsigned>(set_words.size()), set_words == clear_words ? 1 : 0);
++    }
++}
++
+ // Register writes of an IB1 stream, in order: type-4 packets and CP_CONTEXT_REG_BUNCH pairs.
+ std::vector<std::pair<uint32_t, uint32_t>> reg_writes(const std::vector<uint32_t> &words) {
+     std::vector<std::pair<uint32_t, uint32_t>> regs;
+@@ -3155,14 +3316,14 @@ int main(int argc, char **argv) {
+                                          "ubwc-mip-on", "ubwc-mip-off", "prof-on", "prof-off", "gmemlrz-on",
+                                          "gmemlrz-off", "fewdraw-on", "fewdraw-off", "compvsc-on", "compvsc-off", "learn-on", "learn-off",
+                                          "hazard-on", "hazard-off", "scoped-on", "scoped-off",
+-                                         "cleanonly-on", "cleanonly-off"};
++                                         "cleanonly-on", "cleanonly-off", "fastsub-on", "fastsub-off"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+         std::fprintf(stderr,
+                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+                      "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
+-                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off [batch-dir]\n",
++                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off [batch-dir]\n",
+                      argv[0]);
+         return 2;
+     }
+@@ -3418,6 +3579,24 @@ int main(int argc, char **argv) {
+                                    "stream in every case");
+         return 0;
+     }
++    // Fast submit-end: fastsub-on/fastsub-off run only the final-close cases (the caller sets
++    // NATIVE_METAL_DISABLE_FAST_SUBMIT_END=1 for fastsub-off; the switch is read once per
++    // process, the kernel-full-epilogue flag is per emit).
++    const bool fastsub_on = std::strcmp(argv[1], "fastsub-on") == 0;
++    const bool fastsub_off = std::strcmp(argv[1], "fastsub-off") == 0;
++    if (fastsub_on || fastsub_off) {
++        test_fast_submit_end(fastsub_on);
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: fast submit-end %s: %s\n", argv[1],
++                    fastsub_on ? "kernel-flagged A840 final close drops the UCHE CACHE_CLEAN, keeps "
++                                 "dirty CCU/blit cleans; pure compute emits no close packets; A830 full"
++                               : "NATIVE_METAL_DISABLE_FAST_SUBMIT_END=1: flagged emits byte-identical "
++                                 "to unflagged, full final close kept");
++        return 0;
++    }
+     const bool comp_off = std::strcmp(argv[1], "comp-off") == 0;
+     const bool lrz_off = std::strcmp(argv[1], "lrz-off") == 0;
+     const bool clear_off = std::strcmp(argv[1], "clear-off") == 0;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 06e62c3..45d55da 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2987,6 +2987,16 @@ __attribute__((constructor)) static void nm_v2_cache_clean_only_bridge(void) {
+     if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_CACHE_CLEAN_ONLY", "nm-cache-clean-only=0"))
+         setenv("NATIVE_METAL_DISABLE_CACHE_CLEAN_ONLY", "1", 0);
+ }
++// Fast submit-end trim, adapted from 8a563a8 (A7xx) to A840 (upstream UniXNU/NativeMetal
++// 8a563a8, squashed in e82098e; MIT, see the SPDX header at the top of this file): built in
++// and on (the PM4 emitter trims its final-segment close only when the kernel advertised
++// NM_ABI_FLAG_KERNEL_FULL_EPILOGUE); nm-fast-submit-end=0 on the boot line turns it off for
++// every process by translating to NATIVE_METAL_DISABLE_FAST_SUBMIT_END=1 at dylib load,
++// same bridge shape.
++__attribute__((constructor)) static void nm_v2_fast_submit_end_bridge(void) {
++    if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_FAST_SUBMIT_END", "nm-fast-submit-end=0"))
++        setenv("NATIVE_METAL_DISABLE_FAST_SUBMIT_END", "1", 0);
++}
+ // FPSPROG-2 (12 Dec 2026): device spellings for the two emitter switches of this lane, same bridge
+ // shape as above (the gesture lines fit the short boot words, not the exec_env spellings):
+ // nm-compositor-vsc=0 -> NM_A840_COMPOSITOR_VSC=0 (compositor VSC exception off, DESKFPS#2;
+@@ -7745,7 +7755,7 @@ nmv2_ios_root_unlocked:
+                                 return (e && e[0] == '1') ? 0u : 1u;
+                             };
+                             os_log(nm_v2_os_log(),
+-                                   "nmv2-gains elided_empty=%llu empty_elide=%u destroy_queue=%u hazard_fastsync=%u syncres_noinv=%u gpu_class=%u id_mock=%u seed_cache=%u useresrc_sp=%u cstex_membarrier=%u scoped_fence=%u cache_clean_only=%u",
++                                   "nmv2-gains elided_empty=%llu empty_elide=%u destroy_queue=%u hazard_fastsync=%u syncres_noinv=%u gpu_class=%u id_mock=%u seed_cache=%u useresrc_sp=%u cstex_membarrier=%u scoped_fence=%u cache_clean_only=%u fast_submit_end=%u",
+                                    (unsigned long long)gsnap.elided_empty,
+                                    nmxOn("NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE"),
+                                    nmxOn("NATIVE_METAL_DISABLE_DESTROY_QUEUE"),
+@@ -7757,7 +7767,8 @@ nmv2_ios_root_unlocked:
+                                    nmxOn("NATIVE_METAL_DISABLE_USERESOURCE_SP_STAGES"),
+                                    nmxOn("NATIVE_METAL_DISABLE_CS_TEX_MEMBARRIER"),
+                                    nmxOn("NATIVE_METAL_DISABLE_SCOPED_FENCE_SYNC"),
+-                                   nmxOn("NATIVE_METAL_DISABLE_CACHE_CLEAN_ONLY"));
++                                   nmxOn("NATIVE_METAL_DISABLE_CACHE_CLEAN_ONLY"),
++                                   nmxOn("NATIVE_METAL_DISABLE_FAST_SUBMIT_END"));
+                         }
+                     }
+                 }
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index e6ea529..7f026f5 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -34,6 +34,11 @@ typedef struct NmV2DeviceInfo {
+     uint64_t va_size;
+     uint64_t max_bo_bytes;
+     uint64_t address_space_generation;
++    /* Append-only: kernel AGXAbiParams.flags (backend-xnu-adreno abi.rs params_flags).
++     * Bit 512 (NM_ABI_FLAG_KERNEL_FULL_EPILOGUE) = the kernel ring epilogue performs the
++     * UCHE CACHE_CLEAN + CCU invalidate at every submit end (FAST_SUBMIT_END trim). */
++    uint32_t abi_flags;
++    uint32_t reserved_abi_flags;
+ } NmV2DeviceInfo;
+ 
+ typedef struct NmV2ResourceInfo {
+diff --git a/rust/backend-xnu-adreno/src/abi.rs b/rust/backend-xnu-adreno/src/abi.rs
+index 3e0c459..ce51e64 100644
+--- a/rust/backend-xnu-adreno/src/abi.rs
++++ b/rust/backend-xnu-adreno/src/abi.rs
+@@ -64,6 +64,13 @@ pub mod params_flags {
+     /// and returns `Ok` iff kernel pmap verified every page is `owner_uncached` (WC/non-cacheable), else
+     /// `kIOReturnUnsupported` (`0xe00002c7`) without mapping.
+     pub const IMPORT_UNCACHED_PROBE: u32 = 256;
++    /// Kernel ring epilogue performs the UCHE `CACHE_CLEAN` and the CCU invalidates at every
++    /// submit end (iceland `iceagx_full=1` full form, `submit_ex`; the plain form has no such
++    /// epilogue), so the PM4 emitter may trim its final-segment close to the dirty CCU/blit
++    /// cleans plus the CP_MEM_WRITE / CP_REG_TO_MEM / LRZ drains (FAST_SUBMIT_END, adapted
++    /// from upstream 8a563a8 (A7xx) to A840). Bit 9 (512) is the first free bit after
++    /// `IMPORT_UNCACHED_PROBE`; a kernel that does not set it keeps NM's full final close.
++    pub const NM_ABI_FLAG_KERNEL_FULL_EPILOGUE: u32 = 512;
+ }
+ 
+ pub mod manifest_flags {
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 1baab51..af44152 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -104,6 +104,11 @@ type ActiveTransport = backend_xnu_adreno::transport::MockXnuTransport;
+ const NM_PM4_EMIT_FLAG_GMEM_IB2: u32 = 1 << 0;
+ #[allow(dead_code)]
+ const NM_PM4_EMIT_FLAG_NO_RELOC_TABLES: u32 = 1 << 1;
++/// FAST_SUBMIT_END (adapted from 8a563a8 (A7xx) to A840): set when the kernel advertised
++/// `NM_ABI_FLAG_KERNEL_FULL_EPILOGUE` (AGXAbiParams.flags bit 512); the PM4 emitter then
++/// trims the final-segment close (`NM_PM4_EMIT_FLAG_KERNEL_FULL_EPILOGUE` in pm4_a740_cabi.h).
++#[allow(dead_code)]
++const NM_PM4_EMIT_FLAG_KERNEL_FULL_EPILOGUE: u32 = 1 << 2;
+ 
+ #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+ const NM_PM4_LRZ_MAX_SLOTS: usize = 4;
+@@ -488,6 +493,11 @@ pub struct NmV2DeviceInfo {
+     pub va_size: u64,
+     pub max_bo_bytes: u64,
+     pub address_space_generation: u64,
++    /// Append-only: kernel `AGXAbiParams.flags` (backend-xnu-adreno `abi.rs` `params_flags`).
++    /// Bit 512 (`NM_ABI_FLAG_KERNEL_FULL_EPILOGUE`) = the kernel ring epilogue performs the
++    /// UCHE CACHE_CLEAN + CCU invalidate at every submit end (FAST_SUBMIT_END trim).
++    pub abi_flags: u32,
++    pub reserved_abi_flags: u32,
+ }
+ 
+ #[repr(C)]
+@@ -1484,6 +1494,8 @@ pub extern "C" fn nm_v2_device_get_info(
+                 va_size: di.va_size,
+                 max_bo_bytes: params.max_bo_bytes,
+                 address_space_generation: g.backend.address_space_generation(),
++                abi_flags: params.flags,
++                reserved_abi_flags: 0,
+             };
+         }
+         NM_V2_OK
+@@ -9296,6 +9308,18 @@ fn batch_commit_impl(
+             } else {
+                 core::ptr::null_mut()
+             };
++            // FAST_SUBMIT_END (adapted from 8a563a8 (A7xx) to A840): mirror the kernel's
++            // NM_ABI_FLAG_KERNEL_FULL_EPILOGUE advertisement (AGXAbiParams.flags bit 512)
++            // into the emit config; clear on any kernel that does not advertise it.
++            let kernel_full_epilogue = d
++                .inner
++                .lock()
++                .map(|g| {
++                    (g.backend.params().flags
++                        & backend_xnu_adreno::abi::params_flags::NM_ABI_FLAG_KERNEL_FULL_EPILOGUE)
++                        != 0
++                })
++                .unwrap_or(false);
+             let cfg = NmPm4EmitConfig {
+                 max_dwords_per_ib: DESKTOP_MAX_DWORDS_PER_IB,
+                 max_bo_refs_per_ib: DESKTOP_MAX_BO_REFS_PER_IB,
+@@ -9303,7 +9327,12 @@ fn batch_commit_impl(
+                 max_segments: DESKTOP_MAX_SEGMENTS,
+                 chip_id: d.chip_id,
+                 flags: (if enable_ib2 { NM_PM4_EMIT_FLAG_GMEM_IB2 } else { 0 })
+-                    | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES,
++                    | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES
++                    | (if kernel_full_epilogue {
++                        NM_PM4_EMIT_FLAG_KERNEL_FULL_EPILOGUE
++                    } else {
++                        0
++                    }),
+                 lrz_scratch_va,
+                 lrz_scratch_bytes,
+                 reserved_lrz: 0,
+-- 
+2.43.0
+
