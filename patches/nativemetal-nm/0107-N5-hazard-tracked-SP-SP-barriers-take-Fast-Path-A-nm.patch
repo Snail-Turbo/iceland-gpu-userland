@@ -1,0 +1,456 @@
+From ad1eaa16aa872ab40272eb2fd1ff9fba260e9911 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 01:59:30 +0200
+Subject: [PATCH 3/5] N5: hazard-tracked SP->SP barriers take Fast Path A
+ (nm-hazard-fastsync=0 off-word)
+
+Source: UniXNU/NativeMetal PR #73 / zus12873 0c9f0bf (BSD-2-Clause-Patent / MIT at commit).
+Bit-5 untracked tag + ccu_ok_for_sp predicate. gen8 body had no Fast Path A, so it is
+added there (off-word gates it outright); UBWC stays conservative; A740-only
+allow_a740_ubwc_uche and 972bed4 src broadening excluded.
+---
+ cpp/pm4-a740/include/pm4_a740/ib_writer.hpp   |   3 +
+ cpp/pm4-a740/src/ib_writer.cpp                |  87 +++++++++++-
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   | 126 ++++++++++++++++--
+ .../NativeAdrenoMetalV2.mm                    |   7 +
+ rust/metal-plan/src/batch_builder.rs          |  45 ++++++-
+ 5 files changed, 254 insertions(+), 14 deletions(-)
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index 6d61fab..be78f7f 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -297,6 +297,9 @@ public:
+     // blit cache and UCHE bits of NmDirtyDomain only.
+ 
+     // Emit A740 barrier sequence (CP_EVENT_WRITE7 + CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE).
++    // resource_hints (emit_a740_barrier_ex): bit 0 texture/image/heap, bit 1 UBWC, bit 2
++    // standalone-buffer-only, bit 3 heap/aliased buffer, bit 5 (32u) untracked explicit
++    // barrier (upstream 0c9f0bf; hazard-tracked barriers leave it clear).
+     NmEmitStatus emit_a740_barrier(bool flush_writes, bool invalidate_reads, bool clean_ccu);
+     NmEmitStatus emit_a740_barrier_ex(bool flush_writes, bool invalidate_reads, bool clean_ccu,
+                                       uint32_t src_stages, uint32_t dst_stages, uint32_t resource_hints);
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index 45ad51b..daecb0d 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -964,6 +964,69 @@ NmEmitStatus IbWriter::emit_a840_fastsync_barrier_ex(bool flush_writes, bool inv
+     const bool src_has_non_ccu = (src_stages == 0u) || ((src_stages & ~kCcuStages) != 0u);
+     const bool dst_has_non_ccu = (dst_stages == 0u) || ((dst_stages & ~kCcuStages) != 0u);
+ 
++    // Fast Path A (upstream 0c9f0bf, gen8): hazard-tracked SP->SP barriers take WFI +
++    // CP_CCHE_INVALIDATE only, even while an unrelated RT has NM_DIRTY_CCU_* set; the RT's
++    // own later barrier still cleans it (dirty domains are preserved here). Bit 5 (32u) of
++    // resource_hints marks untracked explicit barriers, which never take this path with
++    // dirty CCU. UBWC (bit 1) stays off the fast path on gen8. The whole path is new on
++    // gen8, so the off-switch gates it outright (byte-restore of the pre-N5 stream).
++    static const bool sDisableHazardSpFastSync = []() {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_HAZARD_SP_FAST_SYNC");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    static const bool sDisableCsTexUche = []() {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_CS_TEX_UCHE");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    const bool is_explicit_untracked = (resource_hints & 32u) != 0u;
++    const bool dirty_ccu_or_blit =
++        (dirty_domains_ & (NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH | NM_DIRTY_BLIT_CACHE)) != 0u;
++    const bool dirty_non_buf = dirty_ccu_or_blit || ((dirty_domains_ & NM_DIRTY_IMAGE_WRITE) != 0u);
++    // Gen8 delta from upstream's predicate: its NM_DIRTY_CP_MEM_WRITE term is not ported
++    // here. The gen8 dirty model (a840_pkt7_dirty_domains + emit_pkt7 above) sets
++    // NM_DIRTY_ALL for draw/load-state setup packets, so the bit reads set after ordinary
++    // draws (measured dirty=0x3f at a post-draw barrier) and would disable the path
++    // unconditionally; the A7XX model keeps the term verbatim (below). A CP_MEM producer
++    // records a non-SP hazard source, so it never reaches this SP->SP path anyway.
++    const bool ccu_ok_for_sp =
++        !dirty_ccu_or_blit ||
++        (!sDisableHazardSpFastSync && !is_explicit_untracked);
++    const bool sp_buffer_stages =
++        src_stages == NM_STAGE_COMPUTE &&
++        dst_stages != 0u &&
++        ((dst_stages & ~(NM_STAGE_COMPUTE | NM_STAGE_VERTEX | NM_STAGE_FRAGMENT)) == 0u);
++    const bool cs_to_cs_buf =
++        !sDisableHazardSpFastSync &&
++        sp_buffer_stages &&
++        ((resource_hints & 2u) == 0u) &&
++        ((((resource_hints & 1u) == 0u) &&
++          (((resource_hints & 4u) != 0u) ||
++           (((resource_hints & 8u) != 0u) && ccu_ok_for_sp && !dirty_non_buf))) ||
++         (!sDisableCsTexUche && ccu_ok_for_sp && ((resource_hints & (1u | 8u)) != 0u)));
++    if (cs_to_cs_buf) {
++        if (barrier_wfi_done_ && barrier_cche_invalidated_) {
++            g_pm4_a840_fast_sync_barriers.fetch_add(1ULL, std::memory_order_relaxed);
++            return NM_EMIT_OK;
++        }
++        struct ScopedBarrierEmit {
++            bool &flag;
++            explicit ScopedBarrierEmit(bool &f) : flag(f) { flag = true; }
++            ~ScopedBarrierEmit() { flag = false; }
++        } scoped_guard(in_barrier_emit_);
++        if (!barrier_wfi_done_) {
++            NmEmitStatus st = emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++            if (st != NM_EMIT_OK) return st;
++            barrier_wfi_done_ = true;
++        }
++        if (!barrier_cche_invalidated_) {
++            NmEmitStatus st = emit_pkt7(CP_CCHE_INVALIDATE, nullptr, 0);
++            if (st != NM_EMIT_OK) return st;
++            barrier_cche_invalidated_ = true;
++        }
++        g_pm4_a840_fast_sync_barriers.fetch_add(1ULL, std::memory_order_relaxed);
++        return NM_EMIT_OK;
++    }
++
+     // Fast Path B: same-domain CCU -> CCU across consecutive sysmem passes sharing the CCU
+     // partition — WFI only (zero CCU_CLEAN, zero CCU_INVALIDATE, zero UCHE).
+     if (fast_ccu && src_stages != 0u && dst_stages != 0u && !src_has_non_ccu && !dst_has_non_ccu &&
+@@ -988,6 +1051,7 @@ NmEmitStatus IbWriter::emit_a840_fastsync_barrier_ex(bool flush_writes, bool inv
+     const bool has_dirty_ccu_depth = (dirty_domains_ & NM_DIRTY_CCU_DEPTH) != 0u;
+     const bool has_dirty_blit = (dirty_domains_ & NM_DIRTY_BLIT_CACHE) != 0u;
+     const bool stages_exclude_ccu =
++        !is_explicit_untracked &&
+         (src_stages != 0u && dst_stages != 0u) &&
+         ((src_stages & (NM_STAGE_COLOR_OUTPUT | NM_STAGE_DEPTH_STENCIL | NM_STAGE_BLIT)) == 0u) &&
+         ((dst_stages & (NM_STAGE_COLOR_OUTPUT | NM_STAGE_DEPTH_STENCIL | NM_STAGE_BLIT)) == 0u);
+@@ -997,16 +1061,19 @@ NmEmitStatus IbWriter::emit_a840_fastsync_barrier_ex(bool flush_writes, bool inv
+     const bool want_ccu_clean_color =
+         eff_clean_ccu && has_dirty_ccu_color && !barrier_ccu_flushed_ &&
+         (!fast_ccu ||
++         is_explicit_untracked ||
+          (dst_has_non_ccu &&
+           (src_stages == 0u || (src_stages & (NM_STAGE_COLOR_OUTPUT | NM_STAGE_BLIT)) != 0u)));
+     const bool want_ccu_clean_depth =
+         eff_clean_ccu && has_dirty_ccu_depth && !barrier_ccu_flushed_ &&
+         (!fast_ccu ||
++         is_explicit_untracked ||
+          (dst_has_non_ccu &&
+           (src_stages == 0u || (src_stages & (NM_STAGE_DEPTH_STENCIL | NM_STAGE_BLIT)) != 0u)));
+     const bool want_ccu_clean_blit =
+         eff_clean_ccu && has_dirty_blit && !barrier_ccu_flushed_ &&
+         (!fast_ccu ||
++         is_explicit_untracked ||
+          (dst_has_non_ccu &&
+           (src_stages == 0u || (src_stages & NM_STAGE_BLIT) != 0u)));
+     const bool want_ccu_clean = want_ccu_clean_color || want_ccu_clean_depth || want_ccu_clean_blit;
+@@ -1381,6 +1448,10 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
+         const char *e = getenv("NATIVE_METAL_DISABLE_CS_TEX_UCHE");
+         return e && e[0] != '\0' && e[0] != '0';
+     }();
++    static const bool sDisableHazardSpFastSync = []() {
++        const char *e = getenv("NATIVE_METAL_DISABLE_HAZARD_SP_FAST_SYNC");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
+     const bool sp_buffer_stages =
+         src_stages == NM_STAGE_COMPUTE &&
+         dst_stages != 0u &&
+@@ -1388,14 +1459,22 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
+     const bool dirty_ccu_or_blit =
+         (dirty_domains_ & (NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH | NM_DIRTY_BLIT_CACHE)) != 0u;
+     const bool dirty_non_buf = dirty_ccu_or_blit || ((dirty_domains_ & NM_DIRTY_IMAGE_WRITE) != 0u);
++    // Upstream 0c9f0bf: bit 5 (32u) marks untracked explicit barriers (conservative dirty-CCU
++    // check); hazard-tracked SP->SP barriers proven CCU/Blit-free take Fast Path A even with
++    // an unrelated dirty RT, preserving its NM_DIRTY_CCU_* for its own later barrier.
++    const bool is_explicit_untracked = (resource_hints & 32u) != 0u;
++    const bool ccu_ok_for_sp =
++        !dirty_ccu_or_blit ||
++        (!sDisableHazardSpFastSync && !is_explicit_untracked &&
++         (dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) == 0u);
+     const bool cs_to_cs_buf =
+         fast_sync &&
+         sp_buffer_stages &&
+         ((resource_hints & 2u) == 0u) &&
+         ((((resource_hints & 1u) == 0u) &&
+           (((resource_hints & 4u) != 0u) ||
+-           (((resource_hints & 8u) != 0u) && !dirty_non_buf))) ||
+-         (!sDisableCsTexUche && !dirty_ccu_or_blit && ((resource_hints & (1u | 8u)) != 0u)));
++           (((resource_hints & 8u) != 0u) && ccu_ok_for_sp && !dirty_non_buf))) ||
++         (!sDisableCsTexUche && ccu_ok_for_sp && ((resource_hints & (1u | 8u)) != 0u)));
+     if (cs_to_cs_buf) {
+         g_fs_cs_buf_only.fetch_add(1u, std::memory_order_relaxed);
+         g_fs_wfi_saved.fetch_add(1u, std::memory_order_relaxed);
+@@ -1422,8 +1501,10 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
+     }
+ 
+     // Refine clean_ccu using actual dirty cache domains (Mesa tu_cache_state model):
+-    // Compute-only workloads never touch CCU color/depth/blit caches.
++    // Compute-only workloads never touch CCU color/depth/blit caches. Untracked explicit
++    // barriers (bit 5) that fell out of Fast Path A with dirty CCU clean it here instead.
+     const bool stages_exclude_ccu =
++        !is_explicit_untracked &&
+         (src_stages != 0u && dst_stages != 0u) &&
+         ((src_stages & (NM_STAGE_COLOR_OUTPUT | NM_STAGE_DEPTH_STENCIL | NM_STAGE_BLIT)) == 0u) &&
+         ((dst_stages & (NM_STAGE_COLOR_OUTPUT | NM_STAGE_DEPTH_STENCIL | NM_STAGE_BLIT)) == 0u);
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index 859d03f..c86c6b9 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -86,6 +86,9 @@
+ //   learn-on only the FPSPROG-2 phase-1 cost-model cases run, with only NM_A840_AUTOTUNE_LEARN=1 set
+ //   learn-off only those cases run, with no NM_A840_AUTOTUNE_LEARN in the environment (default off:
+ //        every case keeps its pre-learn stream, few-draw/fb-guard demotes unchanged)
++//   hazard-on only the N5 hazard SP->SP Fast Path A cases run, with no switch set (default on)
++//   hazard-off only those cases run, with only NATIVE_METAL_DISABLE_HAZARD_SP_FAST_SYNC=1 set
++//        (the pre-N5 stream for the hazard case; untracked/UBWC unchanged)
+ // The switches are read once per process, so the states are separate runs.
+ //
+ // Framebuffer-fetch drain (iceland 0038; lenzhang/UniXNU-xiaomipad8pro Turnip patch 0007, MIT): in an A840 sysmem
+@@ -311,7 +314,9 @@ struct ScissorRect {
+     uint32_t x, y, w, h;
+ };
+ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const ScissorRect *sc = nullptr,
+-                                bool internal_barrier = false) {
++                                bool internal_barrier = false, uint32_t internal_src = 0u,
++                                uint32_t internal_dst = 0u, uint32_t internal_hints = 0u,
++                                bool internal_after_first = false) {
+     Pipe p = blend_pipe();
+     if (k.depth) { // opaque: a blending draw that writes depth turns LRZ write off for the pass
+         p.pl.blend_enable = 0;
+@@ -485,6 +490,17 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
+         c.payload_bytes = sizeof(dss);
+         cmds.push_back(c);
+     }
++    auto push_internal_barrier = [&]() {
++        NmCommandRecord c{};
++        c.opcode = NM_CMD_BARRIER;
++        c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS | NM_CMD_FLAG_REQUIRES_CACHE_FLUSH |
++                  NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
++        c.pass_id = 1;
++        c.inline_args[0] = internal_src;
++        c.inline_args[1] = internal_dst;
++        c.inline_args[2] = internal_hints;
++        cmds.push_back(c);
++    };
+     for (uint32_t d = 0; d < k.draws; ++d) {
+         if (d == 1u && dss2_off) {
+             NmCommandRecord c{};
+@@ -503,17 +519,13 @@ std::vector<uint8_t> make_batch(const Pass &k, bool scissor = true, const Scisso
+         c.inline_args[1] = 0ULL | (4ULL << 32);
+         c.inline_args[2] = 1ULL;
+         cmds.push_back(c);
++        if (internal_barrier && internal_after_first && d == 0u) push_internal_barrier();
+     }
+-    if (internal_barrier) {
++    if (internal_barrier && !internal_after_first) {
+         // Item 2 test shape: a stage-less barrier inside the pass, after the draws. It cleans
+         // every dirty domain, so at END_PASS the dirty model reads zero and the pass-end
+         // barrier is provably redundant (with the refinement on).
+-        NmCommandRecord c{};
+-        c.opcode = NM_CMD_BARRIER;
+-        c.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS | NM_CMD_FLAG_REQUIRES_CACHE_FLUSH |
+-                  NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+-        c.pass_id = 1;
+-        cmds.push_back(c);
++        push_internal_barrier();
+     }
+     {
+         NmCommandRecord c{};
+@@ -868,6 +880,82 @@ void test_fast_sync(bool on) {
+     }
+ }
+ 
++// N5 (upstream 0c9f0bf, gen8): hazard-tracked SP->SP barriers take Fast Path A (WFI +
++// CP_CCHE_INVALIDATE only) even while an unrelated RT has NM_DIRTY_CCU_* set, preserving
++// the dirty CCU for the RT's own later barrier. Shape: a 2-draw sysmem pass (draw 1 dirties
++// CCU/UCHE) with the barrier under test between the draws; only the packets between the two
++// draw packets are counted, so pass-begin/pass-end barriers cancel out.
++// hazard-on (default): hints=1 hazard barrier -> Fast Path A slice; hints=1|32 untracked
++// -> full clean slice (CCU_CLEAN_COLOR + CACHE_CLEAN); hints=1|2 UBWC -> no fast path
++// (gen8 conservative, no allow_a740_ubwc_uche). hazard-off
++// (NATIVE_METAL_DISABLE_HAZARD_SP_FAST_SYNC=1): the hazard case keeps the full slice;
++// untracked/UBWC unchanged. With NM_A840_FASTSYNC=0 the refinement (and Fast Path A) is
++// off in both modes, as before N5.
++void test_hazard_sp_fast_sync(bool on) {
++    constexpr uint32_t kA840 = 0x44050a31u;
++    const char *fs_env = std::getenv("NM_A840_FASTSYNC");
++    const bool fastsync_new = !(fs_env && fs_env[0] == '0');
++    const bool fast = on && fastsync_new;
++    struct Slice {
++        int cche = 0, cache_clean = 0, inv7 = 0, ccu_clean_color = 0;
++    };
++    auto slice_counts = [&](const std::vector<uint8_t> &batch, Slice &out) {
++        std::vector<uint32_t> words;
++        const NmEmitStatus st = emit(kA840, true, batch, &words);
++        CHECK(st == NM_EMIT_OK && !words.empty(), "hazard slice: emit rc=%d [%s]", static_cast<int>(st),
++              nm_pm4_a8xx_last_error_detail());
++        const std::vector<Op> ops = decode_pkt7(words);
++        size_t d0 = ops.size(), d1 = ops.size();
++        for (size_t i = 0; i < ops.size(); ++i) {
++            if (ops[i].opcode != CP_DRAW_INDX_OFFSET && ops[i].opcode != CP_DRAW_AUTO &&
++                ops[i].opcode != CP_DRAW_INDIRECT_MULTI) continue;
++            if (d0 == ops.size()) d0 = i;
++            else { d1 = i; break; }
++        }
++        CHECK(d1 != ops.size(), "hazard slice: want two draw packets in the stream");
++        if (d1 == ops.size()) return;
++        for (size_t j = d0 + 1u; j < d1; ++j) {
++            if (ops[j].opcode == static_cast<uint32_t>(CP_CCHE_INVALIDATE)) ++out.cche;
++            if (ops[j].opcode != CP_EVENT_WRITE7) continue;
++            if (ops[j].event == CACHE_CLEAN) ++out.cache_clean;
++            if (ops[j].event == CACHE_INVALIDATE7) ++out.inv7;
++            if (ops[j].event == CCU_CLEAN_COLOR) ++out.ccu_clean_color;
++        }
++    };
++    const Pass p{NM_RENDER_MODE_SYSMEM, 256, 256, 2, NM_LOAD_ACTION_LOAD};
++    struct Case {
++        const char *name;
++        uint32_t hints;
++        int kind; // 0 = Fast Path A, 1 = full (hazard stages, no CCU clean due to stages_exclude), 2 = untracked full (CCU clean forced)
++    };
++    const Case cases[] = {
++        {"hazard SP->SP hints=1", 1u, fast ? 0 : 1},
++        {"untracked SP->SP hints=1|32", 1u | 32u, 2},
++        {"hazard UBWC hints=1|2", 1u | 2u, 1},
++    };
++    for (const auto &k : cases) {
++        const std::vector<uint8_t> batch = make_batch(p, true, nullptr, true, NM_STAGE_COMPUTE,
++                                                      NM_STAGE_COMPUTE, k.hints, true);
++        Slice s{};
++        slice_counts(batch, s);
++        if (k.kind == 0) {
++            CHECK(s.cche == 1 && s.cache_clean == 0 && s.inv7 == 0 && s.ccu_clean_color == 0,
++                  "%s: want Fast Path A slice only (cche=%d cache_clean=%d inv7=%d ccu_clean_color=%d)",
++                  k.name, s.cche, s.cache_clean, s.inv7, s.ccu_clean_color);
++        } else if (k.kind == 1) {
++            CHECK(s.cche == 0 && s.cache_clean >= 1,
++                  "%s: want no fast path, full UCHE clean (cche=%d cache_clean=%d inv7=%d ccu_clean_color=%d)",
++                  k.name, s.cche, s.cache_clean, s.inv7, s.ccu_clean_color);
++        } else {
++            CHECK(s.cche == 0 && s.cache_clean >= 1 && s.ccu_clean_color >= 1,
++                  "%s: want full clean incl. CCU (cche=%d cache_clean=%d inv7=%d ccu_clean_color=%d)",
++                  k.name, s.cche, s.cache_clean, s.inv7, s.ccu_clean_color);
++        }
++        std::printf("%-28s cche=%d cache_clean=%d inv7=%d ccu_clean_color=%d\n", k.name, s.cche,
++                    s.cache_clean, s.inv7, s.ccu_clean_color);
++    }
++}
++
+ // Register writes of an IB1 stream, in order: type-4 packets and CP_CONTEXT_REG_BUNCH pairs.
+ std::vector<std::pair<uint32_t, uint32_t>> reg_writes(const std::vector<uint32_t> &words) {
+     std::vector<std::pair<uint32_t, uint32_t>> regs;
+@@ -2718,14 +2806,15 @@ int main(int argc, char **argv) {
+                                          "first-off", "first-2",    "vsc-on",    "vsc-off", "narrow-on", "narrow-off",
+                                          "lrzdir-on", "lrzdir-off", "perfctr-on", "perfctr-off", "dsres-on", "dsres-off",
+                                          "ubwc-mip-on", "ubwc-mip-off", "prof-on", "prof-off", "gmemlrz-on",
+-                                         "gmemlrz-off", "fewdraw-on", "fewdraw-off", "compvsc-on", "compvsc-off", "learn-on", "learn-off"};
++                                         "gmemlrz-off", "fewdraw-on", "fewdraw-off", "compvsc-on", "compvsc-off", "learn-on", "learn-off",
++                                         "hazard-on", "hazard-off"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+         std::fprintf(stderr,
+                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+                      "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
+-                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off [batch-dir]\n",
++                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off [batch-dir]\n",
+                      argv[0]);
+         return 2;
+     }
+@@ -2928,6 +3017,23 @@ int main(int argc, char **argv) {
+                                : "NATIVE_METAL_DISABLE_A840_FEWDRAW_DEMOTE=1: every case keeps GMEM");
+         return 0;
+     }
++    // N5: hazard-on/hazard-off run only the hazard SP->SP Fast Path A cases (the caller sets
++    // NATIVE_METAL_DISABLE_HAZARD_SP_FAST_SYNC=1 for hazard-off; read once per process).
++    const bool hazard_on = std::strcmp(argv[1], "hazard-on") == 0;
++    const bool hazard_off = std::strcmp(argv[1], "hazard-off") == 0;
++    if (hazard_on || hazard_off) {
++        test_hazard_sp_fast_sync(hazard_on);
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: hazard SP->SP fast sync %s: %s\n", argv[1],
++                    hazard_on ? "hazard-tracked COMPUTE->COMPUTE (hints=1) takes Fast Path A with dirty "
++                                "CCU; untracked (hints=1|32) cleans CCU; UBWC (hints=1|2) never fast"
++                              : "NATIVE_METAL_DISABLE_HAZARD_SP_FAST_SYNC=1: hazard case keeps the "
++                                "pre-N5 full stream; untracked/UBWC unchanged");
++        return 0;
++    }
+     const bool comp_off = std::strcmp(argv[1], "comp-off") == 0;
+     const bool lrz_off = std::strcmp(argv[1], "lrz-off") == 0;
+     const bool clear_off = std::strcmp(argv[1], "clear-off") == 0;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index bfbc2c9..9e94bf3 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2920,6 +2920,13 @@ __attribute__((constructor)) static void nm_v2_destroy_queue_bridge(void) {
+     if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_DESTROY_QUEUE", "nm-destroy-queue=0"))
+         setenv("NATIVE_METAL_DISABLE_DESTROY_QUEUE", "1", 0);
+ }
++// Hazard-tracked SP->SP FastSync (upstream 0c9f0bf): built in and on in the C++ PM4 layer;
++// nm-hazard-fastsync=0 on the boot line turns it off for every process by translating to
++// NATIVE_METAL_DISABLE_HAZARD_SP_FAST_SYNC=1 at dylib load, same bridge shape as above.
++__attribute__((constructor)) static void nm_v2_hazard_fastsync_bridge(void) {
++    if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_HAZARD_SP_FAST_SYNC", "nm-hazard-fastsync=0"))
++        setenv("NATIVE_METAL_DISABLE_HAZARD_SP_FAST_SYNC", "1", 0);
++}
+ // FPSPROG-2 (12 Dec 2026): device spellings for the two emitter switches of this lane, same bridge
+ // shape as above (the gesture lines fit the short boot words, not the exec_env spellings):
+ // nm-compositor-vsc=0 -> NM_A840_COMPOSITOR_VSC=0 (compositor VSC exception off, DESKFPS#2;
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 798272a..8a119b7 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -6880,8 +6880,15 @@ impl CommandPlan {
+                             0,
+                             0,
+                         ]
+-                    } else {
++                    } else if fb_fetch_only {
+                         [u64::from(fb_fetch_only), 0, 0, 0, 0]
++                    } else {
++                        // Untracked explicit memoryBarrierWithScope/Resources (no
++                        // HazardTracker proof for the specific resource): tag bit 5
++                        // (32u) so the PM4 layer cleans dirty CCU conservatively
++                        // instead of leaving NM_DIRTY_CCU_* deadlocked (upstream
++                        // 0c9f0bf). Hazard-tracked barriers keep bit 5 clear.
++                        [0, 0, 32u64, 0, 0]
+                     };
+                     commands.push(NmCommandRecord {
+                         opcode: CommandOpcode::Barrier as u16,
+@@ -10308,6 +10315,42 @@ mod occlusion_query_tests {
+             "BLIT -> COLOR_OUTPUT barrier with invalidate must fire for Accumulate"
+         );
+     }
++
++    #[test]
++    fn explicit_barrier_untracked_tag_bit5() {
++        // N5 (upstream 0c9f0bf): untracked explicit barriers carry resource_hints bit 5
++        // (32u) so PM4 cleans dirty CCU conservatively; cs_buf_only keeps hints=4 and
++        // fb_fetch_only keeps [1,0,0] (both bit-5 clear, hazard semantics unchanged).
++        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
++        let _buf = reg_buf(&mut reg, 1, 64);
++        let mut plan = CommandPlan::new(30, BackendKind::XnuAdreno, 0, 0);
++        plan.explicit_barrier_scoped(true, true, false, false);
++        plan.explicit_barrier_scoped(true, true, false, true);
++        plan.explicit_barrier_scoped(true, true, true, false);
++        let mut cache = CacheOwnershipTracker::default();
++        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++        let (cmds, _) = decode_batch(&frozen.batch_bytes);
++        let barriers: Vec<&NmCommandRecord> = cmds
++            .iter()
++            .filter(|c| c.opcode == CommandOpcode::Barrier as u16)
++            .collect();
++        assert!(
++            barriers
++                .iter()
++                .any(|c| c.inline_args[0] == 0 && c.inline_args[1] == 0 && c.inline_args[2] == 32),
++            "untracked explicit barrier must emit [0, 0, 32]"
++        );
++        assert!(
++            barriers.iter().any(|c| c.inline_args[2] == 4),
++            "cs_buf_only keeps hints=4 (bit 5 clear)"
++        );
++        assert!(
++            barriers
++                .iter()
++                .any(|c| c.inline_args[0] == 1 && c.inline_args[2] == 0),
++            "fb_fetch_only keeps [1, 0, 0]"
++        );
++    }
+ }
+ 
+ #[cfg(test)]
+-- 
+2.43.0
+
