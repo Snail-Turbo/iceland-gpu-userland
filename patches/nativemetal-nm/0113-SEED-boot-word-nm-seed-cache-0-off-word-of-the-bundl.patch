@@ -1,0 +1,52 @@
+From c6fa6b1f9fde3e751882fe2cf6a69431e7e24df0 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 05:14:01 +0200
+Subject: [PATCH] SEED: boot word nm-seed-cache=0 (off word of the bundle seed
+ shader cache, shape of caihong ff3f7ef) + seed_cache field in nmv2-gains
+
+---
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 87fde5d..f3457fd 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2944,6 +2944,16 @@ __attribute__((constructor)) static void nm_v2_gpu_class_bridge(void) {
+     if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_GPU_CLASS", "nm-gpu-class=0"))
+         setenv("NATIVE_METAL_DISABLE_GPU_CLASS", "1", 0);
+ }
++// SEED (13 Dec 2026, owner "do as caihong"): the read-only A840 system-shader seed in
++// NMAdrenoMetal.bundle/Contents/Resources/air-cache (shape: caihong ff3f7ef, BSD-2-Clause-Patent;
++// our entries are keyed with the build tag of patch 0032, so a seed only hits the binary that
++// compiled it). The reader and NATIVE_METAL_DISABLE_SEED_CACHE=1 already exist; nm-seed-cache=0
++// on the boot line turns the seed off for every process by translating to that env var at dylib
++// load, same bridge shape as above. The writable disk cache (nm-disk-cache=0) is separate.
++__attribute__((constructor)) static void nm_v2_seed_cache_bridge(void) {
++    if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_SEED_CACHE", "nm-seed-cache=0"))
++        setenv("NATIVE_METAL_DISABLE_SEED_CACHE", "1", 0);
++}
+ // FPSPROG-2 (12 Dec 2026): device spellings for the two emitter switches of this lane, same bridge
+ // shape as above (the gesture lines fit the short boot words, not the exec_env spellings):
+ // nm-compositor-vsc=0 -> NM_A840_COMPOSITOR_VSC=0 (compositor VSC exception off, DESKFPS#2;
+@@ -7702,14 +7712,15 @@ nmv2_ios_root_unlocked:
+                                 return (e && e[0] == '1') ? 0u : 1u;
+                             };
+                             os_log(nm_v2_os_log(),
+-                                   "nmv2-gains elided_empty=%llu empty_elide=%u destroy_queue=%u hazard_fastsync=%u syncres_noinv=%u gpu_class=%u id_mock=%u",
++                                   "nmv2-gains elided_empty=%llu empty_elide=%u destroy_queue=%u hazard_fastsync=%u syncres_noinv=%u gpu_class=%u id_mock=%u seed_cache=%u",
+                                    (unsigned long long)gsnap.elided_empty,
+                                    nmxOn("NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE"),
+                                    nmxOn("NATIVE_METAL_DISABLE_DESTROY_QUEUE"),
+                                    nmxOn("NATIVE_METAL_DISABLE_HAZARD_SP_FAST_SYNC"),
+                                    nmxOn("NATIVE_METAL_DISABLE_SYNC_RES_NO_INV"),
+                                    nmxOn("NATIVE_METAL_DISABLE_GPU_CLASS"),
+-                                   nm_v2_id_mock_on() ? 1u : 0u);
++                                   nm_v2_id_mock_on() ? 1u : 0u,
++                                   nmxOn("NATIVE_METAL_DISABLE_SEED_CACHE"));
+                         }
+                     }
+                 }
+-- 
+2.43.0
+
