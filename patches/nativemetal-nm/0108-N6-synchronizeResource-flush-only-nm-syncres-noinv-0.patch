@@ -1,0 +1,49 @@
+From 3521546b96893c46e98c3d2779046cb74943f1e4 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 02:06:36 +0200
+Subject: [PATCH 4/5] N6: synchronizeResource flush-only (nm-syncres-noinv=0
+ off-word)
+
+Source: UniXNU/NativeMetal PR #73 / zus12873 8a563a8 objc half (BSD-2-Clause-Patent / MIT at commit).
+Barrier flush=1 inv=0 for GPU->CPU sync. Stage-scoped MTLFence not taken (producer chain absent).
+---
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 9e94bf3..52b0d58 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2927,6 +2927,14 @@ __attribute__((constructor)) static void nm_v2_hazard_fastsync_bridge(void) {
+     if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_HAZARD_SP_FAST_SYNC", "nm-hazard-fastsync=0"))
+         setenv("NATIVE_METAL_DISABLE_HAZARD_SP_FAST_SYNC", "1", 0);
+ }
++// synchronizeResource flush-only (upstream b4b92e9): built in and on in
++// NMV2BlitCommandEncoder synchronizeResource:; nm-syncres-noinv=0 on the boot line turns
++// it off for every process by translating to
++// NATIVE_METAL_DISABLE_SYNC_RES_NO_INV=1 at dylib load, same bridge shape as above.
++__attribute__((constructor)) static void nm_v2_syncres_noinv_bridge(void) {
++    if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_SYNC_RES_NO_INV", "nm-syncres-noinv=0"))
++        setenv("NATIVE_METAL_DISABLE_SYNC_RES_NO_INV", "1", 0);
++}
+ // FPSPROG-2 (12 Dec 2026): device spellings for the two emitter switches of this lane, same bridge
+ // shape as above (the gesture lines fit the short boot words, not the exec_env spellings):
+ // nm-compositor-vsc=0 -> NM_A840_COMPOSITOR_VSC=0 (compositor VSC exception off, DESKFPS#2;
+@@ -24587,7 +24595,13 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
+                 }
+             }
+         }
+-        const int32_t rc = nm_v2_batch_barrier(_cmdBuf->_batch, 1u, 1u);
++        static const bool sDisableSyncResNoInv = []() {
++            const char *e = getenv("NATIVE_METAL_DISABLE_SYNC_RES_NO_INV");
++            return e && e[0] != '\0' && e[0] != '0';
++        }();
++        // GPU -> CPU synchronization only needs dirty GPU writes cleaned to DRAM (flush=1, inv=0);
++        // avoid wiping 2 MiB L2 UCHE unless NATIVE_METAL_DISABLE_SYNC_RES_NO_INV=1 is set.
++        const int32_t rc = nm_v2_batch_barrier(_cmdBuf->_batch, 1u, sDisableSyncResNoInv ? 1u : 0u);
+         if (rc != NM_V2_OK) {
+             NMV2_LOCK(_cmdBuf) {
+                 if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(rc, @"synchronizeResource barrier failed");
+-- 
+2.43.0
+
