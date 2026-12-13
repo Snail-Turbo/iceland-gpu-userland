@@ -1,0 +1,337 @@
+From 714896d2634c1c64977496d65b6e6d5aa87da5e3 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 01:29:13 +0200
+Subject: [PATCH 1/5] N1: elide empty command-buffer submits (nm-empty-elide=0
+ off-word)
+
+Source: UniXNU/NativeMetal PR #73 b4b92e9 / zus12873 8a563a8 Phase-1 elision block
+(BSD-2-Clause-Patent / MIT at commit; notice in LICENSE-BASIS.md). Chip-neutral;
+A740 submit-end parts excluded. Counter elided_empty exported in telemetry.
+---
+ .../NativeAdrenoMetalV2.mm                    |   8 +
+ objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h   |   3 +
+ rust/metal-plan/src/batch_builder.rs          |  11 ++
+ rust/native-metal-v2-ffi/src/lib.rs           | 187 ++++++++++++++++++
+ 4 files changed, 209 insertions(+)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index f6285dd..503fdcb 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2905,6 +2905,13 @@ __attribute__((constructor)) static void nm_v2_fewdraw_demote_bridge(void) {
+     if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_A840_FEWDRAW_DEMOTE", "nm-fewdraw-demote=0"))
+         setenv("NATIVE_METAL_DISABLE_A840_FEWDRAW_DEMOTE", "1", 0);
+ }
++// Empty-batch submit elision (upstream b4b92e9 Phase-1 fast path): built in and on in the Rust
++// FFI layer; nm-empty-elide=0 on the boot line turns it off for every process by translating to
++// NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE=1 at dylib load, same bridge shape as above.
++__attribute__((constructor)) static void nm_v2_empty_elide_bridge(void) {
++    if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE", "nm-empty-elide=0"))
++        setenv("NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE", "1", 0);
++}
+ // FPSPROG-2 (12 Dec 2026): device spellings for the two emitter switches of this lane, same bridge
+ // shape as above (the gesture lines fit the short boot words, not the exec_env spellings):
+ // nm-compositor-vsc=0 -> NM_A840_COMPOSITOR_VSC=0 (compositor VSC exception off, DESKFPS#2;
+@@ -32368,6 +32375,7 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
+         @"inflight_batches": @(snap.inflight_batches),
+         @"status_page_poll_hits": @(snap.status_page_poll_hits),
+         @"status_page_wait_hits": @(snap.status_page_wait_hits),
++        @"elided_empty": @(snap.elided_empty),
+         @"direct_import_count": @(st->_diagDirectIoSurfaceImports.load(std::memory_order_relaxed)),
+         @"shadow_import_attempt_count": @(st->_diagShadowImportAttempts.load(std::memory_order_relaxed)),
+         @"shadow_import_fail_count": @(st->_diagShadowImportFails.load(std::memory_order_relaxed)),
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index e99f4de..b7b85d7 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -88,6 +88,9 @@ typedef struct NmV2TelemetrySnapshot {
+     /* NMNATIVE (append-only): RO status-page fast-path hits from the backend. */
+     uint64_t status_page_poll_hits;
+     uint64_t status_page_wait_hits;
++    /* Empty-batch elision (append-only): empty CB commits that reused
++       last_submitted_fence without a SUBMIT ioctl. */
++    uint64_t elided_empty;
+ } NmV2TelemetrySnapshot;
+ 
+ int32_t nm_v2_device_create(uint32_t accelerator_port, NmV2Device **out_dev);
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index b82b0a4..844c20b 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -685,6 +685,17 @@ impl CommandPlan {
+         }
+     }
+ 
++    /// True when the plan carries no work at all: no ops, no explicit leases, and no open
++    /// pass. `PresentDrawable`/`SignalEvent` record ops (and usually a lease), so a
++    /// present-only or signal-only command buffer is never empty (upstream b4b92e9).
++    #[inline]
++    pub fn is_empty(&self) -> bool {
++        self.ops.is_empty()
++            && self.explicit_leases.is_empty()
++            && self.active_pass_id == 0
++            && self.active_pass_desc.is_none()
++    }
++
+     /// Rule 3: Explicit `useResource` / `useHeap` residency declaration.
+     pub fn use_resource(&mut self, token: NmResourceToken, access_mask: u32) {
+         self.explicit_leases.add(token, access_mask);
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index ed3eb89..807606c 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -560,6 +560,9 @@ pub struct NmV2TelemetrySnapshot {
+     // the kernel does not offer the status page (Query STATUS_PAGE flag clear).
+     pub status_page_poll_hits: u64,
+     pub status_page_wait_hits: u64,
++    // Empty-batch elision (upstream b4b92e9 Phase-1 fast path): empty CB commits that
++    // reused `last_submitted_fence` without issuing a SUBMIT ioctl.
++    pub elided_empty: u64,
+ }
+ 
+ #[derive(Debug, Default, Clone, Copy)]
+@@ -621,6 +624,9 @@ struct DeviceInner {
+     next_view_seq: u64,
+     last_submitted_fence: u64,
+     last_completed_fence: u64,
++    /// Empty-batch elision takes (Phase-1 fast path in `batch_commit_impl`): empty commits
++    /// that reused `last_submitted_fence` instead of issuing a SUBMIT ioctl.
++    elided_empty: u64,
+     start_time: std::time::Instant,
+     telemetry: DeviceTelemetry,
+     /// Maps aliased view token id -> owning root BO token (for cache maintenance & non-BO retire).
+@@ -1172,6 +1178,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+             next_view_seq: 1,
+             last_submitted_fence: 0,
+             last_completed_fence: 0,
++            elided_empty: 0,
+             start_time: std::time::Instant::now(),
+             telemetry: DeviceTelemetry::default(),
+             view_to_root: metal_plan::FxHashMap::default(),
+@@ -1506,6 +1513,7 @@ pub extern "C" fn nm_v2_device_get_telemetry(
+                 inflight_batches: g.lifecycle.inflight_count() as u32,
+                 status_page_poll_hits: g.backend.status_page_poll_hits,
+                 status_page_wait_hits: g.backend.status_page_wait_hits,
++                elided_empty: g.elided_empty,
+             };
+         }
+         NM_V2_OK
+@@ -8279,6 +8287,37 @@ pub extern "C" fn nm_v2_batch_commit_with_seeds(
+     })
+ }
+ 
++/// Pure env-value predicate for the empty-batch elision off-switch (upstream b4b92e9):
++/// unset / empty / "0" leave elision on; any other value disables it.
++fn empty_batch_elide_disabled_from(value: Option<&str>) -> bool {
++    matches!(value, Some(v) if !v.is_empty() && v != "0")
++}
++
++/// Empty-batch elision off-switch: `NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE` (any value
++/// except unset/empty/"0"; the ObjC boot word `nm-empty-elide=0` sets it to "1" at dylib
++/// load). Cached in a OnceLock like the other DISABLE_ switches in `batch_commit_impl`;
++/// unit tests read the env live instead, because a OnceLock cached by an earlier commit
++/// in the same test process would make an env-mutating test order-dependent.
++fn empty_batch_elide_disabled() -> bool {
++    #[cfg(test)]
++    return empty_batch_elide_disabled_from(
++        std::env::var("NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE")
++            .ok()
++            .as_deref(),
++    );
++    #[cfg(not(test))]
++    {
++        static EMPTY_BATCH_ELIDE_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        *EMPTY_BATCH_ELIDE_DISABLED.get_or_init(|| {
++            empty_batch_elide_disabled_from(
++                std::env::var("NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE")
++                    .ok()
++                    .as_deref(),
++            )
++        })
++    }
++}
++
+ fn batch_commit_impl(
+     dev: *mut NmV2Device,
+     batch: *mut NmV2CommandBatch,
+@@ -8328,6 +8367,30 @@ fn batch_commit_impl(
+             };
+             d.drain_pending_cpu_writes(&mut g);
+             g.last_error.clear();
++            // Empty-batch submit elision (upstream b4b92e9 Phase-1 fast path, adapted):
++            // a batch with zero ops and zero leases (`CommandPlan::is_empty` also requires
++            // no open pass; PresentDrawable/SignalEvent record ops, so neither counts as
++            // empty) has no GPU work. When a real fence was already issued and the device
++            // is healthy, reuse `last_submitted_fence` without a SUBMIT ioctl: FIFO
++            // completion order is preserved (waiting on that fence still waits for every
++            // earlier submit and nothing later). Healthy = `poll_status()` Ok, which on
++            // our backend is the kernel status-page check (0-trap fast path while the
++            // page epochs are unchanged, GET_STATUS otherwise); a fault or a dead tunnel
++            // returns Err and we fail safe to the normal path below.
++            if !empty_batch_elide_disabled()
++                && taken_plan.is_empty()
++                && import_seeds.is_empty()
++                && g.last_submitted_fence > 0
++                && g.backend.poll_status().is_ok()
++            {
++                let reused_fence = g.last_submitted_fence;
++                g.elided_empty = g.elided_empty.saturating_add(1);
++                g.checkin_plan(taken_plan);
++                unsafe {
++                    *out_fence_value = reused_fence;
++                }
++                return NM_V2_OK;
++            }
+             let as_gen = g.backend.address_space_generation();
+             let prepared_vecs = g.checkout_prepared_vecs();
+             let prepared_res = {
+@@ -13492,10 +13555,13 @@ mod tests {
+ 
+         // Verify P0 pre-submit inflight validation: filling all 256 inflight slots rejects the
+         // 257th commit BEFORE issuing any untracked kernel fence (out_fence stays 0!).
++        // Each fill batch carries a barrier op so it is non-empty (empty batches elide the
++        // submit and take no inflight slot; upstream b4b92e9 made the same test change).
+         let mut last_ok_fence = 0u64;
+         for _ in 0..DESKTOP_MAX_INFLIGHT_BATCHES {
+             let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
+             assert_eq!(nm_v2_batch_create(dev, &mut b), NM_V2_OK);
++            assert_eq!(nm_v2_batch_barrier(b, 1, 1), NM_V2_OK);
+             let mut f = 0u64;
+             assert_eq!(nm_v2_batch_commit(dev, b, &mut f), NM_V2_OK);
+             assert!(f > last_ok_fence);
+@@ -13505,6 +13571,7 @@ mod tests {
+         {
+             let mut overflow_b: *mut NmV2CommandBatch = core::ptr::null_mut();
+             assert_eq!(nm_v2_batch_create(dev, &mut overflow_b), NM_V2_OK);
++            assert_eq!(nm_v2_batch_barrier(overflow_b, 1, 1), NM_V2_OK);
+             let mut overflow_f = 0u64;
+             assert_eq!(nm_v2_batch_commit(dev, overflow_b, &mut overflow_f), NM_V2_ERR_PLAN);
+             assert_eq!(overflow_f, 0, "must fail BEFORE kernel submit_ibs issues a live fence");
+@@ -17361,4 +17428,124 @@ mod tests {
+         }
+         assert_eq!(nm_v2_device_border_table(core::ptr::null_mut(), &mut NmV2ResourceInfo::default()), NM_V2_ERR_INVALID_ARG);
+     }
++
++    #[test]
++    fn test_empty_batch_elision_skips_submit_and_off_switch() {
++        // Env off-switch predicate (the OnceLock initializer's core): unset/empty/"0"
++        // keep elision on; any other value disables it (upstream b4b92e9 semantics).
++        assert!(!empty_batch_elide_disabled_from(None));
++        assert!(!empty_batch_elide_disabled_from(Some("")));
++        assert!(!empty_batch_elide_disabled_from(Some("0")));
++        assert!(empty_batch_elide_disabled_from(Some("1")));
++
++        // Plan-level emptiness: PresentDrawable and SignalEvent each record an op (and,
++        // with a target/buffer, a lease), so a CB carrying only those is NOT empty.
++        let tok = token_from_raw(7, 1, 0, 0);
++        let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
++        assert!(plan.is_empty());
++        plan.present_drawable(tok);
++        assert!(!plan.is_empty(), "present-only CB must not count as empty");
++        let mut plan = CommandPlan::new(2, BackendKind::XnuAdreno, 0, 0);
++        plan.signal_event(Some(tok), 0, 7).unwrap();
++        assert!(!plan.is_empty(), "signal-only CB must not count as empty");
++        let mut plan = CommandPlan::new(3, BackendKind::XnuAdreno, 0, 0);
++        plan.signal_event(None, 0, 7).unwrap();
++        assert!(
++            !plan.is_empty(),
++            "signal(None)-only CB must not count as empty"
++        );
++
++        // Normalize the env var this test toggles below (no other test touches it).
++        // SAFETY: only this test reads/writes this variable; it is restored (removed)
++        // before any assertion in the off-switch step below can panic.
++        unsafe { std::env::remove_var("NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE") };
++
++        let mut dev: *mut NmV2Device = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++        let telemetry = |dev: *mut NmV2Device| {
++            let mut s = NmV2TelemetrySnapshot::default();
++            assert_eq!(nm_v2_device_get_telemetry(dev, &mut s), NM_V2_OK);
++            s
++        };
++        let commit_empty = |dev: *mut NmV2Device| {
++            let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
++            assert_eq!(nm_v2_batch_create(dev, &mut b), NM_V2_OK);
++            let mut fence = 0u64;
++            let rc = nm_v2_batch_commit(dev, b, &mut fence);
++            nm_v2_batch_destroy(b);
++            (rc, fence)
++        };
++
++        // 1. First empty batch: last_submitted_fence == 0 cannot elide -> real submit.
++        let (rc, f0) = commit_empty(dev);
++        assert_eq!(rc, NM_V2_OK);
++        assert!(f0 > 0);
++        let snap = telemetry(dev);
++        assert_eq!(snap.submit_count, 1);
++        assert_eq!(snap.elided_empty, 0);
++
++        // 2. Subsequent empty batches elide the SUBMIT and reuse the fence.
++        let (rc, f1) = commit_empty(dev);
++        assert_eq!(rc, NM_V2_OK);
++        assert_eq!(f1, f0, "elided empty batch must reuse last_submitted_fence");
++        assert_eq!(nm_v2_wait_fence(dev, f1, 1_000_000_000), NM_V2_OK);
++        let (rc, f2) = commit_empty(dev);
++        assert_eq!(rc, NM_V2_OK);
++        assert_eq!(f2, f0);
++        let snap = telemetry(dev);
++        assert_eq!(snap.submit_count, 1, "elided empty batches must not submit");
++        assert_eq!(snap.elided_empty, 2);
++
++        // 3. A signal-only batch is not empty: it submits a new fence.
++        let mut b_sig: *mut NmV2CommandBatch = core::ptr::null_mut();
++        assert_eq!(nm_v2_batch_create(dev, &mut b_sig), NM_V2_OK);
++        assert_eq!(nm_v2_batch_signal_event(b_sig, 0, 0, 0, 0, 0, 10), NM_V2_OK);
++        let mut f_sig = 0u64;
++        assert_eq!(nm_v2_batch_commit(dev, b_sig, &mut f_sig), NM_V2_OK);
++        nm_v2_batch_destroy(b_sig);
++        assert!(f_sig > f0, "signal-only batch must submit, not elide");
++        let snap = telemetry(dev);
++        assert_eq!(snap.submit_count, 2);
++        assert_eq!(snap.elided_empty, 2);
++
++        // 4. A fence-sync (non-empty) batch also submits.
++        let mut b_fence: *mut NmV2CommandBatch = core::ptr::null_mut();
++        assert_eq!(nm_v2_batch_create(dev, &mut b_fence), NM_V2_OK);
++        assert_eq!(nm_v2_batch_fence_sync(b_fence, 1), NM_V2_OK);
++        let mut f_fence = 0u64;
++        assert_eq!(nm_v2_batch_commit(dev, b_fence, &mut f_fence), NM_V2_OK);
++        nm_v2_batch_destroy(b_fence);
++        assert!(f_fence > f_sig);
++        let snap = telemetry(dev);
++        assert_eq!(snap.submit_count, 3);
++        assert_eq!(snap.elided_empty, 2);
++
++        // 5. Env off-switch: with NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE=1 an empty
++        // batch submits normally again; removing it re-enables elision. Results are
++        // captured while the var is set and asserted only after it is removed.
++        let mut b_off: *mut NmV2CommandBatch = core::ptr::null_mut();
++        let rc_create = nm_v2_batch_create(dev, &mut b_off);
++        let mut f_off = 0u64;
++        // SAFETY: see the remove_var note above; restored immediately after the commit.
++        unsafe { std::env::set_var("NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE", "1") };
++        let rc_off = nm_v2_batch_commit(dev, b_off, &mut f_off);
++        unsafe { std::env::remove_var("NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE") };
++        nm_v2_batch_destroy(b_off);
++        assert_eq!(rc_create, NM_V2_OK);
++        assert_eq!(rc_off, NM_V2_OK);
++        assert!(f_off > f_fence, "disabled elision must submit a new fence");
++        let snap = telemetry(dev);
++        assert_eq!(snap.submit_count, 4);
++        assert_eq!(snap.elided_empty, 2);
++
++        // 6. Elision is active again once the var is gone.
++        let (rc, f3) = commit_empty(dev);
++        assert_eq!(rc, NM_V2_OK);
++        assert_eq!(f3, f_off);
++        let snap = telemetry(dev);
++        assert_eq!(snap.submit_count, 4);
++        assert_eq!(snap.elided_empty, 3);
++
++        nm_v2_device_destroy(dev);
++    }
+ }
+-- 
+2.43.0
+

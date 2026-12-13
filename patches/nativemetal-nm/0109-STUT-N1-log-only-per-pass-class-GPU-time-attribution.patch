@@ -1,0 +1,1169 @@
+From 6322ae064baee4f6b5709c638c931bae13fe38ed Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 02:15:28 +0200
+Subject: [PATCH 5/5] STUT-N1: log-only per-pass-class GPU time attribution
+ (nm-gpu-class=0 off-word)
+
+Measurement only: submit->retire observation time bucketed by plan-time pass class,
+one nmv2-gpu-class line per 10 s in WindowServer. No new fences, ring or PM4 writes.
+Method: Mesa Turnip tu_autotune per-renderpass idea (MIT); values from our A840 only.
+---
+ .../NativeAdrenoMetalV2.mm                    |  67 ++
+ objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h   |  20 +
+ rust/metal-plan/src/batch_builder.rs          | 243 +++++++
+ rust/native-metal-v2-ffi/src/lib.rs           | 669 +++++++++++++++++-
+ 4 files changed, 998 insertions(+), 1 deletion(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 52b0d58..973d1bd 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2935,6 +2935,15 @@ __attribute__((constructor)) static void nm_v2_syncres_noinv_bridge(void) {
+     if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_SYNC_RES_NO_INV", "nm-syncres-noinv=0"))
+         setenv("NATIVE_METAL_DISABLE_SYNC_RES_NO_INV", "1", 0);
+ }
++// STUT-N1 per-pass-class GPU time attribution (log-only measurement): built in and on in the
++// Rust FFI layer; nm-gpu-class=0 on the boot line turns it off for every process by translating
++// to NATIVE_METAL_DISABLE_GPU_CLASS=1 at dylib load, same bridge shape as above. It adds no
++// fences, no PM4 timestamp writes and no ring writes (the existing pass profiler stays opt-in
++// under NATIVE_METAL_PROFILE_PASSES because arming it changes the emitted stream).
++__attribute__((constructor)) static void nm_v2_gpu_class_bridge(void) {
++    if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_GPU_CLASS", "nm-gpu-class=0"))
++        setenv("NATIVE_METAL_DISABLE_GPU_CLASS", "1", 0);
++}
+ // FPSPROG-2 (12 Dec 2026): device spellings for the two emitter switches of this lane, same bridge
+ // shape as above (the gesture lines fit the short boot words, not the exec_env spellings):
+ // nm-compositor-vsc=0 -> NM_A840_COMPOSITOR_VSC=0 (compositor VSC exception off, DESKFPS#2;
+@@ -7636,6 +7645,46 @@ nmv2_ios_root_unlocked:
+                    (unsigned long long)(sCommitTimeMaxNs.load(std::memory_order_relaxed) / 1000ULL),
+                    (unsigned long long)sCommitTimeOver2.load(std::memory_order_relaxed),
+                    (unsigned long long)sCommitTimeOver8.load(std::memory_order_relaxed));
++            // STUT-N1: per-pass-class GPU time attribution (Rust FFI buckets; see
++            // classify_gpu_class there), one cumulative line per 10 s on the
++            // commit-time cadence, WindowServer only. Measurement only: the
++            // buckets come from existing submit->retire observations, with no
++            // extra fences, ring writes or PM4 timestamp writes (the pass
++            // profiler stays opt-in). Off: nm-gpu-class=0 -> zeros.
++            {
++                const char *prog = getprogname();
++                if (prog && strcmp(prog, "WindowServer") == 0) {
++                    static std::atomic<uint64_t> sGpuClassLastNs{0ULL};
++                    const uint64_t nowNsG = nm_v2_uptime_ns();
++                    uint64_t prevG = sGpuClassLastNs.load(std::memory_order_relaxed);
++                    if ((prevG == 0ULL || nowNsG >= prevG + 10000000000ULL) &&
++                        sGpuClassLastNs.compare_exchange_strong(prevG, nowNsG, std::memory_order_relaxed)) {
++                        NmV2TelemetrySnapshot gsnap{};
++                        if (nm_v2_device_get_telemetry(self->_dev, &gsnap) == NM_V2_OK) {
++                            os_log(nm_v2_os_log(),
++                                   "nmv2-gpu-class sysmem-scissored=%llu/%llu/%llu sysmem-fb-fetch=%llu/%llu/%llu blur/vfx=%llu/%llu/%llu copy/blit=%llu/%llu/%llu clear-only=%llu/%llu/%llu other=%llu/%llu/%llu",
++                                   (unsigned long long)gsnap.gpu_class_sysmem_scissored_n,
++                                   (unsigned long long)gsnap.gpu_class_sysmem_scissored_sum_us,
++                                   (unsigned long long)gsnap.gpu_class_sysmem_scissored_max_us,
++                                   (unsigned long long)gsnap.gpu_class_sysmem_fb_fetch_n,
++                                   (unsigned long long)gsnap.gpu_class_sysmem_fb_fetch_sum_us,
++                                   (unsigned long long)gsnap.gpu_class_sysmem_fb_fetch_max_us,
++                                   (unsigned long long)gsnap.gpu_class_blur_vfx_n,
++                                   (unsigned long long)gsnap.gpu_class_blur_vfx_sum_us,
++                                   (unsigned long long)gsnap.gpu_class_blur_vfx_max_us,
++                                   (unsigned long long)gsnap.gpu_class_copy_blit_n,
++                                   (unsigned long long)gsnap.gpu_class_copy_blit_sum_us,
++                                   (unsigned long long)gsnap.gpu_class_copy_blit_max_us,
++                                   (unsigned long long)gsnap.gpu_class_clear_only_n,
++                                   (unsigned long long)gsnap.gpu_class_clear_only_sum_us,
++                                   (unsigned long long)gsnap.gpu_class_clear_only_max_us,
++                                   (unsigned long long)gsnap.gpu_class_other_n,
++                                   (unsigned long long)gsnap.gpu_class_other_sum_us,
++                                   (unsigned long long)gsnap.gpu_class_other_max_us);
++                        }
++                    }
++                }
++            }
+             // iceland A740ALIGN (0043): mid-CB event signals routed through the completion executor.
+             os_log(nm_v2_os_log(), "nmv2-signal-fifo on=%u routed=%llu direct=%llu rt=%u",
+                    nm_v2_signal_fifo_enabled() ? 1u : 0u,
+@@ -32405,6 +32454,24 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
+         @"status_page_poll_hits": @(snap.status_page_poll_hits),
+         @"status_page_wait_hits": @(snap.status_page_wait_hits),
+         @"elided_empty": @(snap.elided_empty),
++        @"gpu_class_sysmem_scissored_n": @(snap.gpu_class_sysmem_scissored_n),
++        @"gpu_class_sysmem_scissored_sum_us": @(snap.gpu_class_sysmem_scissored_sum_us),
++        @"gpu_class_sysmem_scissored_max_us": @(snap.gpu_class_sysmem_scissored_max_us),
++        @"gpu_class_sysmem_fb_fetch_n": @(snap.gpu_class_sysmem_fb_fetch_n),
++        @"gpu_class_sysmem_fb_fetch_sum_us": @(snap.gpu_class_sysmem_fb_fetch_sum_us),
++        @"gpu_class_sysmem_fb_fetch_max_us": @(snap.gpu_class_sysmem_fb_fetch_max_us),
++        @"gpu_class_blur_vfx_n": @(snap.gpu_class_blur_vfx_n),
++        @"gpu_class_blur_vfx_sum_us": @(snap.gpu_class_blur_vfx_sum_us),
++        @"gpu_class_blur_vfx_max_us": @(snap.gpu_class_blur_vfx_max_us),
++        @"gpu_class_copy_blit_n": @(snap.gpu_class_copy_blit_n),
++        @"gpu_class_copy_blit_sum_us": @(snap.gpu_class_copy_blit_sum_us),
++        @"gpu_class_copy_blit_max_us": @(snap.gpu_class_copy_blit_max_us),
++        @"gpu_class_clear_only_n": @(snap.gpu_class_clear_only_n),
++        @"gpu_class_clear_only_sum_us": @(snap.gpu_class_clear_only_sum_us),
++        @"gpu_class_clear_only_max_us": @(snap.gpu_class_clear_only_max_us),
++        @"gpu_class_other_n": @(snap.gpu_class_other_n),
++        @"gpu_class_other_sum_us": @(snap.gpu_class_other_sum_us),
++        @"gpu_class_other_max_us": @(snap.gpu_class_other_max_us),
+         @"direct_import_count": @(st->_diagDirectIoSurfaceImports.load(std::memory_order_relaxed)),
+         @"shadow_import_attempt_count": @(st->_diagShadowImportAttempts.load(std::memory_order_relaxed)),
+         @"shadow_import_fail_count": @(st->_diagShadowImportFails.load(std::memory_order_relaxed)),
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index b7b85d7..39fb5ad 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -91,6 +91,26 @@ typedef struct NmV2TelemetrySnapshot {
+     /* Empty-batch elision (append-only): empty CB commits that reused
+        last_submitted_fence without a SUBMIT ioctl. */
+     uint64_t elided_empty;
++    /* STUT-N1 (append-only): log-only per-pass-class GPU time buckets
++       (n/sum_us/max_us of submit->retire observation time, cumulative). */
++    uint64_t gpu_class_sysmem_scissored_n;
++    uint64_t gpu_class_sysmem_scissored_sum_us;
++    uint64_t gpu_class_sysmem_scissored_max_us;
++    uint64_t gpu_class_sysmem_fb_fetch_n;
++    uint64_t gpu_class_sysmem_fb_fetch_sum_us;
++    uint64_t gpu_class_sysmem_fb_fetch_max_us;
++    uint64_t gpu_class_blur_vfx_n;
++    uint64_t gpu_class_blur_vfx_sum_us;
++    uint64_t gpu_class_blur_vfx_max_us;
++    uint64_t gpu_class_copy_blit_n;
++    uint64_t gpu_class_copy_blit_sum_us;
++    uint64_t gpu_class_copy_blit_max_us;
++    uint64_t gpu_class_clear_only_n;
++    uint64_t gpu_class_clear_only_sum_us;
++    uint64_t gpu_class_clear_only_max_us;
++    uint64_t gpu_class_other_n;
++    uint64_t gpu_class_other_sum_us;
++    uint64_t gpu_class_other_max_us;
+ } NmV2TelemetrySnapshot;
+ 
+ int32_t nm_v2_device_create(uint32_t accelerator_port, NmV2Device **out_dev);
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 8a119b7..eb8c418 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -732,6 +732,137 @@ impl CommandPlan {
+             && self.active_pass_desc.is_none()
+     }
+ 
++    /// STUT-N1 (log-only GPU time attribution, 13 Dec 2026): read-only scan of the
++    /// recorded ops/descriptors for the FFI layer's per-submit class bucketing.
++    /// Pure projection of data already in the plan (op variants, pass descriptors,
++    /// pipeline `fs_flags`); it mutates nothing, allocates nothing, and is not on
++    /// the prepare/wire path, so the emitted batch is byte-identical with or
++    /// without it. `render_mode` here is the encoder-requested mode from the pass
++    /// descriptor (WindowServer on A840 already forced sysmem in ObjC before the
++    /// FFI call); planner GMEM demotions during prepare are not reflected (the
++    /// FFI classifier cross-checks `prepared.telemetry` final pass counts).
++    pub fn gpu_class_features(&self) -> GpuClassFeatures {
++        let mut f = GpuClassFeatures::default();
++        // Current open pass state (BeginPass..EndPass); `desc` indexes
++        // `arenas.pass_descs`. Nested BeginPass cannot occur (begin_render_pass
++        // refuses while a pass is open), but a stray one just restarts the state.
++        let mut cur_desc: Option<u32> = None;
++        let mut cur_draws: u64 = 0;
++        let mut cur_scissor = false;
++        let mut cur_fb_fetch = false;
++        let flush_pass = |f: &mut GpuClassFeatures,
++                              desc_idx: Option<u32>,
++                              draws: u64,
++                              scissor: bool,
++                              fb_fetch: bool| {
++            let Some(di) = desc_idx else { return };
++            let Some(rp) = self.arenas.pass_descs.get(di as usize) else {
++                return;
++            };
++            let area = u64::from(rp.render_width).saturating_mul(u64::from(rp.render_height));
++            f.pass_total_area = f.pass_total_area.saturating_add(area);
++            let any_clear = rp
++                .color_attachments
++                .iter()
++                .any(|a| a.load_action == LoadAction::Clear)
++                || rp
++                    .depth_stencil_attachment
++                    .as_ref()
++                    .is_some_and(|d| d.load_action == LoadAction::Clear);
++            let any_load = rp
++                .color_attachments
++                .iter()
++                .any(|a| a.load_action == LoadAction::Load);
++            let sysmem = rp.render_mode == RenderMode::Sysmem;
++            if draws == 0 && any_clear {
++                f.clear_only_area = f.clear_only_area.saturating_add(area);
++            } else if sysmem && (fb_fetch || any_load) {
++                f.sysmem_fb_fetch_area = f.sysmem_fb_fetch_area.saturating_add(area);
++            } else if sysmem && draws > 0 && scissor {
++                f.sysmem_scissored_area = f.sysmem_scissored_area.saturating_add(area);
++            }
++            // Remaining passes (GMEM, plain SYSMEM without a scissor op, no-op
++            // passes) fall into the classifier's `other_area` remainder.
++        };
++        for op in &self.ops {
++            match *op {
++                PlannedOp::BeginPass { desc, .. } => {
++                    flush_pass(&mut f, cur_desc, cur_draws, cur_scissor, cur_fb_fetch);
++                    cur_desc = desc;
++                    cur_draws = 0;
++                    cur_scissor = false;
++                    cur_fb_fetch = false;
++                }
++                PlannedOp::EndPass { .. } => {
++                    flush_pass(&mut f, cur_desc, cur_draws, cur_scissor, cur_fb_fetch);
++                    cur_desc = None;
++                    cur_draws = 0;
++                    cur_scissor = false;
++                    cur_fb_fetch = false;
++                }
++                PlannedOp::SetViewportScissor { .. } | PlannedOp::SetViewportsScissors { .. } => {
++                    if cur_desc.is_some() {
++                        cur_scissor = true;
++                    }
++                }
++                PlannedOp::ExplicitBarrier { fb_fetch_only, .. } => {
++                    if fb_fetch_only {
++                        f.fb_fetch_barrier_count =
++                            f.fb_fetch_barrier_count.saturating_add(1);
++                        if cur_desc.is_some() {
++                            cur_fb_fetch = true;
++                        }
++                    }
++                }
++                PlannedOp::BindRenderPipeline { pipeline } => {
++                    // Same fb-fetch signal the prepare scan uses for
++                    // PASS_FLAG_FB_FETCH_BARRIER (fs_flags byte 1: the pipeline
++                    // reads `[[color(0..7)]]`).
++                    let reads_color = self
++                        .arenas
++                        .render_pipelines
++                        .get(pipeline as usize)
++                        .is_some_and(|p| ((p.pso.fs_flags >> 8) & 0xFF) != 0);
++                    if reads_color && cur_desc.is_some() {
++                        cur_fb_fetch = true;
++                    }
++                }
++                PlannedOp::DrawPrimitives { .. }
++                | PlannedOp::DrawIndexedPrimitives { .. } => {
++                    f.draw_count = f.draw_count.saturating_add(1);
++                    if cur_desc.is_some() {
++                        cur_draws = cur_draws.saturating_add(1);
++                    }
++                }
++                PlannedOp::DrawPrimitivesIndirect { draw_count, .. }
++                | PlannedOp::DrawIndexedPrimitivesIndirect { draw_count, .. } => {
++                    f.draw_count = f.draw_count.saturating_add(u64::from(draw_count));
++                    if cur_desc.is_some() {
++                        cur_draws = cur_draws.saturating_add(u64::from(draw_count));
++                    }
++                }
++                PlannedOp::DispatchCompute { .. } | PlannedOp::DispatchComputeIndirect { .. } => {
++                    f.compute_dispatch_count = f.compute_dispatch_count.saturating_add(1);
++                }
++                PlannedOp::BlitFillBuffer { .. }
++                | PlannedOp::BlitCopyBuffer { .. }
++                | PlannedOp::BlitCopyTexture { .. }
++                | PlannedOp::BlitCopyBufferToTexture { .. }
++                | PlannedOp::BlitCopyTextureToBuffer { .. }
++                | PlannedOp::BlitGenerateMipmaps { .. } => {
++                    f.blit_copy_count = f.blit_copy_count.saturating_add(1);
++                }
++                PlannedOp::BlitClearTexture { .. } => {
++                    f.blit_clear_count = f.blit_clear_count.saturating_add(1);
++                }
++                _ => {}
++            }
++        }
++        // A pass left open at the end of the recording still counts.
++        flush_pass(&mut f, cur_desc, cur_draws, cur_scissor, cur_fb_fetch);
++        f
++    }
++
+     /// Rule 3: Explicit `useResource` / `useHeap` residency declaration.
+     pub fn use_resource(&mut self, token: NmResourceToken, access_mask: u32) {
+         self.explicit_leases.add(token, access_mask);
+@@ -7513,6 +7644,36 @@ impl PreparedInProcessBatch {
+     }
+ }
+ 
++/// STUT-N1: per-batch features for the FFI layer's log-only GPU-time class
++/// bucketing, produced by the read-only `CommandPlan::gpu_class_features` scan
++/// (encoder-requested pass modes; see that method). Areas are
++/// `render_width * render_height` summed over passes in each bucket; the
++/// classifier's `other` bucket is the remainder of `pass_total_area`.
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
++pub struct GpuClassFeatures {
++    /// Sum of pass areas over all render passes with a descriptor.
++    pub pass_total_area: u64,
++    /// Area of SYSMEM passes with an in-pass viewport/scissor op and draws,
++    /// not classified fb-fetch.
++    pub sysmem_scissored_area: u64,
++    /// Area of SYSMEM passes that read their attachments back (fb-fetch
++    /// barrier/pipeline signal in-pass, or a colour attachment with
++    /// `load_action == Load`).
++    pub sysmem_fb_fetch_area: u64,
++    /// Area of passes with zero draws and at least one `Clear` attachment.
++    pub clear_only_area: u64,
++    /// Blit copy/fill/mipgen ops (all `Blit*` except `BlitClearTexture`).
++    pub blit_copy_count: u64,
++    /// `BlitClearTexture` ops.
++    pub blit_clear_count: u64,
++    /// Compute dispatch ops (direct + indirect).
++    pub compute_dispatch_count: u64,
++    /// Draw ops (indirect draws count `draw_count`, as in the prepare scan).
++    pub draw_count: u64,
++    /// `ExplicitBarrier { fb_fetch_only: true }` ops, in or out of a pass.
++    pub fb_fetch_barrier_count: u64,
++}
++
+ /// Phase 5 lightweight per-batch telemetry counters (zero-overhead integer tallies).
+ #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+ pub struct BatchTelemetryStats {
+@@ -10425,3 +10586,85 @@ mod autotune_tests {
+         assert_eq!(autotune_fetch_cost_bytes_total(), bytes0 + 800);
+     }
+ }
++
++#[cfg(test)]
++mod gpu_class_features_tests {
++    use super::*;
++    use native_metal_schema::ResourceKind;
++
++    fn tok(id: u64) -> NmResourceToken {
++        NmResourceToken {
++            id,
++            generation: 1,
++            kind: ResourceKind::Texture2D as u16,
++            flags: 0,
++        }
++    }
++
++    fn rp(mode: RenderMode, load: LoadAction, w: u32, h: u32) -> RenderPassDescriptor {
++        RenderPassDescriptor {
++            color_attachments: vec![RenderPassAttachment {
++                texture: tok(1),
++                resolve_texture: None,
++                load_action: load,
++                store_action: StoreAction::Store,
++                clear_value: [0; 4],
++            }],
++            depth_stencil_attachment: None,
++            render_width: w,
++            render_height: h,
++            sample_count: 1,
++            render_mode: mode,
++            stencil_clear_value: 0,
++            stencil_flags: 0,
++        }
++    }
++
++    #[test]
++    fn gpu_class_features_buckets_passes_and_ops() {
++        let mut plan = CommandPlan::new(1, BackendKind::XnuAdreno, 0, 0);
++        // SYSMEM scissored pass: draws + explicit scissor, Clear load.
++        plan.begin_render_pass_with_desc(rp(RenderMode::Sysmem, LoadAction::Clear, 100, 50), true)
++            .unwrap();
++        plan.set_viewport_and_scissor(
++            ViewportRect { origin_x: 0.0, origin_y: 0.0, width: 100.0, height: 50.0, znear: 0.0, zfar: 1.0 },
++            ScissorRect { x: 0, y: 0, width: 10, height: 10 },
++            0,
++        )
++        .unwrap();
++        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
++        plan.end_render_pass().unwrap();
++        // SYSMEM fb-fetch pass: Load attachment + draws.
++        plan.begin_render_pass_with_desc(rp(RenderMode::Sysmem, LoadAction::Load, 20, 20), true)
++            .unwrap();
++        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
++        plan.end_render_pass().unwrap();
++        // Clear-only pass: Clear load, no draws.
++        plan.begin_render_pass_with_desc(rp(RenderMode::Sysmem, LoadAction::Clear, 8, 8), true)
++            .unwrap();
++        plan.end_render_pass().unwrap();
++        // GMEM pass: counts toward total area only (classifier `other`).
++        plan.begin_render_pass_with_desc(rp(RenderMode::Gmem, LoadAction::Clear, 4, 4), true)
++            .unwrap();
++        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
++        plan.end_render_pass().unwrap();
++        // Blit / barrier signals outside passes.
++        plan.blit_copy_buffer(tok(2), 0, tok(3), 0, 4096);
++        plan.blit_clear_texture(tok(4), [0; 4]);
++        plan.explicit_barrier_ex(false, false, true);
++
++        let f = plan.gpu_class_features();
++        assert_eq!(f.pass_total_area, 100 * 50 + 20 * 20 + 8 * 8 + 4 * 4);
++        assert_eq!(f.sysmem_scissored_area, 100 * 50);
++        assert_eq!(f.sysmem_fb_fetch_area, 20 * 20);
++        assert_eq!(f.clear_only_area, 8 * 8);
++        assert_eq!(f.blit_copy_count, 1);
++        assert_eq!(f.blit_clear_count, 1);
++        assert_eq!(f.compute_dispatch_count, 0);
++        assert_eq!(f.draw_count, 3);
++        assert_eq!(f.fb_fetch_barrier_count, 1);
++        // The scan is read-only: a second scan returns the same features and the
++        // plan still reports its ops (prepare/wire path untouched).
++        assert_eq!(plan.gpu_class_features(), f);
++    }
++}
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index e6bd930..91ec4ae 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -17,7 +17,7 @@ use backend_xnu_adreno::{Ib2Patch, ScopedImportAccess, XnuAdrenoBackend};
+ use metal_plan::{
+     compute_linear_mip_layout, BatchLifecycleManager, CacheAction, CacheOwnershipTracker,
+     CommandPlan, ComputePipelineReflectionPayload, DepthStencilState, GpuBackendPrimitives,
+-    MemoryLimits, PipelineCacheKeyInput, RenderPassAttachment,
++    GpuClassFeatures, MemoryLimits, PipelineCacheKeyInput, RenderPassAttachment,
+     RenderPipelineMrtExt, RenderPipelineMrtState, RenderPipelineState, ResourceAllocRequest,
+     ResourceRegistry, ScissorRect, VertexAttributeSpec, VertexBufferBindingSpec, ViewportRect,
+     ACCESS_READ, ACCESS_WRITE,
+@@ -563,6 +563,29 @@ pub struct NmV2TelemetrySnapshot {
+     // Empty-batch elision (upstream b4b92e9 Phase-1 fast path): empty CB commits that
+     // reused `last_submitted_fence` without issuing a SUBMIT ioctl.
+     pub elided_empty: u64,
++    // STUT-N1 (append-only): log-only per-pass-class GPU time buckets. Each retired
++    // submit contributes its submit->retire observation time (us) to exactly one
++    // class bucket: n / sum_us / max_us, cumulative since device create (or the
++    // last `nm_v2_device_reset_telemetry`). Zero when
++    // `NATIVE_METAL_DISABLE_GPU_CLASS` is set (no pending samples are recorded).
++    pub gpu_class_sysmem_scissored_n: u64,
++    pub gpu_class_sysmem_scissored_sum_us: u64,
++    pub gpu_class_sysmem_scissored_max_us: u64,
++    pub gpu_class_sysmem_fb_fetch_n: u64,
++    pub gpu_class_sysmem_fb_fetch_sum_us: u64,
++    pub gpu_class_sysmem_fb_fetch_max_us: u64,
++    pub gpu_class_blur_vfx_n: u64,
++    pub gpu_class_blur_vfx_sum_us: u64,
++    pub gpu_class_blur_vfx_max_us: u64,
++    pub gpu_class_copy_blit_n: u64,
++    pub gpu_class_copy_blit_sum_us: u64,
++    pub gpu_class_copy_blit_max_us: u64,
++    pub gpu_class_clear_only_n: u64,
++    pub gpu_class_clear_only_sum_us: u64,
++    pub gpu_class_clear_only_max_us: u64,
++    pub gpu_class_other_n: u64,
++    pub gpu_class_other_sum_us: u64,
++    pub gpu_class_other_max_us: u64,
+ }
+ 
+ #[derive(Debug, Default, Clone, Copy)]
+@@ -627,6 +650,13 @@ struct DeviceInner {
+     /// Empty-batch elision takes (Phase-1 fast path in `batch_commit_impl`): empty commits
+     /// that reused `last_submitted_fence` instead of issuing a SUBMIT ioctl.
+     elided_empty: u64,
++    /// STUT-N1: in-flight attribution samples keyed by fence value, recorded at
++    /// submit (class + `start_time` submit ns) and drained into `gpu_class_agg`
++    /// by `retire_completed_fences_up_to`. Empty whenever the off-switch is set.
++    gpu_class_pending: BTreeMap<u64, (GpuClass, u64)>,
++    /// STUT-N1: cumulative per-class submit->retire buckets (see the snapshot
++    /// fields). Measurement only; never consulted for any planning decision.
++    gpu_class_agg: GpuClassAgg,
+     start_time: std::time::Instant,
+     telemetry: DeviceTelemetry,
+     /// Maps aliased view token id -> owning root BO token (for cache maintenance & non-BO retire).
+@@ -978,6 +1008,26 @@ impl DeviceInner {
+     }
+ 
+     fn retire_completed_fences_up_to(&mut self, fence_value: u64, fallback_fence: NmFenceToken) {
++        // STUT-N1: fold each retired submit's submit->retire observation time
++        // (same `start_time` clock as `last_submit_ns`/`last_complete_ns`) into
++        // its class bucket. No-op when the off-switch left nothing pending.
++        // This is the CPU observation time, not a GPU timestamp: it includes
++        // any delay before the retire was noticed (poll cadence / wait
++        // return), so it overstates pure GPU execution time.
++        if !self.gpu_class_pending.is_empty() {
++            let now_ns = self.start_time.elapsed().as_nanos() as u64;
++            let keys: Vec<u64> = self
++                .gpu_class_pending
++                .range(..=fence_value)
++                .map(|(&k, _)| k)
++                .collect();
++            for k in keys {
++                if let Some((cls, submit_ns)) = self.gpu_class_pending.remove(&k) {
++                    let dt_us = now_ns.saturating_sub(submit_ns) / 1000;
++                    self.gpu_class_agg.record(cls, dt_us);
++                }
++            }
++        }
+         let mut max_per_gen: BTreeMap<(u32, u32, u64), NmFenceToken> = BTreeMap::new();
+         let keys_to_drain: Vec<u64> = self
+             .submitted_fences
+@@ -1056,6 +1106,9 @@ impl DeviceInner {
+     fn sync_registry_generation(&mut self) {
+         let bg = self.backend.address_space_generation();
+         if bg > self.registry.address_space_generation() {
++            // STUT-N1: fences abandoned by the reset never retire; drop their
++            // pending attributions instead of leaking or timing them.
++            self.gpu_class_pending.clear();
+             self.retired_fence.store(0, Ordering::Release);
+             let retired = self.lifecycle.on_device_reset(&mut self.registry, bg);
+             self.finish_retired_tokens(retired);
+@@ -1260,6 +1313,8 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+             last_submitted_fence: 0,
+             last_completed_fence: 0,
+             elided_empty: 0,
++            gpu_class_pending: BTreeMap::new(),
++            gpu_class_agg: GpuClassAgg::default(),
+             start_time: std::time::Instant::now(),
+             telemetry: DeviceTelemetry::default(),
+             view_to_root: metal_plan::FxHashMap::default(),
+@@ -1602,6 +1657,36 @@ pub extern "C" fn nm_v2_device_get_telemetry(
+                 status_page_poll_hits: g.backend.status_page_poll_hits,
+                 status_page_wait_hits: g.backend.status_page_wait_hits,
+                 elided_empty: g.elided_empty,
++                gpu_class_sysmem_scissored_n: g.gpu_class_agg.bucket(GpuClass::SysmemScissored).n,
++                gpu_class_sysmem_scissored_sum_us: g
++                    .gpu_class_agg
++                    .bucket(GpuClass::SysmemScissored)
++                    .sum_us,
++                gpu_class_sysmem_scissored_max_us: g
++                    .gpu_class_agg
++                    .bucket(GpuClass::SysmemScissored)
++                    .max_us,
++                gpu_class_sysmem_fb_fetch_n: g.gpu_class_agg.bucket(GpuClass::SysmemFbFetch).n,
++                gpu_class_sysmem_fb_fetch_sum_us: g
++                    .gpu_class_agg
++                    .bucket(GpuClass::SysmemFbFetch)
++                    .sum_us,
++                gpu_class_sysmem_fb_fetch_max_us: g
++                    .gpu_class_agg
++                    .bucket(GpuClass::SysmemFbFetch)
++                    .max_us,
++                gpu_class_blur_vfx_n: g.gpu_class_agg.bucket(GpuClass::BlurVfx).n,
++                gpu_class_blur_vfx_sum_us: g.gpu_class_agg.bucket(GpuClass::BlurVfx).sum_us,
++                gpu_class_blur_vfx_max_us: g.gpu_class_agg.bucket(GpuClass::BlurVfx).max_us,
++                gpu_class_copy_blit_n: g.gpu_class_agg.bucket(GpuClass::CopyBlit).n,
++                gpu_class_copy_blit_sum_us: g.gpu_class_agg.bucket(GpuClass::CopyBlit).sum_us,
++                gpu_class_copy_blit_max_us: g.gpu_class_agg.bucket(GpuClass::CopyBlit).max_us,
++                gpu_class_clear_only_n: g.gpu_class_agg.bucket(GpuClass::ClearOnly).n,
++                gpu_class_clear_only_sum_us: g.gpu_class_agg.bucket(GpuClass::ClearOnly).sum_us,
++                gpu_class_clear_only_max_us: g.gpu_class_agg.bucket(GpuClass::ClearOnly).max_us,
++                gpu_class_other_n: g.gpu_class_agg.bucket(GpuClass::Other).n,
++                gpu_class_other_sum_us: g.gpu_class_agg.bucket(GpuClass::Other).sum_us,
++                gpu_class_other_max_us: g.gpu_class_agg.bucket(GpuClass::Other).max_us,
+             };
+         }
+         NM_V2_OK
+@@ -1619,6 +1704,10 @@ pub extern "C" fn nm_v2_device_reset_telemetry(dev: *mut NmV2Device) -> i32 {
+             return NM_V2_ERR_FAULT;
+         };
+         g.telemetry = DeviceTelemetry::default();
++        // STUT-N1: the class buckets are telemetry too; reset them (and any
++        // in-flight samples, which would otherwise land after the reset).
++        g.gpu_class_agg = GpuClassAgg::default();
++        g.gpu_class_pending.clear();
+         NM_V2_OK
+     })
+ }
+@@ -8461,6 +8550,190 @@ pub extern "C" fn nm_v2_batch_commit_with_seeds(
+     })
+ }
+ 
++/// STUT-N1 (13 Dec 2026): per-pass-class GPU time attribution classes. Log-only
++/// measurement; the class of a submit is decided once at commit time (see
++/// `classify_gpu_class`) and its submit->retire observation time is folded into
++/// exactly one bucket at retire. Index order matches the `nmv2-gpu-class` log
++/// line and the appended telemetry snapshot fields.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum GpuClass {
++    SysmemScissored = 0,
++    SysmemFbFetch = 1,
++    BlurVfx = 2,
++    CopyBlit = 3,
++    ClearOnly = 4,
++    Other = 5,
++}
++
++impl GpuClass {
++    // The log tokens are printed by the ObjC side (its format string mirrors
++    // `name()`); the ALL/name pair exists so the Rust tests pin that spelling.
++    #[allow(dead_code)]
++    const ALL: [GpuClass; 6] = [
++        GpuClass::SysmemScissored,
++        GpuClass::SysmemFbFetch,
++        GpuClass::BlurVfx,
++        GpuClass::CopyBlit,
++        GpuClass::ClearOnly,
++        GpuClass::Other,
++    ];
++
++    /// Log-line token: the spec spellings `sysmem-scissored`, `sysmem-fb-fetch`,
++    /// `blur/vfx`, `copy/blit`, `clear-only`, `other`.
++    #[allow(dead_code)]
++    fn name(self) -> &'static str {
++        match self {
++            GpuClass::SysmemScissored => "sysmem-scissored",
++            GpuClass::SysmemFbFetch => "sysmem-fb-fetch",
++            GpuClass::BlurVfx => "blur/vfx",
++            GpuClass::CopyBlit => "copy/blit",
++            GpuClass::ClearOnly => "clear-only",
++            GpuClass::Other => "other",
++        }
++    }
++}
++
++/// One STUT-N1 bucket: retired-submit count, summed and maximum
++/// submit->retire observation time in microseconds.
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
++struct GpuClassBucket {
++    n: u64,
++    sum_us: u64,
++    max_us: u64,
++}
++
++/// STUT-N1 cumulative buckets, indexed by `GpuClass`.
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
++struct GpuClassAgg {
++    buckets: [GpuClassBucket; 6],
++}
++
++impl GpuClassAgg {
++    fn record(&mut self, class: GpuClass, dt_us: u64) {
++        let b = &mut self.buckets[class as usize];
++        b.n = b.n.saturating_add(1);
++        b.sum_us = b.sum_us.saturating_add(dt_us);
++        if dt_us > b.max_us {
++            b.max_us = dt_us;
++        }
++    }
++
++    fn bucket(&self, class: GpuClass) -> GpuClassBucket {
++        self.buckets[class as usize]
++    }
++}
++
++/// Upper bound on in-flight attribution samples. Inflight batches are already
++/// capped (256), so this only guards a never-retiring device; samples past the
++/// cap are dropped rather than growing memory without bound.
++const GPU_CLASS_PENDING_CAP: usize = 8192;
++
++/// Classifier inputs: the final prepared-telemetry pass counts (post planner
++/// decision, `prepared.telemetry`) plus the plan-time feature scan
++/// (`CommandPlan::gpu_class_features`, encoder-requested modes). Only fields
++/// that really exist are used; `depth_passes` is carried for the cross-check
++/// and future refinement, it does not change today's buckets.
++#[derive(Debug, Clone, Copy)]
++struct GpuClassInput {
++    sysmem_passes: u64,
++    gmem_passes: u64,
++    depth_passes: u64,
++    features: GpuClassFeatures,
++}
++
++/// STUT-N1 dominant-class assignment for one submit (pure, host-testable).
++///
++/// With render passes: the dominant pass bucket by summed pass area
++/// (`render_width * render_height` from the plan scan) wins; `other` is the
++/// remaining area (GMEM passes, plain SYSMEM passes without a scissor op,
++/// no-op passes). Ties break in the order fb-fetch > scissored > clear-only >
++/// other. If the prepared telemetry says no SYSMEM pass survived planning,
++/// the SYSMEM buckets are zeroed (planner demotions are not reflected in the
++/// requested-mode feature scan). Blit/compute ops in a pass-bearing batch do
++/// not compete with the passes (documented limit of the no-timestamp design).
++///
++/// Without render passes: compute-only submits are `blur/vfx` (the
++/// compute-heavy material shape; no finer signal exists in the plan),
++/// blit-only submits are `copy/blit`, clear-texture-only submits are
++/// `clear-only`; mixed compute+blit goes to the larger op count (ties to
++/// `copy/blit`). Anything else (signal/present/barrier-only) is `other`.
++fn classify_gpu_class(input: &GpuClassInput) -> GpuClass {
++    let _ = (input.gmem_passes, input.depth_passes);
++    let f = &input.features;
++    if f.pass_total_area > 0 {
++        let mut fb_fetch = f.sysmem_fb_fetch_area;
++        let mut scissored = f.sysmem_scissored_area;
++        if input.sysmem_passes == 0 {
++            fb_fetch = 0;
++            scissored = 0;
++        }
++        let clear_only = f.clear_only_area;
++        let other = f
++            .pass_total_area
++            .saturating_sub(fb_fetch)
++            .saturating_sub(scissored)
++            .saturating_sub(clear_only);
++        // First maximum in this priority order wins ties.
++        let candidates = [
++            (GpuClass::SysmemFbFetch, fb_fetch),
++            (GpuClass::SysmemScissored, scissored),
++            (GpuClass::ClearOnly, clear_only),
++            (GpuClass::Other, other),
++        ];
++        let mut best = (GpuClass::Other, 0u64);
++        for (cls, area) in candidates {
++            if area > best.1 {
++                best = (cls, area);
++            }
++        }
++        return best.0;
++    }
++    let compute = f.compute_dispatch_count;
++    let copy = f.blit_copy_count;
++    match (compute > 0, copy > 0, f.blit_clear_count > 0) {
++        (false, false, true) => GpuClass::ClearOnly,
++        (true, false, _) => GpuClass::BlurVfx,
++        (false, true, _) => GpuClass::CopyBlit,
++        (true, true, _) => {
++            if copy >= compute {
++                GpuClass::CopyBlit
++            } else {
++                GpuClass::BlurVfx
++            }
++        }
++        (false, false, false) => GpuClass::Other,
++    }
++}
++
++/// Pure env-value predicate for the STUT-N1 off-switch: unset / empty / "0"
++/// leave attribution on; any other value disables it.
++fn gpu_class_disabled_from(value: Option<&str>) -> bool {
++    matches!(value, Some(v) if !v.is_empty() && v != "0")
++}
++
++/// STUT-N1 off-switch: `NATIVE_METAL_DISABLE_GPU_CLASS` (the ObjC boot word
++/// `nm-gpu-class=0` sets it to "1" at dylib load). Same OnceLock shape as
++/// `empty_batch_elide_disabled`; unit tests read the env live.
++fn gpu_class_disabled() -> bool {
++    #[cfg(test)]
++    return gpu_class_disabled_from(
++        std::env::var("NATIVE_METAL_DISABLE_GPU_CLASS")
++            .ok()
++            .as_deref(),
++    );
++    #[cfg(not(test))]
++    {
++        static GPU_CLASS_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        *GPU_CLASS_DISABLED.get_or_init(|| {
++            gpu_class_disabled_from(
++                std::env::var("NATIVE_METAL_DISABLE_GPU_CLASS")
++                    .ok()
++                    .as_deref(),
++            )
++        })
++    }
++}
++
+ /// Pure env-value predicate for the empty-batch elision off-switch (upstream b4b92e9):
+ /// unset / empty / "0" leave elision on; any other value disables it.
+ fn empty_batch_elide_disabled_from(value: Option<&str>) -> bool {
+@@ -8531,6 +8804,16 @@ fn batch_commit_impl(
+             core::mem::replace(&mut *p, replacement)
+         };
+ 
++        // STUT-N1 (log-only): plan-time class features for this submit's GPU-time
++        // bucket. Read-only scan of the taken plan, skipped entirely when the
++        // off-switch is set (no counters change then). The class itself is
++        // finalized after prepare (prepared telemetry counts) below.
++        let gpu_class_features: Option<GpuClassFeatures> = if gpu_class_disabled() {
++            None
++        } else {
++            Some(taken_plan.gpu_class_features())
++        };
++
+         // Checkout pooled buffers from leaf `batch_pools` OUTSIDE `d.inner` to minimize lock hold.
+         let prepared_vecs = d.checkout_prepared_vecs();
+         let wire_buf_pre = d.checkout_wire_buf();
+@@ -8832,6 +9115,16 @@ fn batch_commit_impl(
+             }
+             (as_gen, prepared, wire_buf_pre, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, border_va, border_bytes, prof_va, prof_cpu, prof_tok)
+         };
++        // STUT-N1: finalize this submit's class from the prepared (final-mode)
++        // telemetry counts + the plan-time features. Pure; no GPU work added.
++        let gpu_class: Option<GpuClass> = gpu_class_features.map(|features| {
++            classify_gpu_class(&GpuClassInput {
++                sysmem_passes: prepared.telemetry.sysmem_pass_count,
++                gmem_passes: prepared.telemetry.gmem_pass_count,
++                depth_passes: prepared.telemetry.depth_pass_count,
++                features,
++            })
++        });
+         // Return the warm plan outside `d.inner` so `reset_for_reuse()` never stalls other threads.
+         d.checkin_plan(taken_plan);
+         struct LrzCommitPin<'a> {
+@@ -9634,6 +9927,14 @@ fn batch_commit_impl(
+             lifecycle.commit_prepared(registry, prepared_submit, fence);
+         }
+         g.submitted_fences.insert(fence.value, fence);
++        // STUT-N1: stamp this submit for its class bucket (submit ns on the
++        // `start_time` clock, drained at retire). No fence/ring/PM4 change.
++        if let Some(cls) = gpu_class {
++            if g.gpu_class_pending.len() < GPU_CLASS_PENDING_CAP {
++                let submit_ns = g.start_time.elapsed().as_nanos() as u64;
++                g.gpu_class_pending.insert(fence.value, (cls, submit_ns));
++            }
++        }
+         g.last_submitted_fence = g.last_submitted_fence.max(fence.value);
+         lrz_commit_pin.disarm_locked(&mut g);
+         unsafe {
+@@ -18209,4 +18510,370 @@ mod tests {
+         assert_eq!(stats.active_resources, 0);
+         nm_v2_device_destroy(dev);
+     }
++
++    // STUT-N1 host tests (log-only GPU time attribution).
++
++    fn gpu_class_input(f: GpuClassFeatures) -> GpuClassInput {
++        GpuClassInput {
++            sysmem_passes: 1,
++            gmem_passes: 0,
++            depth_passes: 0,
++            features: f,
++        }
++    }
++
++    #[test]
++    fn test_gpu_class_classifier_and_aggregation() {
++        // Off-switch predicate (the OnceLock core): unset/empty/"0" keep it on.
++        assert!(!gpu_class_disabled_from(None));
++        assert!(!gpu_class_disabled_from(Some("")));
++        assert!(!gpu_class_disabled_from(Some("0")));
++        assert!(gpu_class_disabled_from(Some("1")));
++        assert!(gpu_class_disabled_from(Some("yes")));
++
++        // Log tokens are the spec spellings, in snapshot order.
++        let names: Vec<&str> = GpuClass::ALL.iter().map(|c| c.name()).collect();
++        assert_eq!(
++            names,
++            [
++                "sysmem-scissored",
++                "sysmem-fb-fetch",
++                "blur/vfx",
++                "copy/blit",
++                "clear-only",
++                "other"
++            ]
++        );
++
++        // Pass-bearing batches: dominant area wins.
++        let scissored = gpu_class_input(GpuClassFeatures {
++            pass_total_area: 1000,
++            sysmem_scissored_area: 900,
++            ..Default::default()
++        });
++        assert_eq!(classify_gpu_class(&scissored), GpuClass::SysmemScissored);
++
++        let fb_fetch = gpu_class_input(GpuClassFeatures {
++            pass_total_area: 1000,
++            sysmem_scissored_area: 100,
++            sysmem_fb_fetch_area: 800,
++            ..Default::default()
++        });
++        assert_eq!(classify_gpu_class(&fb_fetch), GpuClass::SysmemFbFetch);
++
++        // Tie fb-fetch vs scissored: fb-fetch wins (documented priority).
++        let tie = gpu_class_input(GpuClassFeatures {
++            pass_total_area: 1000,
++            sysmem_scissored_area: 500,
++            sysmem_fb_fetch_area: 500,
++            ..Default::default()
++        });
++        assert_eq!(classify_gpu_class(&tie), GpuClass::SysmemFbFetch);
++
++        let clear = gpu_class_input(GpuClassFeatures {
++            pass_total_area: 6400,
++            clear_only_area: 6400,
++            ..Default::default()
++        });
++        assert_eq!(classify_gpu_class(&clear), GpuClass::ClearOnly);
++
++        // GMEM/plain passes: all area is the `other` remainder.
++        let gmem = GpuClassInput {
++            sysmem_passes: 0,
++            gmem_passes: 2,
++            depth_passes: 0,
++            features: GpuClassFeatures {
++                pass_total_area: 2048,
++                ..Default::default()
++            },
++        };
++        assert_eq!(classify_gpu_class(&gmem), GpuClass::Other);
++
++        // Prepared telemetry says no SYSMEM pass survived: SYSMEM buckets are
++        // zeroed into `other` even if the requested-mode scan saw them.
++        let demoted = GpuClassInput {
++            sysmem_passes: 0,
++            gmem_passes: 1,
++            depth_passes: 0,
++            features: GpuClassFeatures {
++                pass_total_area: 1000,
++                sysmem_scissored_area: 900,
++                ..Default::default()
++            },
++        };
++        assert_eq!(classify_gpu_class(&demoted), GpuClass::Other);
++
++        // No-pass batches.
++        let compute_only = gpu_class_input(GpuClassFeatures {
++            compute_dispatch_count: 3,
++            ..Default::default()
++        });
++        assert_eq!(classify_gpu_class(&compute_only), GpuClass::BlurVfx);
++
++        let blit_only = gpu_class_input(GpuClassFeatures {
++            blit_copy_count: 2,
++            ..Default::default()
++        });
++        assert_eq!(classify_gpu_class(&blit_only), GpuClass::CopyBlit);
++
++        let clear_tex = gpu_class_input(GpuClassFeatures {
++            blit_clear_count: 1,
++            ..Default::default()
++        });
++        assert_eq!(classify_gpu_class(&clear_tex), GpuClass::ClearOnly);
++
++        let mixed_blit_wins = gpu_class_input(GpuClassFeatures {
++            blit_copy_count: 5,
++            compute_dispatch_count: 1,
++            ..Default::default()
++        });
++        assert_eq!(classify_gpu_class(&mixed_blit_wins), GpuClass::CopyBlit);
++
++        let mixed_compute_wins = gpu_class_input(GpuClassFeatures {
++            blit_copy_count: 1,
++            compute_dispatch_count: 5,
++            ..Default::default()
++        });
++        assert_eq!(classify_gpu_class(&mixed_compute_wins), GpuClass::BlurVfx);
++
++        let empty = gpu_class_input(GpuClassFeatures::default());
++        assert_eq!(classify_gpu_class(&empty), GpuClass::Other);
++
++        // Aggregation: n/sum/max per bucket, buckets independent.
++        let mut agg = GpuClassAgg::default();
++        agg.record(GpuClass::SysmemScissored, 10);
++        agg.record(GpuClass::SysmemScissored, 30);
++        agg.record(GpuClass::Other, 7);
++        assert_eq!(
++            agg.bucket(GpuClass::SysmemScissored),
++            GpuClassBucket { n: 2, sum_us: 40, max_us: 30 }
++        );
++        assert_eq!(
++            agg.bucket(GpuClass::Other),
++            GpuClassBucket { n: 1, sum_us: 7, max_us: 7 }
++        );
++        assert_eq!(agg.bucket(GpuClass::BlurVfx), GpuClassBucket::default());
++    }
++
++    #[test]
++    fn test_gpu_class_attribution_and_off_switch() {
++        // Normalize the env var this test toggles (only this test touches it);
++        // restored (removed) before any assertion in the off-switch step below.
++        // SAFETY: same pattern as test_empty_batch_elision_skips_submit_and_off_switch.
++        unsafe { std::env::remove_var("NATIVE_METAL_DISABLE_GPU_CLASS") };
++
++        let mut dev: *mut NmV2Device = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++        let mut rt = NmV2ResourceInfo::default();
++        assert_eq!(
++            nm_v2_resource_alloc(
++                dev,
++                ResourceKind::Texture2D as u16,
++                64 * 64 * 4,
++                4096,
++                PixelFormat::Bgra8Unorm as u16,
++                64,
++                64,
++                64 * 4,
++                0,
++                &mut rt,
++            ),
++            NM_V2_OK
++        );
++        let mut buf = NmV2ResourceInfo::default();
++        assert_eq!(
++            nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut buf),
++            NM_V2_OK
++        );
++
++        let telemetry = |dev: *mut NmV2Device| {
++            let mut s = NmV2TelemetrySnapshot::default();
++            assert_eq!(nm_v2_device_get_telemetry(dev, &mut s), NM_V2_OK);
++            s
++        };
++        let total_class_n = |s: &NmV2TelemetrySnapshot| {
++            s.gpu_class_sysmem_scissored_n
++                + s.gpu_class_sysmem_fb_fetch_n
++                + s.gpu_class_blur_vfx_n
++                + s.gpu_class_copy_blit_n
++                + s.gpu_class_clear_only_n
++                + s.gpu_class_other_n
++        };
++
++        let mut rp_sysmem = NmV2RenderPassDesc::default();
++        rp_sysmem.render_width = 64;
++        rp_sysmem.render_height = 64;
++        rp_sysmem.sample_count = 1;
++        rp_sysmem.render_mode = RenderMode::Sysmem as u32;
++        rp_sysmem.color_count = 1;
++        rp_sysmem.colors[0] = NmV2RenderAttachmentDesc {
++            token_id: rt.token_id,
++            token_generation: rt.token_generation,
++            token_kind: rt.token_kind,
++            token_flags: rt.token_flags,
++            load_action: LoadAction::Clear as u32,
++            store_action: StoreAction::Store as u32,
++            clear_value: [0; 4],
++        };
++
++        // SYSMEM scissored submit: pass + scissor op + draw.
++        let commit_scissored = |dev: *mut NmV2Device| -> (i32, u64) {
++            let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
++            if nm_v2_batch_create(dev, &mut b) != NM_V2_OK {
++                return (NM_V2_ERR_FAULT, 0);
++            }
++            let rc1 = nm_v2_batch_begin_render_pass(b, &rp_sysmem);
++            let rc2 = nm_v2_batch_set_viewport_scissor(b, 0.0, 64.0, 64.0, -64.0, 0.0, 1.0, 0, 0, 64, 64, 0);
++            let rc3 = nm_v2_batch_draw_primitives(b, PrimitiveType::TriangleList as u32, 0, 3, 1, 0);
++            let rc4 = nm_v2_batch_end_render_pass(b);
++            let mut fence = 0u64;
++            let rc5 = nm_v2_batch_commit(dev, b, &mut fence);
++            let rc6 = if rc5 == NM_V2_OK {
++                nm_v2_wait_fence(dev, fence, 1_000_000_000)
++            } else {
++                rc5
++            };
++            nm_v2_batch_destroy(b);
++            let rc = [rc1, rc2, rc3, rc4, rc5, rc6]
++                .into_iter()
++                .find(|&r| r != NM_V2_OK)
++                .unwrap_or(NM_V2_OK);
++            (rc, fence)
++        };
++        // Copy/blit-only submit (fill).
++        let commit_blit = |dev: *mut NmV2Device| -> (i32, u64) {
++            let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
++            if nm_v2_batch_create(dev, &mut b) != NM_V2_OK {
++                return (NM_V2_ERR_FAULT, 0);
++            }
++            let rc1 = nm_v2_batch_blit_fill_buffer(
++                b,
++                buf.token_id,
++                buf.token_generation,
++                buf.token_kind,
++                buf.token_flags,
++                0,
++                64,
++                0x11223344,
++            );
++            let mut fence = 0u64;
++            let rc2 = nm_v2_batch_commit(dev, b, &mut fence);
++            let rc3 = if rc2 == NM_V2_OK {
++                nm_v2_wait_fence(dev, fence, 1_000_000_000)
++            } else {
++                rc2
++            };
++            nm_v2_batch_destroy(b);
++            let rc = [rc1, rc2, rc3]
++                .into_iter()
++                .find(|&r| r != NM_V2_OK)
++                .unwrap_or(NM_V2_OK);
++            (rc, fence)
++        };
++        // Clear-only pass submit: Clear load, no draws.
++        let commit_clear = |dev: *mut NmV2Device| -> (i32, u64) {
++            let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
++            if nm_v2_batch_create(dev, &mut b) != NM_V2_OK {
++                return (NM_V2_ERR_FAULT, 0);
++            }
++            let rc1 = nm_v2_batch_begin_render_pass(b, &rp_sysmem);
++            let rc2 = nm_v2_batch_end_render_pass(b);
++            let mut fence = 0u64;
++            let rc3 = nm_v2_batch_commit(dev, b, &mut fence);
++            let rc4 = if rc3 == NM_V2_OK {
++                nm_v2_wait_fence(dev, fence, 1_000_000_000)
++            } else {
++                rc3
++            };
++            nm_v2_batch_destroy(b);
++            let rc = [rc1, rc2, rc3, rc4]
++                .into_iter()
++                .find(|&r| r != NM_V2_OK)
++                .unwrap_or(NM_V2_OK);
++            (rc, fence)
++        };
++
++        // 1. Enabled: one submit per class lands in its bucket exactly once;
++        // submit/fence counts are the plain commit counts (no extra submits).
++        let (rc_s, f_s) = commit_scissored(dev);
++        let (rc_b, f_b) = commit_blit(dev);
++        let (rc_c, f_c) = commit_clear(dev);
++        assert_eq!((rc_s, rc_b, rc_c), (NM_V2_OK, NM_V2_OK, NM_V2_OK));
++        assert!(f_s > 0 && f_b > f_s && f_c > f_b);
++        let snap = telemetry(dev);
++        assert_eq!(snap.submit_count, 3);
++        assert_eq!(snap.gpu_class_sysmem_scissored_n, 1);
++        assert_eq!(snap.gpu_class_copy_blit_n, 1);
++        assert_eq!(snap.gpu_class_clear_only_n, 1);
++        assert_eq!(snap.gpu_class_sysmem_fb_fetch_n, 0);
++        assert_eq!(snap.gpu_class_blur_vfx_n, 0);
++        assert_eq!(snap.gpu_class_other_n, 0);
++        assert_eq!(total_class_n(&snap), 3);
++        // Single sample: sum == max (either may be 0 us on the fast mock).
++        assert_eq!(
++            snap.gpu_class_sysmem_scissored_sum_us,
++            snap.gpu_class_sysmem_scissored_max_us
++        );
++
++        // 2. Off-switch: with NATIVE_METAL_DISABLE_GPU_CLASS=1 a submit still
++        // submits (new fence, submit_count moves) but no bucket changes.
++        // Results captured while set, asserted after removal.
++        let snap_before_off = telemetry(dev);
++        let mut b_off: *mut NmV2CommandBatch = core::ptr::null_mut();
++        let rc_create = nm_v2_batch_create(dev, &mut b_off);
++        let rc1_off = nm_v2_batch_begin_render_pass(b_off, &rp_sysmem);
++        let rc2_off = nm_v2_batch_set_viewport_scissor(b_off, 0.0, 64.0, 64.0, -64.0, 0.0, 1.0, 0, 0, 64, 64, 0);
++        let rc3_off = nm_v2_batch_draw_primitives(b_off, PrimitiveType::TriangleList as u32, 0, 3, 1, 0);
++        let rc4_off = nm_v2_batch_end_render_pass(b_off);
++        let mut f_off = 0u64;
++        // SAFETY: see the remove_var note above; restored immediately after.
++        unsafe { std::env::set_var("NATIVE_METAL_DISABLE_GPU_CLASS", "1") };
++        let rc_off = nm_v2_batch_commit(dev, b_off, &mut f_off);
++        let rc_wait_off = if rc_off == NM_V2_OK {
++            nm_v2_wait_fence(dev, f_off, 1_000_000_000)
++        } else {
++            rc_off
++        };
++        let snap_off = telemetry(dev);
++        unsafe { std::env::remove_var("NATIVE_METAL_DISABLE_GPU_CLASS") };
++        nm_v2_batch_destroy(b_off);
++        assert_eq!(
++            (
++                rc_create, rc1_off, rc2_off, rc3_off, rc4_off, rc_off, rc_wait_off
++            ),
++            (NM_V2_OK, NM_V2_OK, NM_V2_OK, NM_V2_OK, NM_V2_OK, NM_V2_OK, NM_V2_OK)
++        );
++        assert!(f_off > f_c, "disabled attribution must still submit a new fence");
++        assert_eq!(snap_off.submit_count, snap_before_off.submit_count + 1);
++        assert_eq!(total_class_n(&snap_off), total_class_n(&snap_before_off));
++        assert_eq!(
++            snap_off.gpu_class_sysmem_scissored_n,
++            snap_before_off.gpu_class_sysmem_scissored_n
++        );
++
++        // 3. Attribution is active again once the var is gone.
++        let (rc_s2, f_s2) = commit_scissored(dev);
++        assert_eq!(rc_s2, NM_V2_OK);
++        assert!(f_s2 > f_off);
++        let snap2 = telemetry(dev);
++        assert_eq!(snap2.gpu_class_sysmem_scissored_n, 2);
++        assert_eq!(snap2.submit_count, 5);
++
++        // 4. Telemetry reset clears the buckets too.
++        assert_eq!(nm_v2_device_reset_telemetry(dev), NM_V2_OK);
++        let snap3 = telemetry(dev);
++        assert_eq!(total_class_n(&snap3), 0);
++        assert_eq!(snap3.gpu_class_sysmem_scissored_sum_us, 0);
++        assert_eq!(snap3.gpu_class_sysmem_scissored_max_us, 0);
++
++        assert_eq!(
++            nm_v2_resource_destroy(dev, rt.token_id, rt.token_generation, rt.token_kind, rt.token_flags),
++            NM_V2_OK
++        );
++        assert_eq!(
++            nm_v2_resource_destroy(dev, buf.token_id, buf.token_generation, buf.token_kind, buf.token_flags),
++            NM_V2_OK
++        );
++        nm_v2_device_destroy(dev);
++    }
+ }
+-- 
+2.43.0
+
