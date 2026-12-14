@@ -1,0 +1,379 @@
+From c6380c310307550b3ac364096dad55a990caaf33 Mon Sep 17 00:00:00 2001
+From: iceland <iceland@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 13:15:34 +0200
+Subject: [PATCH] G-HM S12: sandbox-silent shader-cache guard
+ (nm-shcache-guard=0) and read-only pruning of never-written device buffers
+ (nm-ro-prune=0), branch-stack validation of cache entries
+
+S12-010 (yzddmr6 6979a232, SharedShaderCache.h, MIT): inside a Seatbelt-sandboxed process the probe for a writable
+shader-cache directory asks sandbox_check (path filter + NO_REPORT, resolved with dlsym) whether the exact create it is
+about to try is allowed, and skips the candidate silently when it is not; it asks only for the mkdir of a missing
+directory and the probe file, so a profile that allows only Metal-named files is judged on that file. When no directory
+is writable Mesa's own disk cache is disabled (MESA_SHADER_CACHE_DISABLE=true) so it does not probe $HOME/.cache.
+Off-word nm-shcache-guard=0 / NATIVE_METAL_DISABLE_SHCACHE_GUARD=1. The pack binding of yz 44ebb0f6 is already ours:
+every entry header and key carries the compiler revision (build tag over the whole patch series), the chip id and a
+SHA-256, and a mismatch is refused.
+
+S12-025 (NativeMetal 34db8dfff8, BSD-2-Clause-Patent, kaedehoshimi, A725 branch), generic parts only: (1) a device
+buffer argument declared writable that the shader never stores to or atomically updates is reported READ-only
+(bindless mode only; any global store keeps every binding as declared); off-word nm-ro-prune=0 /
+NATIVE_METAL_DISABLE_RO_PRUNE=1, whose off state has its own compiler revision (+noroprune) so cache entries never
+mix. (2) A cache entry with an odd branch stack or one above 64 (the emitter's kIr3MaxBranchstack) is refused at store
+and at load. Not taken from the A725 commits: texture presence UBO (needs the A725 descriptor slot 200 and runtime),
+A725 coherent-transition and 64-limit changes (A725 only; our limit is already 64), the GLES/IOSurface rework.
+
+Host: air_cache.cpp + mtlb_parser.cpp + test_air_cache_tag (new mode bstack) built and run: branch stack 0/2/64 stored,
+1/3/66/128 refused; write/read-back unchanged. air_to_nir.cpp, air_to_nir_cabi.cpp and the .mm are compiled by the CI.
+---
+ cpp/air-to-nir/src/air_cache.cpp              | 13 +++++-
+ cpp/air-to-nir/src/air_to_nir.cpp             | 36 ++++++++++++++++
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp        | 12 +++++-
+ cpp/air-to-nir/src/nm_words.hpp               | 43 +++++++++++++++++++
+ cpp/air-to-nir/tests/test_air_cache_tag.cpp   | 20 +++++++++
+ .../NativeAdrenoMetalV2.mm                    | 30 +++++++++++++
+ 6 files changed, 150 insertions(+), 4 deletions(-)
+ create mode 100644 cpp/air-to-nir/src/nm_words.hpp
+
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index f70d7a6..0c2393d 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -26,6 +26,14 @@
+ #include <unistd.h>
+ #include <vector>
+ 
++// iceland S12-025 (lane G-HM), method from NativeMetal 34db8dfff8 (BSD-2-Clause-Patent, kaedehoshimi): a cache entry
++// whose branch stack is odd or above the emitter's limit is corrupt and is refused, never loaded into the pipeline
++// state. The field is 2-aligned (air_to_nir_cabi.h, ir3_shader_branchstack_hw) and the A840 emitter refuses a value above
++// kIr3MaxBranchstack = 64 (pm4_a740/ib_writer.hpp), so both numbers are the repository's own. Pure validation of
++// stored data: a valid entry is unaffected, so this has no off-word.
++static constexpr uint32_t kCacheMaxBranchstack = 64u;
++static inline bool branchstack_valid(uint32_t bs) { return bs <= kCacheMaxBranchstack && (bs & 1u) == 0u; }
++
+ namespace {
+ 
+ constexpr uint32_t kCacheMagic = 0x43414D4Eu; // "NMAC" LE
+@@ -750,7 +758,7 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
+     }
+ 
+     const NmAirReflection &r = shader->reflection;
+-    if (r.binary_bytes != shader->ir3_byte_count ||
++    if (r.binary_bytes != shader->ir3_byte_count || !branchstack_valid(r.branchstack) ||
+         r.binding_count > 4096u || r.input_count > 1024u || r.output_count > 1024u ||
+         r.func_constant_count > 4096u || r.ubo_range_count > 4096u ||
+         r.inline_sampler_count > 256u || r.imm_word_count > 65536u ||
+@@ -998,7 +1006,8 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
+     if (file_rev != expected_rev) return NM_AIR_CACHE_ERR_MISMATCH;
+ 
+     NmAirReflection &r = out_shader->reflection;
+-    if (!deserialize_reflection_scalars(rd, r) || r.binary_bytes != ir3_len || r.chip_id != chip_id) {
++    if (!deserialize_reflection_scalars(rd, r) || r.binary_bytes != ir3_len || r.chip_id != chip_id ||
++        !branchstack_valid(r.branchstack)) {
+         nm_air_shader_free(out_shader);
+         return NM_AIR_CACHE_ERR_CORRUPT;
+     }
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 159dfd0..cc27e09 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ #include "air_to_nir_internal.hpp"
++#include "nm_words.hpp"
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -616,6 +617,7 @@ public:
+             meta_.bindings.push_back(vb);
+         }
+ 
++        prune_unwritten_device_buffer_access();
+         out.status = NM_AIR_OK;
+         out.nir = b_.shader;
+         out.meta = std::move(meta_);
+@@ -653,6 +655,30 @@ private:
+     std::unordered_map<const nir_variable *, std::vector<uint64_t>> local_alloca_ptr_offsets_;
+     std::unordered_set<const AirModule *> initialized_mods_;
+     std::unordered_set<uint64_t> recorded_bindings_;
++    // iceland S12-025 (lane G-HM), method from NativeMetal 34db8dfff8 (BSD-2-Clause-Patent, kaedehoshimi, A725 branch),
++    // adapted to the A840 bindless descriptor path: a device buffer argument the shader declares writable but never
++    // stores to or atomically updates is reported READ-only. Every NIR write to a device buffer goes through one of
++    // the sites that call note_device_write()/note_global_write(); a global (GlobalAddr) store may reach any buffer,
++    // so one of those keeps every binding as declared. Only in bindless mode (desc_slot names the descriptor there).
++    // Built in (1); off: boot word nm-ro-prune=0 or NATIVE_METAL_DISABLE_RO_PRUNE=1 (the compiler revision then
++    // carries "+noroprune", so the cache never mixes the two).
++    std::unordered_set<uint32_t> written_ssbo_slots_;
++    bool has_global_store_ = false;
++    void note_device_write(const PointerRef &p) { written_ssbo_slots_.insert(p.desc_slot); }
++    void note_global_write() { has_global_store_ = true; }
++
++    void prune_unwritten_device_buffer_access() {
++        if (!opts_.bindless || has_global_store_) return;
++        if (nm_air_ro_prune_off()) return;
++        for (auto &b : meta_.bindings) {
++            if (b.kind == NM_AIR_BIND_BUFFER_DEVICE &&
++                (b.access & NM_AIR_ACCESS_WRITE) != 0u &&
++                written_ssbo_slots_.count(b.desc_slot) == 0u) {
++                b.access = (b.access & ~static_cast<uint32_t>(NM_AIR_ACCESS_WRITE)) |
++                           static_cast<uint32_t>(NM_AIR_ACCESS_READ);
++            }
++        }
++    }
+ 
+     bool ptr_base_matches_result_ptr_type(const PointerRef &base, uint32_t res_ptr_tid) const {
+         if (!cur_mod_ || res_ptr_tid >= cur_mod_->types.size()) return true;
+@@ -3460,6 +3486,7 @@ private:
+                 gidx.write_mask = 0x3u;
+                 gidx.align_mul = std::max(4u, align);
+                 gidx.align_offset = 0;
++                note_global_write();
+                 _nir_build_store_global(&b_, pair, addr, gidx);
+                 return true;
+             }
+@@ -3472,6 +3499,7 @@ private:
+                 idx.write_mask = 0x3u;
+                 idx.align_mul = std::max(4u, align);
+                 idx.align_offset = 0;
++                note_device_write(ptr);
+                 _nir_build_store_ssbo(&b_, pair, buf, off, idx);
+                 return true;
+             }
+@@ -3580,6 +3608,7 @@ private:
+                 gidx.write_mask = wrmask;
+                 gidx.align_mul = eff_align;
+                 gidx.align_offset = 0;
++                note_global_write();
+                 _nir_build_store_global(&b_, sv, addr, gidx);
+             } else {
+                 for (uint32_t ci = 0; ci < nc; ) {
+@@ -3592,6 +3621,7 @@ private:
+                     gidx.write_mask = (1u << chunk) - 1u;
+                     gidx.align_mul = eff_align;
+                     gidx.align_offset = 0;
++                    note_global_write();
+                     _nir_build_store_global(&b_, cv, caddr, gidx);
+                     ci += chunk;
+                 }
+@@ -3606,6 +3636,7 @@ private:
+             idx.write_mask = wrmask;
+             idx.align_mul = eff_align;
+             idx.align_offset = 0;
++            note_device_write(ptr);
+             _nir_build_store_ssbo(&b_, sv, buf, off, idx);
+             return true;
+         }
+@@ -3981,6 +4012,7 @@ private:
+             nir_def *addr = effective_global_va(ptr);
+             struct _nir_global_atomic_indices gidx{};
+             gidx.atomic_op = aop;
++            note_global_write();
+             out_def = _nir_build_global_atomic(&b_, val->bit_size, addr, val, gidx);
+             return true;
+         }
+@@ -3991,6 +4023,7 @@ private:
+                                       : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
+         struct _nir_ssbo_atomic_indices idx{};
+         idx.atomic_op = aop;
++        note_device_write(ptr);
+         out_def = _nir_build_ssbo_atomic(&b_, val->bit_size, buf, off, val, idx);
+         return true;
+     }
+@@ -4047,6 +4080,7 @@ private:
+             nir_def *addr = effective_global_va(ptr);
+             struct _nir_global_atomic_swap_indices gidx{};
+             gidx.atomic_op = nir_atomic_op_cmpxchg;
++            note_global_write();
+             out_def = _nir_build_global_atomic_swap(&b_, cmp->bit_size, addr, cmp, nw, gidx);
+             return true;
+         }
+@@ -4057,6 +4091,7 @@ private:
+                                       : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
+         struct _nir_ssbo_atomic_swap_indices idx{};
+         idx.atomic_op = nir_atomic_op_cmpxchg;
++        note_device_write(ptr);
+         out_def = _nir_build_ssbo_atomic_swap(&b_, cmp->bit_size, buf, off, cmp, nw, idx);
+         return true;
+     }
+@@ -7879,6 +7914,7 @@ private:
+             out.error_detail = err_;
+             return out;
+         }
++        prune_unwritten_device_buffer_access();
+         out.status = NM_AIR_OK;
+         out.nir = b_.shader;
+         out.meta = std::move(meta_);
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 6ff5612..e4e40f1 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -5,6 +5,7 @@
+ #include "air_to_nir/compiler_revision.h"
+ #include "air_to_nir/mtlb_parser.hpp"
+ #include "air_to_nir_internal.hpp"
++#include "nm_words.hpp"
+ 
+ #include <algorithm>
+ #include <cstdio>
+@@ -370,8 +371,15 @@ int nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler) {
+ const char *nm_air_compiler_revision(void) {
+     const bool no_alias = alias_rt_disabled();
+     const bool no_pre = preamble_consts_disabled();
+-    if (no_pre) return no_alias ? kRevisionNoAliasRtNoPre : kRevisionAliasRtNoPre;
+-    return no_alias ? kRevisionNoAliasRtPre : kRevisionAliasRtPre;
++    const char *base = no_pre ? (no_alias ? kRevisionNoAliasRtNoPre : kRevisionAliasRtNoPre)
++                              : (no_alias ? kRevisionNoAliasRtPre : kRevisionAliasRtPre);
++    // iceland S12-025: the read-only pruning of never-written device buffers changes the reflection a shader
++    // compiles to, so the word's off state gets its own cache revision (on = the revision of before, unchanged).
++    if (nm_air_ro_prune_off()) {
++        static const std::string off_rev = std::string(base) + "+noroprune";
++        return off_rev.c_str();
++    }
++    return base;
+ }
+ 
+ // iceland RENDER (0044). Built in (1). Off: the boot-line word nm-imm-preamble=0 (every process; read once from
+diff --git a/cpp/air-to-nir/src/nm_words.hpp b/cpp/air-to-nir/src/nm_words.hpp
+new file mode 100644
+index 0000000..a2c8c59
+--- /dev/null
++++ b/cpp/air-to-nir/src/nm_words.hpp
+@@ -0,0 +1,43 @@
++// SPDX-License-Identifier: MIT
++// iceland S12 (lane G-HM): one reader for the boot-line off-words of the compiler library. A word is whole-word matched
++// in kern.bootargs (a named sysctl, never a full dump), as nm_air_a840_imm_preamble_enabled does; the env name turns
++// the same switch off for one process. Both are read once per process by the caller (function-local static).
++#ifndef NM_AIR_WORDS_HPP
++#define NM_AIR_WORDS_HPP
++
++#include <cstdlib>
++#include <cstring>
++#if defined(__APPLE__)
++#include <sys/sysctl.h>
++#endif
++
++namespace nm_air_words {
++
++// True when `off_word` (for example "nm-ro-prune=0") is on the boot line as a whole word, or `env` is "1".
++inline bool off(const char *off_word, const char *env) {
++#if defined(__APPLE__)
++    char args[2048];
++    size_t len = sizeof(args) - 1;
++    if (sysctlbyname("kern.bootargs", args, &len, nullptr, 0) == 0) {
++        args[(len < sizeof(args)) ? len : (sizeof(args) - 1)] = '\0';
++        const size_t wordLen = std::strlen(off_word);
++        for (const char *w = std::strstr(args, off_word); w; w = std::strstr(w + 1, off_word)) {
++            const bool startsWord = (w == args) || (w[-1] == ' ');
++            const char after = w[wordLen];
++            if (startsWord && (after == '\0' || after == ' ')) return true;
++        }
++    }
++#endif
++    const char *e = env ? std::getenv(env) : nullptr;
++    return e && e[0] == '1';
++}
++
++} // namespace nm_air_words
++
++// S12-025: read-only pruning of never-written device buffer arguments (air_to_nir.cpp). Read once per process.
++inline bool nm_air_ro_prune_off() {
++    static const bool v = nm_air_words::off("nm-ro-prune=0", "NATIVE_METAL_DISABLE_RO_PRUNE");
++    return v;
++}
++
++#endif
+diff --git a/cpp/air-to-nir/tests/test_air_cache_tag.cpp b/cpp/air-to-nir/tests/test_air_cache_tag.cpp
+index c4d8d36..cfde713 100644
+--- a/cpp/air-to-nir/tests/test_air_cache_tag.cpp
++++ b/cpp/air-to-nir/tests/test_air_cache_tag.cpp
+@@ -105,6 +105,26 @@ int main(int argc, char **argv) {
+         std::printf("KEY %s\n", mine.hex);
+         return 0;
+     }
++    if (mode == "bstack") {
++        // iceland S12-025: a branch stack the emitter would refuse (odd, or above 64) is not stored; 0, 2 and 64 are.
++        const uint32_t cases[] = {0u, 2u, 64u, 1u, 3u, 66u, 128u};
++        bool ok = true;
++        for (uint32_t bs : cases) {
++            NmAirCompiledShader sh{};
++            sh.ir3_bytes = gIr3;
++            sh.ir3_byte_count = sizeof(gIr3);
++            sh.reflection.chip_id = kChip;
++            sh.reflection.binary_bytes = sizeof(gIr3);
++            sh.reflection.branchstack = bs;
++            const NmAirCacheStatus s = nm_air_cache_store(argv[2], &mine, &sh);
++            const bool want = (bs <= 64u && (bs & 1u) == 0u);
++            const bool got = (s == NM_AIR_CACHE_STORED);
++            std::printf("bstack %u: store %s (expected %s)\n", bs, got ? "STORED" : "refused", want ? "STORED" : "refused");
++            if (got != want) ok = false;
++        }
++        std::printf(ok ? "PASS: branch-stack validation\n" : "FAIL\n");
++        return ok ? 0 : 1;
++    }
+     if (argc < 4) return 2;
+     NmAirCacheKey theirs{};
+     if (!hex_key(argv[3], theirs)) { std::fprintf(stderr, "FAIL: bad key hex\n"); return 1; }
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 45d55da..3160a33 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -439,6 +439,32 @@ static BOOL nm_v2_log_cache_enabled(void) {
+     return sEnabled;
+ }
+ 
++static bool nm_v2_nmx_switch_on(const char *env, const char *offWord);  // defined with the NMX switches below
++
++// iceland S12-010 (lane G-HM), method from yzddmr6 6979a232 (SharedShaderCache.h, MIT): inside a Seatbelt-sandboxed
++// process ask sandbox_check (SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, so a "no" is silent and writes no sandbox
++// denial to the log) whether the exact create about to be tried is allowed, and skip the candidate directory when it
++// is not. It is asked only for the two operations the probe really does (mkdir of a missing directory, creating the
++// probe file), never for the directory itself, so a profile that allows only the Metal-named files in a subtree
++// (the gpu.sb allow-metal-shader-cache rule) is judged on the file it permits. An unsandboxed process (sandbox_check
++// without a path returns 1 only when sandboxed) and a process without the symbol behave exactly as before.
++// Built in (1); off: boot word nm-shcache-guard=0 or NATIVE_METAL_DISABLE_SHCACHE_GUARD=1.
++static bool nm_v2_shcache_guard_on(void) {
++    static const bool on = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_SHCACHE_GUARD", "nm-shcache-guard=0");
++    return on;
++}
++static bool nm_v2_shcache_create_denied(const char *path) {
++    if (!path || path[0] == '\0' || !nm_v2_shcache_guard_on()) return false;
++    typedef int (*nm_sandbox_check_fn)(pid_t, const char *, int, ...);
++    static nm_sandbox_check_fn fn = (nm_sandbox_check_fn)dlsym(RTLD_DEFAULT, "sandbox_check");
++    if (!fn) return false;
++    static const bool sandboxed = (fn(getpid(), NULL, 0) == 1);
++    if (!sandboxed) return false;
++    const int kFilterPath = 1;                  // SANDBOX_FILTER_PATH
++    const int kNoReport = 0x40000000;           // SANDBOX_CHECK_NO_REPORT
++    return fn(getpid(), "file-write-create", kFilterPath | kNoReport, path) != 0;
++}
++
+ static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const char *metalFilePrefix) {
+     if (!dir || dir.length == 0) return NO;
+     const char *utf8 = dir.fileSystemRepresentation;
+@@ -449,6 +475,7 @@ static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const cha
+     BOOL isDir = NO;
+     const BOOL exists = [fm fileExistsAtPath:dir isDirectory:&isDir];
+     if (!exists) {
++        if (nm_v2_shcache_create_denied(utf8)) return NO;  // S12-010: the sandbox says no to the mkdir, silently
+         // Pass attributes:nil so NSFileManager does not follow mkdir() with chmod(),
+         // which Seatbelt profiles like Chromium gpu.sb deny (file-write-mode).
+         NSError *mkErr = nil;
+@@ -475,6 +502,7 @@ static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const cha
+                      utf8, (int)getpid(), (unsigned)arc4random());
+     }
+     if (n <= 0 || (size_t)n >= sizeof(probePath)) return NO;
++    if (nm_v2_shcache_create_denied(probePath)) return NO;  // S12-010: same, for the probe file
+     const int fd = open(probePath, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+     if (fd < 0) return NO;
+     close(fd);
+@@ -561,6 +589,8 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
+     NSString *varTmp = [NSString stringWithFormat:@"/var/tmp/%@-%u", subName, (unsigned)getuid()];
+     if (tryDir(varTmp, nullptr, NO)) return varTmp;
+ 
++    // S12-010: no writable cache directory in this sandbox; keep Mesa's own disk cache from probing $HOME/.cache.
++    if (nm_v2_shcache_guard_on()) setenv("MESA_SHADER_CACHE_DISABLE", "true", 0);
+     if (nm_v2_log_cache_enabled()) {
+         fprintf(stderr, "[NM-V2 pid=%d] cache[%s] -> NONE (sandbox denied all candidates)\n",
+                 (int)getpid(), subName.UTF8String ?: "");
+-- 
+2.43.0
+
