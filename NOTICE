@@ -232,6 +232,19 @@ LICENSE-BASIS.md.
     nm-fast-submit-end=0, nm-useresrc-sp=0, nm-cstex-membarrier=0); 0114 and 0115 are pure compiler fixes.
     Copyright (c) its authors (huanmeng and the NativeMetal contributors). MIT licence (text below).
 
+24. Patch 0123 (S12-010, S12-025; lane G-HM) takes two methods. The sandbox-silent shader-cache guard follows
+    yzddmr6/onepluspad-2pro-macos 6979a232 (SharedShaderCache.h, "SPDX-License-Identifier: MIT": sandbox_check with
+    the path filter and NO_REPORT before a cache directory is created, MESA_SHADER_CACHE_DISABLE when none is
+    writable); our probe asks it only for the two creates it really does, and resolves sandbox_check with dlsym.
+    The read-only pruning of device buffer arguments that are never written and the branch-stack validation of cache
+    entries follow UniXNU/NativeMetal 34db8dfff8 (kaedehoshimi, A725 branch; the files carry
+    "SPDX-License-Identifier: BSD-2-Clause-Patent", so used under BSD-2-Clause-Patent, text below); the limit 64 and the
+    2-aligned field are this repository's own (kIr3MaxBranchstack, air_to_nir_cabi.h). Off words nm-shcache-guard=0
+    and nm-ro-prune=0 (NATIVE_METAL_DISABLE_SHCACHE_GUARD=1, NATIVE_METAL_DISABLE_RO_PRUNE=1); the off state of the
+    second has its own compiler revision (+noroprune). Not taken from the same A725 commits: the texture presence
+    mask (A725 descriptor slot), the A725 coherent-transition and limit changes, the GLES / IOSurface rework.
+    Copyright (c) its authors (yzddmr6, kaedehoshimi and the NativeMetal contributors).
+
 Changes in patches/nativemetal-nm/0001-0059 (no 0013 and 0023 since 8 Dec 2026) are by the iceland project,
 except patch 0036, which is the commit of item 14 by its own author (patch 0001 imports item 2; patch 0025
 ports item 6; patches 0048-0050 restore item 20's code of item 1), and are offered
