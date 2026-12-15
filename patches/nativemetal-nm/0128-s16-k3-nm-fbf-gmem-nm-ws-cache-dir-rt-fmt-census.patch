@@ -1,0 +1,184 @@
+From 2f253b7b164bb0497a056f78a02404924c968ef8 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 11:30:52 +0200
+Subject: [PATCH] S16 K3: nm-fbf-gmem planner override (default off),
+ nm-ws-cache-dir, nmv2-rt-fmt census
+
+---
+ .../NativeAdrenoMetalV2.mm                    | 72 ++++++++++++++++++-
+ rust/metal-plan/src/batch_builder.rs          | 41 ++++++++++-
+ 2 files changed, 111 insertions(+), 2 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 1b9b608..ac35a63 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -679,6 +679,23 @@ static const char *nm_v2_air_cache_dir(void) {
+         // Publish WindowServer's compiled IR3 shaders into air-v3 so every sandboxed client
+         // (WebKit.GPU, Safari, Finder, iconservicesagent) gets instant cross-process cache hits.
+         const uid_t euid = geteuid();
++        // S16 K3 GN-06: WindowServer's persistent AIR cache. Where nothing created /private/var/tmp/NMAdrenoMetal.cache
++        // (no kernel view and no installer on this tablet; boot 2 then started cold, which is the cold-compile spike
++        // class of the commit tail), the writer makes it itself, once, mode 0755, unless the sandbox says no to that
++        // exact create (the S12-010 sandbox_check, silent). /private/var/tmp survives a reboot, so the .nmir3 entries
++        // (keyed by the build tag, patch 0032, so a stale entry never hits another binary) are there on the next boot.
++        // Method: caihong ff3f7ef's persistent system shader cache (BSD-2-Clause-Patent) and the existing writer above.
++        // Built in (1); off: boot word nm-ws-cache-dir=0 or NATIVE_METAL_DISABLE_WS_CACHE_DIR=1.
++        if (euid == 88u &&
++            nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_WS_CACHE_DIR", "nm-ws-cache-dir=0") &&
++            access("/private/var/tmp/NMAdrenoMetal.cache", F_OK) != 0 &&
++            !nm_v2_shcache_create_denied("/private/var/tmp/NMAdrenoMetal.cache")) {
++            NSError *mkErr0 = nil;
++            (void)[fm createDirectoryAtPath:@"/private/var/tmp/NMAdrenoMetal.cache"
++                withIntermediateDirectories:NO
++                                 attributes:@{NSFilePosixPermissions: @0755}
++                                      error:&mkErr0];
++        }
+         if ((euid == 88u || euid == 0u) &&
+             access("/private/var/tmp/NMAdrenoMetal.cache", W_OK | X_OK) == 0) {
+             NSString *sysWrite = @"/private/var/tmp/NMAdrenoMetal.cache/air-v3";
+@@ -3067,6 +3084,25 @@ __attribute__((constructor)) static void nm_v2_fps2_bridges(void) {
+     if (getenv("NM_A840_AUTOTUNE_LEARN") == nullptr && nm_v2_boot_word_present("nm-autotune-learn=1"))
+         setenv("NM_A840_AUTOTUNE_LEARN", "1", 0);
+ }
++// S16 K3 GN-04 step 2 (nm-fbf-gmem): the A840 WindowServer framebuffer-fetch passes go back to the GMEM decision
++// (planner: batch_builder.rs fbf_gmem_override) and their fragment -> fragment render-target barriers are
++// framebuffer-fetch-only again (upstream OPT-NM1) instead of the 0039 drain, which would downgrade the pass to sysmem
++// anyway. Default off until the cfbf A/B passes; on with the boot word nm-fbf-gmem=1, which this bridge translates to
++// NM_A840_FBF_GMEM=1 at dylib load (the planner reads that), or with that env var for one process (exec_env). An
++// explicit NATIVE_METAL_FORCE_SYSMEM=1 keeps sysmem and the drain. Off: NM_A840_FBF_GMEM=0 or no word, the stream of
++// the build before this patch.
++__attribute__((constructor)) static void nm_v2_fbf_gmem_bridge(void) {
++    if (getenv("NM_A840_FBF_GMEM") == nullptr && nm_v2_boot_word_present("nm-fbf-gmem=1"))
++        setenv("NM_A840_FBF_GMEM", "1", 0);
++}
++static bool nm_v2_fbf_gmem_on(void) {
++    static const bool on = []() {
++        const char *e = getenv("NM_A840_FBF_GMEM");
++        const char *f = getenv("NATIVE_METAL_FORCE_SYSMEM");
++        return e != nullptr && e[0] == '1' && !(f != nullptr && f[0] == '1');
++    }();
++    return on;
++}
+ // iceland NMX (patch 0039): on the Adreno 840 every render-encoder memory barrier is a full drain. Upstream's OPT-NM1
+ // sends a fragment -> fragment render-target barrier (RenderBox's in-encoder coverage read-back, -textureBarrier) as a
+ // framebuffer-fetch-only barrier: the pass may stay in GMEM, where only WFI + UCHE invalidate run (a shader that
+@@ -28881,7 +28917,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+             const uint32_t hints = ((scope & MTLBarrierScopeTextures) != 0) ? (1u | 2u | 32u) : 4u;
+             rc = nm_v2_batch_barrier_scoped(_cmdBuf->_batch, 1u, 1u, src, dst, hints);
+         } else {
+-            rc = nm_v2_batch_barrier(_cmdBuf->_batch, nm_v2_render_barrier_flush_arg(fbFetchOnly, drain), 1u);
++            // nm-fbf-gmem: an fb-fetch-only barrier is not drained when the planner may keep the pass in GMEM.
++            const bool drainThis = drain && !(fbFetchOnly && nm_v2_fbf_gmem_on());
++            rc = nm_v2_batch_barrier(_cmdBuf->_batch, nm_v2_render_barrier_flush_arg(fbFetchOnly, drainThis), 1u);
+         }
+         if (rc != NM_V2_OK) {
+             [self _recordError:rc message:@"render memoryBarrier failed"];
+@@ -33334,6 +33372,38 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+            (desc.usage & MTLTextureUsageRenderTarget) != 0) &&
+           (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless ||
+            isSharedRtUbwc)));
++    // S16 K3 GN-08 (cubwc16 "log the formats first"): the A840 layout already gives 1x Private/Memoryless RGBA16F and
++    // RGB10A2 / BGR10A2 colour targets UBWC 4.0 (ubwc_a740.cpp base_cpp_ubwc lists them; Mesa fd6_layout.c, MIT, has
++    // no format exclusion for them). What decides is the eligibility above, so a census of the first targets of each
++    // wide-colour format says whether the WindowServer ones are eligible, or fall out for storage mode / usage / size
++    // (an IOSurface or Shared target stays linear). One os_log line per (format, storage mode, eligible, usage) the
++    // first time it is seen, 24 lines per process at most:
++    //   nmv2-rt-fmt fmt=<NM_FMT> <w>x<h> mode=<storage> usage=<MTLTextureUsage> ubwc=<0|1>
++    // Log only: no word (nothing to switch), no change of layout.
++    if (!isDepthStencil && sampleCount == 1 &&
++        (fmt == NM_FMT_RGBA16_FLOAT || fmt == NM_FMT_RGB10A2_UNORM || fmt == NM_FMT_RGB10A2_UINT ||
++         fmt == NM_FMT_BGR10A2_UNORM || fmt == NM_FMT_BGR10_XR_UNORM || fmt == NM_FMT_BGR10_XR_SRGB)) {
++        static std::atomic<uint32_t> sRtFmtSeen{0u};
++        const uint32_t key = ((uint32_t)(fmt & 0x3Fu)) | (((uint32_t)desc.storageMode & 0x7u) << 6) |
++                             (ubwcEligible ? (1u << 9) : 0u) |
++                             (((desc.usage & MTLTextureUsageRenderTarget) != 0) ? (1u << 10) : 0u);
++        // 24 distinct keys at most; the table is tiny, a linear scan of a lock-free array.
++        static std::atomic<uint32_t> sKeys[24];
++        bool seen = false;
++        const uint32_t n = sRtFmtSeen.load(std::memory_order_relaxed);
++        for (uint32_t i = 0; i < n && i < 24u; ++i) {
++            if (sKeys[i].load(std::memory_order_relaxed) == key + 1u) { seen = true; break; }
++        }
++        if (!seen) {
++            const uint32_t slot = sRtFmtSeen.fetch_add(1u, std::memory_order_relaxed);
++            if (slot < 24u) {
++                sKeys[slot].store(key + 1u, std::memory_order_relaxed);
++                os_log(nm_v2_os_log(), "nmv2-rt-fmt fmt=%u %lux%lu mode=%lu usage=%lu ubwc=%u", (unsigned)fmt,
++                       (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.storageMode,
++                       (unsigned long)desc.usage, ubwcEligible ? 1u : 0u);
++            }
++        }
++    }
+     if (ubwcEligible &&
+         nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                      (uint32_t)sampleCount, (uint32_t)mips, 1, &ubwc) == NM_EMIT_OK) {
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 6bcad01..8512a70 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -31,6 +31,24 @@ fn disable_cs_tex_membarrier_from(value: Option<&str>) -> bool {
+     matches!(value, Some(v) if !v.is_empty() && v != "0")
+ }
+ 
++/// S16 K3 GN-04 step 2: framebuffer-fetch passes the encoder defaulted to sysmem return to the GMEM decision on the
++/// A840. Default off until the cfbf A/B passes: on with `NM_A840_FBF_GMEM=1` (the ObjC boot word `nm-fbf-gmem=1`
++/// sets it at dylib load); off again with `NM_A840_FBF_GMEM=0`. An explicit `NATIVE_METAL_FORCE_SYSMEM=1` wins.
++fn fbf_gmem_enabled_from(on: Option<&str>, force_sysmem: Option<&str>) -> bool {
++    matches!(on, Some("1")) && !matches!(force_sysmem, Some("1"))
++}
++
++#[inline]
++fn fbf_gmem_enabled() -> bool {
++    static FLAG: OnceLock<bool> = OnceLock::new();
++    *FLAG.get_or_init(|| {
++        fbf_gmem_enabled_from(
++            std::env::var("NM_A840_FBF_GMEM").ok().as_deref(),
++            std::env::var("NATIVE_METAL_FORCE_SYSMEM").ok().as_deref(),
++        )
++    })
++}
++
+ /// Compute-texture membarrier off-switch (`NATIVE_METAL_DISABLE_CS_TEX_MEMBARRIER`;
+ /// the ObjC boot word `nm-cstex-membarrier=0` sets it to "1" at dylib load).
+ #[inline]
+@@ -4421,7 +4439,22 @@ impl CommandPlan {
+                         // cleanly auto-downgrade to SYSMEM when GMEM budget overflows.
+                         // Why this pass ends up in SYSMEM, for refusal messages further down.
+                         let mut sysmem_reason: &'static str = "sysmem requested by the encoder";
+-                        if rp.render_mode == RenderMode::Gmem {
++                        // S16 K3 GN-04 step 2 (nm-fbf-gmem): on the A840 a framebuffer-fetch pass the encoder
++                        // defaulted to sysmem (the WindowServer default of 0045) goes back to the GMEM decision.
++                        // Method: Turnip's preference for GMEM where a pass reads its own attachment (the
++                        // sysmem path needs a flush per overlapping primitive, sysmem_feedback_single_prim_mode)
++                        // and NativeMetal's own OPT-NM1 (fb-fetch-only barrier stays in GMEM). Adapted: only
++                        // 1x passes with a colour attachment, no general mid-pass barrier; everything else keeps
++                        // the encoder's sysmem. Default off, on with the boot word nm-fbf-gmem=1
++                        // (NM_A840_FBF_GMEM=1 in the environment); an explicit NATIVE_METAL_FORCE_SYSMEM=1 wins.
++                        let fbf_gmem_override = rp.render_mode == RenderMode::Sysmem
++                            && fbf_gmem_enabled()
++                            && self.chip_id == 0x4405_0a31
++                            && has_fb_fetch_barrier
++                            && samples <= 1
++                            && rp.color_attachments.iter().any(|a| a.texture.id != 0)
++                            && !has_pass_flag(pass_flags, pass_id, PASS_FLAG_MIDPASS_BARRIER);
++                        if rp.render_mode == RenderMode::Gmem || fbf_gmem_override {
+                             let has_feedback =
+                                 has_pass_flag(pass_flags, pass_id, PASS_FLAG_SELF_FEEDBACK);
+                             let check_refs: Vec<GmemAttachmentCheck<'_>> =
+@@ -10767,6 +10800,12 @@ mod occlusion_query_tests {
+         assert!(!disable_cs_tex_membarrier_from(Some("")));
+         assert!(!disable_cs_tex_membarrier_from(Some("0")));
+         assert!(disable_cs_tex_membarrier_from(Some("1")));
++        // nm-fbf-gmem: default off, on only with NM_A840_FBF_GMEM=1, never over an explicit force-sysmem.
++        assert!(!fbf_gmem_enabled_from(None, None));
++        assert!(!fbf_gmem_enabled_from(Some("0"), None));
++        assert!(fbf_gmem_enabled_from(Some("1"), None));
++        assert!(fbf_gmem_enabled_from(Some("1"), Some("0")));
++        assert!(!fbf_gmem_enabled_from(Some("1"), Some("1")));
+ 
+         let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+         let buf = reg_buf(&mut reg, 10, 4096);
+-- 
+2.43.0
+
