@@ -393,9 +393,17 @@ jobs:
           else
             cat "$out/nmgb-compile.txt"; rm -f "$out/nmgb"; echo "::warning::nm-gpubench did not compile for $TARGET"
           fi
-          for b in nmm5 nmgb; do
+          # S17 prep (S15-14 step 2): nmftz, the FP16 flush-to-zero / FMA probe (userland/nm-m5/nmftz.m, MIT, ours). A failing
+          # nmftz compile does not stop nmm5 / nmgb (reported in clients.json and as a warning).
+          if xcrun clang -target "$TARGET" -isysroot "$SDK_PATH" -std=c11 -O2 -fobjc-arc -Wall -Werror -Wno-deprecated-declarations \
+               -framework Foundation -framework Metal userland/nm-m5/nmftz.m -o "$out/nmftz" > "$out/nmftz-compile.txt" 2>&1; then
+            echo "nmftz built"
+          else
+            cat "$out/nmftz-compile.txt"; rm -f "$out/nmftz"; echo "::warning::nmftz did not compile for $TARGET"
+          fi
+          for b in nmm5 nmgb nmftz; do
             [ -f "$out/$b" ] || continue
-            id=org.iceland.nmm5; [ "$b" = nmgb ] && id=org.unixnu.nmgpubench
+            id=org.iceland.nmm5; [ "$b" = nmgb ] && id=org.unixnu.nmgpubench; [ "$b" = nmftz ] && id=org.iceland.nmftz
             codesign --force --sign - --pagesize 4096 --identifier "$id" "$out/$b"
             codesign --verify --strict "$out/$b"
             [ "$(xcrun lipo -archs "$out/$b")" = arm64e ] || { echo "::error::$b is not arm64e"; exit 1; }
@@ -406,9 +414,10 @@ jobs:
           import hashlib, json, os, re, sys
           out, nm = sys.argv[1], sys.argv[2]
           src = {'nmm5': 'userland/nm-m5/nmm5.m (this repository, MIT)',
-                 'nmgb': 'UniXNU/NativeMetal %s tools/nm-gpubench/nm_gpubench.mm (MIT)' % nm}
+                 'nmgb': 'UniXNU/NativeMetal %s tools/nm-gpubench/nm_gpubench.mm (MIT)' % nm,
+                 'nmftz': 'userland/nm-m5/nmftz.m (this repository, MIT)'}
           rows = []
-          for b in ('nmm5', 'nmgb'):
+          for b in ('nmm5', 'nmgb', 'nmftz'):
               p = os.path.join(out, b)
               if not os.path.exists(p):
                   rows.append({'name': b, 'built': False, 'source': src[b]})
