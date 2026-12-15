@@ -1,0 +1,329 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzak <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 21:08:25 +0200
+Subject: [PATCH 129/132] S16 K9 NMG-01 step 1: WindowServer submissions carry
+ a mark bit through the submit ABI (log only, no clock floor)
+
+NativeAdrenoAbiSubmit.reserved bit 30 (NATIVE_ADRENO_SUBMIT_WS_MARK 0x40000000; bit 31 is the scoped-import flag, 15:0 the
+import count, 29:16 stay zero) is set on every submit form (method 5 plain and scoped, 19, 21) of the WindowServer device,
+and only when the kernel advertises the new params flag NM_ABI_FLAG_WS_MARK (1024, the first free bit after 512). A kernel
+without the word never sets the flag, so NM never sends the bit to a kernel that would refuse it; an older NM sends no bit
+to a newer kernel. The kernel logs the GPU clock at each marked submit (icegpu_wsmark); nothing here changes what the GPU does.
+
+nm_v2_device_set_ws_mark (FFI) and XnuAdrenoBackend::set_ws_mark/ws_mark_active carry it; the mock transport records the
+reserved word and a unit test covers the four cases (old kernel, not asked, plain, Method 21 and 19).
+Built in (1); off: boot word nm-wsmark=0 or NATIVE_METAL_DISABLE_WS_MARK=1.
+
+Adaptation: onepluspad-2pro-macos userland/turnip patch 0013 (MIT, origin Droid-VM/UniXNU 527b8b7a) flags the compositor's
+submit queue DWV_SUBMITQUEUE_DEADLINE (0x80000000); only the mark is taken, on our own wire, and the floor (step 2) waits
+for the tablet data. NM-GAINS NMG-01.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../NativeAdrenoMetalV2.mm                    | 11 +++
+ objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h   |  3 +
+ rust/backend-xnu-adreno/src/abi.rs            | 10 +++
+ rust/backend-xnu-adreno/src/lib.rs            | 75 ++++++++++++++++++-
+ rust/backend-xnu-adreno/src/transport.rs      | 11 ++-
+ rust/native-metal-v2-ffi/src/lib.rs           | 18 +++++
+ 6 files changed, 122 insertions(+), 6 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index ac35a63..1c82960 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1622,6 +1622,17 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
+     const bool isCompositor =
+         (prog && (strcmp(prog, "WindowServer") == 0 || strcmp(prog, "backboardd") == 0));
+     (void)nm_v2_device_set_priority(_dev, isCompositor ? 0u : 2u, isCompositor ? 0u : 3u);
++    // S16 K9 NMG-01 step 1 (LOG ONLY): WindowServer's own submissions carry bit 30 of the Submit record's reserved word
++    // (NATIVE_ADRENO_SUBMIT_WS_MARK) through the existing submit ABI, so the kernel can log the GPU clock at each one
++    // (kernel word icegpu_wsmark, the [WSF] line every 10 s). There is no clock floor in this step: the mark changes
++    // nothing the GPU does. The Rust backend sends the bit only to a kernel that advertises params flag 1024
++    // (NM_ABI_FLAG_WS_MARK), so an older kernel never sees it and an older NM sends none to a newer kernel.
++    // Method: onepluspad-2pro-macos turnip 0013 (DWV_SUBMITQUEUE_DEADLINE on the compositor's queue, MIT); only the mark
++    // is taken here, the host-side floor is not. Built in (1); off: boot word nm-wsmark=0 or NATIVE_METAL_DISABLE_WS_MARK=1.
++    if (prog && strcmp(prog, "WindowServer") == 0 &&
++        nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_WS_MARK", "nm-wsmark=0")) {
++        (void)nm_v2_device_set_ws_mark(_dev, 1u);
++    }
+     return self;
+ }
+ - (void)_deferIoSurfaceReleaseUntilDeviceClose:(IOSurfaceRef)surf {
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index 7f026f5..b226b0e 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -143,6 +143,9 @@ int32_t nm_v2_device_get_telemetry(NmV2Device *dev, NmV2TelemetrySnapshot *out_s
+ int32_t nm_v2_device_reset_telemetry(NmV2Device *dev);
+ int32_t nm_v2_device_wait_idle(NmV2Device *dev, uint64_t timeout_ns);
+ int32_t nm_v2_device_set_priority(NmV2Device *dev, uint32_t foreground, uint32_t background);
++/* S16 K9 NMG-01 step 1: mark this device's submissions as the compositor's (Submit reserved bit 30); sent only to a
++ * kernel that advertises NM_ABI_FLAG_WS_MARK (params flag 1024), otherwise accepted and ignored. on = 0 clears. */
++int32_t nm_v2_device_set_ws_mark(NmV2Device *dev, uint32_t on);
+ int32_t nm_v2_device_purge_pools(NmV2Device *dev);
+ /* iceland GBO: bytes of the idle IB BOs the back end holds for reuse (what nm_v2_device_purge_pools gives back). */
+ int32_t nm_v2_device_pooled_ib_bytes(NmV2Device *dev, uint64_t *out_bytes);
+diff --git a/rust/backend-xnu-adreno/src/abi.rs b/rust/backend-xnu-adreno/src/abi.rs
+index ce51e64..58c068b 100644
+--- a/rust/backend-xnu-adreno/src/abi.rs
++++ b/rust/backend-xnu-adreno/src/abi.rs
+@@ -15,6 +15,11 @@ pub const NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ENTRIES: usize = 168;
+ pub const NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_WIRE_BYTES: usize = 4080;
+ pub const NATIVE_ADRENO_SUBMIT_SCOPED_IMPORTS: u32 = 0x8000_0000;
+ pub const NATIVE_ADRENO_SUBMIT_SCOPED_IMPORT_MASK: u32 = 0x0000_FFFF;
++/// S16 K9 NMG-01 step 1: WindowServer-submission mark. Bit 30 of the Submit record's `reserved` word (method 5 plain and
++/// scoped, method 19 base, method 21 header). Bit 31 is the scoped-import flag, bits 15:0 the scoped import count, bits
++/// 29:16 stay zero. Sent only when the kernel advertises `params_flags::NM_ABI_FLAG_WS_MARK`, so a kernel that does
++/// not know the bit never sees it.
++pub const NATIVE_ADRENO_SUBMIT_WS_MARK: u32 = 0x4000_0000;
+ pub const NATIVE_ADRENO_ABI_METADATA_BYTES: usize = 64;
+ pub const NATIVE_ADRENO_NOTE_WORDS: usize = 30;
+ 
+@@ -71,6 +76,11 @@ pub mod params_flags {
+     /// from upstream 8a563a8 (A7xx) to A840). Bit 9 (512) is the first free bit after
+     /// `IMPORT_UNCACHED_PROBE`; a kernel that does not set it keeps NM's full final close.
+     pub const NM_ABI_FLAG_KERNEL_FULL_EPILOGUE: u32 = 512;
++    /// S16 K9 NMG-01 step 1: the kernel accepts `NATIVE_ADRENO_SUBMIT_WS_MARK` in a Submit's `reserved` word and logs the
++    /// GPU clock at each marked submit (kernel word `icegpu_wsmark`, built in on). Bit 10 (1024) is the first free bit
++    /// after `NM_ABI_FLAG_KERNEL_FULL_EPILOGUE` (512); 4 (`MEMORY_PRESSURE`) is the only other gap and is the kernel's.
++    /// A kernel without the word never sets it, so NM never sends the mark to a kernel that would refuse it.
++    pub const NM_ABI_FLAG_WS_MARK: u32 = 1024;
+ }
+ 
+ pub mod manifest_flags {
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index e725f91..66cf10d 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -38,7 +38,7 @@ use crate::abi::{
+     NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ENTRIES, NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_WIRE_BYTES,
+     NATIVE_ADRENO_ABI_MAX_MANIFEST_LEGACY_ACCESSES, NATIVE_ADRENO_ABI_SCOPED_MAX_BUFFERS,
+     NATIVE_ADRENO_ABI_VERSION, NATIVE_ADRENO_HANDOFF_BASE, NATIVE_ADRENO_SUBMIT_SCOPED_IMPORTS,
+-    NGP_METHOD_MODE,
++    NATIVE_ADRENO_SUBMIT_WS_MARK, NGP_METHOD_MODE,
+ };
+ use crate::transport::XnuAdrenoTransport;
+ 
+@@ -419,6 +419,9 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
+     manifest_flex_supported: bool,
+     manifest_seq: u64,
+     scoped_submit_supported: bool,
++    /// S16 K9 NMG-01 step 1: this device belongs to the compositor and wants its submissions marked. Sent only
++    /// when the kernel also advertises `params_flags::NM_ABI_FLAG_WS_MARK` (see `ws_mark_active`).
++    ws_mark: bool,
+     status_page: Option<SharedStatusPagePtr>,
+     cached_fault_epoch: u32,
+     cached_suspends: u32,
+@@ -577,6 +580,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             manifest_flex_supported: true,
+             manifest_seq: 0,
+             scoped_submit_supported: true,
++            ws_mark: false,
+             status_page,
+             cached_fault_epoch,
+             cached_suspends,
+@@ -676,6 +680,17 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+     }
+ 
+     /// Whether manifest submissions go out as Method 21 (`SubmitManifestFlex`, up to 160 accesses).
++    /// S16 K9 NMG-01 step 1: ask for this device's submissions to carry `NATIVE_ADRENO_SUBMIT_WS_MARK`.
++    pub fn set_ws_mark(&mut self, on: bool) {
++        self.ws_mark = on;
++    }
++
++    /// True when marked submissions are sent: asked for, and the kernel advertises the bit. An older kernel never
++    /// sets bit 1024, so it never sees a `reserved` word it would reject.
++    pub fn ws_mark_active(&self) -> bool {
++        self.ws_mark && (self.params.flags & params_flags::NM_ABI_FLAG_WS_MARK) != 0
++    }
++
+     pub fn manifest_flex_active(&self) -> bool {
+         self.manifest_flex_supported
+             && self.manifest_submit_active()
+@@ -719,7 +734,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                 | if reasons == 0 { manifest_flags::COMPLETE } else { 0 }
+                 | manifest_flags::HAS_CPU_TAGS
+                 | ((reasons & manifest_flags::REASON_MASK) << manifest_flags::REASON_SHIFT),
+-            reserved: 0,
++            reserved: sub.reserved & NATIVE_ADRENO_SUBMIT_WS_MARK,
+             queue: sub.queue,
+             wait_fence: sub.wait_fence,
+             wait_timeout_ns: sub.wait_timeout_ns,
+@@ -2066,7 +2081,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+ 
+         let mut sub = NativeAdrenoAbiSubmit {
+             buffer_count: segments.len() as u32,
+-            reserved: 0,
++            // S16 K9 NMG-01 step 1: the compositor's mark (bit 30), only against a kernel that advertises it.
++            reserved: if self.ws_mark_active() { NATIVE_ADRENO_SUBMIT_WS_MARK } else { 0 },
+             queue: self.queue_id,
+             wait_fence: wait_fence.map(|f| f.value).unwrap_or(0),
+             wait_timeout_ns,
+@@ -2542,7 +2558,9 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         } else if let Some(ref entries) = scoped_entries {
+             let mut sub_scoped = NativeAdrenoAbiSubmitScoped {
+                 buffer_count: sub.buffer_count,
+-                reserved: NATIVE_ADRENO_SUBMIT_SCOPED_IMPORTS | (entries.len() as u32),
++                reserved: NATIVE_ADRENO_SUBMIT_SCOPED_IMPORTS
++                    | (sub.reserved & NATIVE_ADRENO_SUBMIT_WS_MARK)
++                    | (entries.len() as u32),
+                 queue: sub.queue,
+                 wait_fence: sub.wait_fence,
+                 wait_timeout_ns: sub.wait_timeout_ns,
+@@ -4708,6 +4726,55 @@ mod tests {
+         assert_eq!(br.manifest_flex_submit_count, 0);
+     }
+ 
++    /// S16 K9 NMG-01 step 1: the compositor mark is bit 30 of the Submit's `reserved` word, sent only when the
++    /// backend asks for it AND the kernel advertises `NM_ABI_FLAG_WS_MARK`; an older kernel never sees it.
++    #[test]
++    fn ws_mark_needs_the_kernel_flag_and_rides_every_submit_form() {
++        let nop = [0x7010_0001u32, 0u32];
++
++        // 1. A kernel without the flag: asked for, never sent.
++        let mut b_old = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
++        b_old.set_ws_mark(true);
++        assert!(!b_old.ws_mark_active());
++        b_old.submit_ibs(&[&nop], None, 5_000_000_000).unwrap();
++        assert_eq!(b_old.transport().last_submit_reserved, 0);
++
++        // 2. A kernel with the flag, not asked for: not sent.
++        let mut tr = MockXnuTransport::default();
++        tr.params_flags |= params_flags::NM_ABI_FLAG_WS_MARK;
++        let mut b = XnuAdrenoBackend::new(tr, 1).unwrap();
++        assert!(!b.ws_mark_active());
++        b.submit_ibs(&[&nop], None, 5_000_000_000).unwrap();
++        assert_eq!(b.transport().last_submit_reserved, 0);
++
++        // 3. Both: the plain Submit carries the bit.
++        b.set_ws_mark(true);
++        assert!(b.ws_mark_active());
++        b.submit_ibs(&[&nop], None, 5_000_000_000).unwrap();
++        assert_eq!(b.transport().last_submit_reserved, NATIVE_ADRENO_SUBMIT_WS_MARK);
++        b.set_ws_mark(false);
++        b.submit_ibs(&[&nop], None, 5_000_000_000).unwrap();
++        assert_eq!(b.transport().last_submit_reserved, 0);
++
++        // 4. Method 21 and Method 19 carry it too.
++        let mut pages: Vec<Box<[u8; 8192]>> = (0..2).map(|_| Box::new([0u8; 8192])).collect();
++        let mut trf = MockXnuTransport::default();
++        trf.params_flags |= params_flags::SUBMIT_MANIFEST
++            | params_flags::SUBMIT_MANIFEST_SEED
++            | params_flags::SUBMIT_MANIFEST_FLEX
++            | params_flags::NM_ABI_FLAG_WS_MARK;
++        let mut bf = XnuAdrenoBackend::new(trf, 1).unwrap();
++        bf.set_ws_mark(true);
++        let acc = import_written_surfaces(&mut bf, &mut pages, 2);
++        bf.submit_ibs_with_manifest(&[&nop], &acc, None, 5_000_000_000).unwrap();
++        assert_eq!(bf.transport().manifest_flex_submit_calls, 1);
++        assert_eq!(bf.transport().last_submit_reserved, NATIVE_ADRENO_SUBMIT_WS_MARK);
++        let segs: Vec<&[u32]> = (0..33).map(|_| &nop[..]).collect();
++        bf.submit_ibs_with_manifest(&segs, &acc, None, 5_000_000_000).unwrap();
++        assert_eq!(bf.transport().manifest_submit_calls, 1);
++        assert_eq!(bf.transport().last_submit_reserved, NATIVE_ADRENO_SUBMIT_WS_MARK);
++    }
++
+     #[test]
+     fn r5_adaptive_pm4_ring_promotes_and_sweeps_idle_pools() {
+         let mut tr = MockXnuTransport::default();
+diff --git a/rust/backend-xnu-adreno/src/transport.rs b/rust/backend-xnu-adreno/src/transport.rs
+index 4c4390c..7bb6616 100644
+--- a/rust/backend-xnu-adreno/src/transport.rs
++++ b/rust/backend-xnu-adreno/src/transport.rs
+@@ -605,6 +605,8 @@ pub struct MockXnuTransport {
+     pub manifest_flex_submit_calls: u64,
+     /// Bytes of the last accepted Method 21 record.
+     pub last_flex_wire_bytes: usize,
++    /// `reserved` word of the last accepted Submit (method 5 plain or scoped, 19, 21).
++    pub last_submit_reserved: u32,
+     /// Refuse Method 21 with `kIOReturnUnsupported` although `params_flags` advertises it.
+     pub reject_manifest_flex: bool,
+     pub last_manifest_flags: u32,
+@@ -661,6 +663,7 @@ impl Default for MockXnuTransport {
+             manifest_flex_attempts: 0,
+             manifest_flex_submit_calls: 0,
+             last_flex_wire_bytes: 0,
++            last_submit_reserved: 0,
+             reject_manifest_flex: false,
+             last_manifest_flags: 0,
+             last_manifest_accesses: Vec::new(),
+@@ -967,6 +970,7 @@ impl XnuAdrenoTransport for MockXnuTransport {
+                     if input.len() == size_of::<NativeAdrenoAbiSubmit>() {
+                         let mut req = NativeAdrenoAbiSubmit::default();
+                         crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
++                        self.last_submit_reserved = req.reserved;
+                         if req.buffer_count == 0
+                             || req.buffer_count as usize > crate::abi::NATIVE_ADRENO_ABI_MAX_BUFFERS
+                         {
+@@ -995,6 +999,7 @@ impl XnuAdrenoTransport for MockXnuTransport {
+                     } else if input.len() == size_of::<crate::abi::NativeAdrenoAbiSubmitScoped>() {
+                         let mut req = crate::abi::NativeAdrenoAbiSubmitScoped::default();
+                         crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
++                        self.last_submit_reserved = req.reserved;
+                         let scoped = (req.reserved & crate::abi::NATIVE_ADRENO_SUBMIT_SCOPED_IMPORTS) != 0;
+                         let import_count = if scoped {
+                             (req.reserved & crate::abi::NATIVE_ADRENO_SUBMIT_SCOPED_IMPORT_MASK) as usize
+@@ -1061,11 +1066,12 @@ impl XnuAdrenoTransport for MockXnuTransport {
+                 crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
+                 if req.base.buffer_count == 0
+                     || req.base.buffer_count as usize > crate::abi::NATIVE_ADRENO_ABI_MAX_BUFFERS
+-                    || req.base.reserved != 0
++                    || (req.base.reserved & !crate::abi::NATIVE_ADRENO_SUBMIT_WS_MARK) != 0
+                     || (req.manifest_flags & !manifest_flags::KNOWN_MASK) != 0
+                 {
+                     return Err(XnuAdrenoError::InvalidArgument("invalid SUBMIT_MANIFEST header"));
+                 }
++                self.last_submit_reserved = req.base.reserved;
+                 let has_cpu_tags = (req.manifest_flags & manifest_flags::HAS_CPU_TAGS) != 0;
+                 let max_entries = if has_cpu_tags {
+                     NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES
+@@ -1187,7 +1193,7 @@ impl XnuAdrenoTransport for MockXnuTransport {
+                     || n_ib > NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_BUFFERS
+                     || n_acc > NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ACCESSES
+                     || n_ib + n_acc > NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_ENTRIES
+-                    || hdr.reserved != 0
++                    || (hdr.reserved & !crate::abi::NATIVE_ADRENO_SUBMIT_WS_MARK) != 0
+                     || (hdr.manifest_flags & !manifest_flags::KNOWN_MASK) != 0
+                     || input.len() != hdr_len + 24 * (n_ib + n_acc)
+                 {
+@@ -1235,6 +1241,7 @@ impl XnuAdrenoTransport for MockXnuTransport {
+                 self.last_submitted_buffers = sub_bufs;
+                 self.manifest_flex_submit_calls += 1;
+                 self.last_flex_wire_bytes = input.len();
++                self.last_submit_reserved = hdr.reserved;
+                 self.last_manifest_flags = hdr.manifest_flags;
+                 self.last_manifest_accesses = parsed_accesses;
+                 self.submitted_ib_count += n_ib;
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index af44152..a33870e 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -1851,6 +1851,24 @@ pub extern "C" fn nm_v2_device_set_priority(
+     })
+ }
+ 
++/// S16 K9 NMG-01 step 1: marks this device's kernel submissions as the compositor's (bit 30 of the Submit's
++/// `reserved` word), so the kernel can log the GPU clock at each one. Takes effect only when the kernel advertises
++/// `NM_ABI_FLAG_WS_MARK`; without it the call is accepted and nothing is sent. `on = 0` clears it.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_device_set_ws_mark(dev: *mut NmV2Device, on: u32) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let d = unsafe { &*dev };
++        let Ok(mut g) = d.inner.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        g.backend.set_ws_mark(on != 0);
++        NM_V2_OK
++    })
++}
++
+ /// Immediately purges cached/retired IB BOs, idle non-WS PM4 ring, and idle LRZ BO in the backend
+ /// pool (e.g. on macOS memory pressure or `-[unloadShaderCaches]`).
+ #[unsafe(no_mangle)]
+-- 
+2.43.0
+

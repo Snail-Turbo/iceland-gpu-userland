@@ -1,0 +1,234 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzak <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 21:11:15 +0200
+Subject: [PATCH 132/132] S16 K9 NMG-02 census: count 0-draw (clear and empty)
+ passes and how they are rendered, GMEM or SYSMEM (log only)
+
+emitter.cpp counts, on the Adreno 840, the render passes that carry no draw: "clear" (some attachment's load action is
+Clear) and "empty" (nothing to clear either), each split by the mode it was emitted in; for the GMEM ones the active tile
+count is summed (a 0-draw pass over N tiles pays N tile loads and stores for nothing). New C ABI
+nm_pm4_a8xx_get_a840_zero_draw (NmPm4A840ZeroDrawStats), reset with the other pass stats; the existing 10 s stats block prints
+  nmv2-zd clear_gmem= clear_sys= empty_gmem= empty_sys= gmem_tiles= passes=
+beside nmv2-vsc. No demotion: clear + empty per frame decides whether a nm-empty-demote rule is worth writing.
+Built in (1); off: boot word nm-zd-census=0 (translated to NATIVE_METAL_DISABLE_ZD_CENSUS=1 at dylib load) or the env var.
+
+Adaptation: UniXNU/NativeMetal PR #73 e82098e (gmem_a740.cpp, sysmem_3d.cpp, batch_builder.rs; BSD-2-Clause-Patent) demotes
+0-draw LINEAR clears and empty multi-tile GMEM passes on the A740; only the idea (count first) is taken, with our own
+counters and the A840 tile count from our own plan. NM-GAINS NMG-02.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ cpp/pm4-a740/src/emitter.cpp                  | 86 +++++++++++++++++++
+ cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h | 14 +++
+ .../NativeAdrenoMetalV2.mm                    | 24 ++++++
+ 3 files changed, 124 insertions(+)
+
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index b4a396b..13a43c6 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -213,6 +213,33 @@ bool a840_fewdraw_demote_enabled() {
+     return on;
+ }
+ 
++// S16 K9 NMG-02 census (LOG ONLY; no demotion): how many render passes of the Adreno 840 carry no draw at all, split
++// into "clear" (some attachment's load action is Clear: the pass only fills the target) and "empty" (nothing to clear
++// either: load/store only), and how each one was rendered, GMEM or SYSMEM. For the GMEM ones the active tile count is
++// summed too, since a 0-draw pass over N tiles pays N tile loads and stores for nothing. NM-GAINS NMG-02 asks whether
++// such passes exist per frame before a demotion rule is written; PR #73 e82098e (BSD-2-Clause-Patent) demotes them on
++// the A740, and only the idea (count first, then demote) is taken. Off: NATIVE_METAL_DISABLE_ZD_CENSUS=1 or the boot
++// word nm-zd-census=0 (nm_v2_zd_census_bridge in the .mm); built in (1). Counters are read by nmv2-zd.
++std::atomic<uint64_t> g_pm4_zd_gmem_clear{0};
++std::atomic<uint64_t> g_pm4_zd_gmem_empty{0};
++std::atomic<uint64_t> g_pm4_zd_sys_clear{0};
++std::atomic<uint64_t> g_pm4_zd_sys_empty{0};
++std::atomic<uint64_t> g_pm4_zd_gmem_tiles{0};
++bool a840_zd_census_enabled() {
++    static const bool on = []() {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_ZD_CENSUS");
++        return !(e && e[0] == '1');
++    }();
++    return on;
++}
++// True when a colour attachment or the depth/stencil attachment of the pass has the Clear load action.
++bool a840_zd_pass_has_clear(const NmRenderPassBeginPayload &rp) {
++    for (uint32_t k = 0; k < rp.color_count && k < 8u; ++k) {
++        if (rp.colors[k].pixel_format != NM_FMT_NONE && rp.colors[k].load_action == NM_LOAD_ACTION_CLEAR) return true;
++    }
++    return rp.has_depth_stencil && rp.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR;
++}
++
+ // FPSPROG-2 Item A phase 1 (static per-pass bandwidth autotune, Turnip shape):
+ // extend the few-draw demote above into a cost-model demote at the GMEM stage.
+ // Method (Mesa src/freedreno/vulkan/tu_autotune.cc, MIT, pin 1b7dfc3d): the
+@@ -1483,6 +1510,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+     uint64_t batch_a840_scissor_gmem = 0ULL;
+     uint64_t batch_a840_fewdraw_sysmem = 0ULL;
+     uint64_t batch_a840_autotune_learn_sysmem = 0ULL;
++    uint64_t batch_zd_gmem_clear = 0ULL;    // S16 K9 NMG-02 census: 0-draw passes, see a840_zd_census_enabled
++    uint64_t batch_zd_gmem_empty = 0ULL;
++    uint64_t batch_zd_sys_clear = 0ULL;
++    uint64_t batch_zd_sys_empty = 0ULL;
++    uint64_t batch_zd_gmem_tiles = 0ULL;
+     const uint32_t fbd_mode = a840_fb_fetch_drain_mode();
+ #endif
+     // iceland FBF (0038): whether a draw of an emitted (not GMEM-recorded) Adreno 840 sysmem pass waits behind the
+@@ -5189,6 +5221,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 t_prof.entries.push_back(pe);
+                             }
+                             batch_gmem_emitted += 1ULL;
++#if NM_PM4_GEN8
++                            // S16 K9 NMG-02 census: a GMEM pass without a draw (log only).
++                            if (pass_draw_count == 0u && limits.chip_id == NM_ADRENO840_CHIP_ID &&
++                                a840_zd_census_enabled()) {
++                                if (a840_zd_pass_has_clear(rp)) {
++                                    batch_zd_gmem_clear += 1ULL;
++                                } else {
++                                    batch_zd_gmem_empty += 1ULL;
++                                }
++                                batch_zd_gmem_tiles += static_cast<uint64_t>(gmem_active_tiles);
++                            }
++#endif
+                             if (rp.sample_count > 1u) {
+                                 batch_msaa_gmem_emitted += 1ULL;
+                             }
+@@ -5455,6 +5499,27 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                         cur_pass_state.oq_slots = &cur_pass_oq.slots;
+                     }
+                     batch_sysmem_emitted += 1ULL;
++#if NM_PM4_GEN8
++                    // S16 K9 NMG-02 census: a SYSMEM pass without a draw (log only). The body runs from the pass's
++                    // command to its END_PASS; one draw ends the scan.
++                    if (limits.chip_id == NM_ADRENO840_CHIP_ID && a840_zd_census_enabled()) {
++                        bool zd_has_draw = false;
++                        for (uint32_t j = ci + 1u; j < hdr.command_count && !zd_has_draw; ++j) {
++                            const uint16_t zop = commands[j].opcode;
++                            if (zop == NM_CMD_END_PASS || zop == NM_CMD_BEGIN_PASS) break;
++                            zd_has_draw = (zop == NM_CMD_DRAW_PRIMITIVES || zop == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
++                                           zop == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
++                                           zop == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT);
++                        }
++                        if (!zd_has_draw) {
++                            if (a840_zd_pass_has_clear(rp)) {
++                                batch_zd_sys_clear += 1ULL;
++                            } else {
++                                batch_zd_sys_empty += 1ULL;
++                            }
++                        }
++                    }
++#endif
+                     // Adreno 750/A7XX Sysmem Hardware LRZ (intra-pass CLEAR + cross-pass LOAD persistence
+                     // across Depth Pre-Pass -> G-Buffer Pass, with instant A/B kill-switches).
+                     static const bool sDisableLrz = []() {
+@@ -8270,6 +8335,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             g_pm4_a840_autotune_learn_sysmem.fetch_add(batch_a840_autotune_learn_sysmem,
+                                                        std::memory_order_relaxed);
+         }
++        if (batch_zd_gmem_clear > 0ULL) g_pm4_zd_gmem_clear.fetch_add(batch_zd_gmem_clear, std::memory_order_relaxed);
++        if (batch_zd_gmem_empty > 0ULL) g_pm4_zd_gmem_empty.fetch_add(batch_zd_gmem_empty, std::memory_order_relaxed);
++        if (batch_zd_sys_clear > 0ULL) g_pm4_zd_sys_clear.fetch_add(batch_zd_sys_clear, std::memory_order_relaxed);
++        if (batch_zd_sys_empty > 0ULL) g_pm4_zd_sys_empty.fetch_add(batch_zd_sys_empty, std::memory_order_relaxed);
++        if (batch_zd_gmem_tiles > 0ULL) g_pm4_zd_gmem_tiles.fetch_add(batch_zd_gmem_tiles, std::memory_order_relaxed);
+ #endif
+     }
+     return st;
+@@ -8838,6 +8908,11 @@ void nm_pm4_a740_reset_pass_emit_stats(void) {
+     nm::pm4::g_pm4_a840_scissor_gmem.store(0ULL, std::memory_order_relaxed);
+     nm::pm4::g_pm4_a840_fewdraw_sysmem.store(0ULL, std::memory_order_relaxed);
+     nm::pm4::g_pm4_a840_autotune_learn_sysmem.store(0ULL, std::memory_order_relaxed);
++    nm::pm4::g_pm4_zd_gmem_clear.store(0ULL, std::memory_order_relaxed);
++    nm::pm4::g_pm4_zd_gmem_empty.store(0ULL, std::memory_order_relaxed);
++    nm::pm4::g_pm4_zd_sys_clear.store(0ULL, std::memory_order_relaxed);
++    nm::pm4::g_pm4_zd_sys_empty.store(0ULL, std::memory_order_relaxed);
++    nm::pm4::g_pm4_zd_gmem_tiles.store(0ULL, std::memory_order_relaxed);
+ #endif
+ }
+ 
+@@ -8895,6 +8970,17 @@ void nm_pm4_a8xx_get_a840_fb_fetch_drain(NmPm4A840FbFetchDrainStats *out_stats)
+     out_stats->passes = nm::pm4::g_pm4_a840_fbd_passes.load(std::memory_order_relaxed);
+ }
+ 
++void nm_pm4_a8xx_get_a840_zero_draw(NmPm4A840ZeroDrawStats *out_stats) {
++    if (!out_stats) return;
++    out_stats->enabled = nm::pm4::a840_zd_census_enabled() ? 1u : 0u;
++    out_stats->reserved = 0u;
++    out_stats->gmem_clear = nm::pm4::g_pm4_zd_gmem_clear.load(std::memory_order_relaxed);
++    out_stats->gmem_empty = nm::pm4::g_pm4_zd_gmem_empty.load(std::memory_order_relaxed);
++    out_stats->sysmem_clear = nm::pm4::g_pm4_zd_sys_clear.load(std::memory_order_relaxed);
++    out_stats->sysmem_empty = nm::pm4::g_pm4_zd_sys_empty.load(std::memory_order_relaxed);
++    out_stats->gmem_tiles = nm::pm4::g_pm4_zd_gmem_tiles.load(std::memory_order_relaxed);
++}
++
+ void nm_pm4_a8xx_get_a840_sysmem_first(NmPm4A840SysmemFirstStats *out_stats) {
+     if (!out_stats) return;
+     out_stats->mode = nm::pm4::a840_sysmem_first_mode();
+diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+index a55012c..3356825 100644
+--- a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
++++ b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+@@ -113,6 +113,20 @@ typedef struct NmPm4A840SysmemFirstStats {
+     uint64_t scissor_gmem;
+ } NmPm4A840SysmemFirstStats;
+ void nm_pm4_a8xx_get_a840_sysmem_first(NmPm4A840SysmemFirstStats *out_stats);
++/* S16 K9 NMG-02 census (log only, no demotion): Adreno 840 render passes with no draw, by what they do (clear: some
++ * attachment loads with Clear; empty: nothing to clear either) and how they were emitted (GMEM or SYSMEM);
++ * gmem_tiles: the active tile count summed over the 0-draw GMEM passes. enabled: 0 with
++ * NATIVE_METAL_DISABLE_ZD_CENSUS=1 or the boot word nm-zd-census=0. Reset by nm_pm4_a8xx_reset_pass_emit_stats. */
++typedef struct NmPm4A840ZeroDrawStats {
++    uint32_t enabled;
++    uint32_t reserved;
++    uint64_t gmem_clear;
++    uint64_t gmem_empty;
++    uint64_t sysmem_clear;
++    uint64_t sysmem_empty;
++    uint64_t gmem_tiles;
++} NmPm4A840ZeroDrawStats;
++void nm_pm4_a8xx_get_a840_zero_draw(NmPm4A840ZeroDrawStats *out_stats);
+ void nm_pm4_a8xx_reset_pass_emit_stats(void);
+ void nm_pm4_a8xx_profile_arm(uint64_t ts_bo_va, uint32_t max_slots);
+ uint32_t nm_pm4_a8xx_profile_take(NmPm4PassProfileEntry *out_entries, uint32_t max_entries,
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 3cabeea..3f22f01 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3008,6 +3008,12 @@ static bool nm_v2_nmx_switch_on(const char *env, const char *offWord) {
+     }
+     return true;
+ }
++// S16 K9 NMG-02: the zero-draw pass census (emitter.cpp a840_zd_census_enabled) is off with the word nm-zd-census=0,
++// translated to NATIVE_METAL_DISABLE_ZD_CENSUS=1 at dylib load (before any pass is emitted); the env var works alone too.
++__attribute__((constructor)) static void nm_v2_zd_census_bridge(void) {
++    if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_ZD_CENSUS", "nm-zd-census=0"))
++        setenv("NATIVE_METAL_DISABLE_ZD_CENSUS", "1", 0);
++}
+ // FPSPROG (12 Dec 2026): device spelling for the emitter few-draw GMEM demote off-switch
+ // (NATIVE_METAL_DISABLE_A840_FEWDRAW_DEMOTE=1, emitter.cpp a840_fewdraw_demote_enabled, LATEFRAME).
+ // The boot line has no room for the 65-byte exec_env word beside the gesture words, so the word form rides the
+@@ -7849,6 +7855,24 @@ nmv2_ios_root_unlocked:
+                        (lnEnv && lnEnv[0] == '1' && lnEnv[1] == '\0') ? 1u : 0u,
+                        (cvEnv && cvEnv[0] == '0') ? 0u : 1u);
+             }
++            // S16 K9 NMG-02 census (log only, no demotion), same cadence and the same pass window as the lines above:
++            //   nmv2-zd clear_gmem=<0-draw passes that only clear, emitted GMEM> clear_sys=<same, SYSMEM>
++            //           empty_gmem=<0-draw passes with nothing to clear, GMEM> empty_sys=<same, SYSMEM>
++            //           gmem_tiles=<active tiles summed over the 0-draw GMEM passes> passes=<all passes emitted>
++            // If clear + empty per frame is more than 0, the demotion rule (nm-empty-demote) is the next step; if it is 0
++            // there is nothing to demote. Off: nm-zd-census=0 / NATIVE_METAL_DISABLE_ZD_CENSUS=1 (no line, no counting).
++            if (statsGen8) {
++                NmPm4A840ZeroDrawStats zd{};
++                nm_pm4_a8xx_get_a840_zero_draw(&zd);
++                if (zd.enabled != 0u) {
++                    os_log(nm_v2_os_log(),
++                           "nmv2-zd clear_gmem=%llu clear_sys=%llu empty_gmem=%llu empty_sys=%llu gmem_tiles=%llu passes=%llu",
++                           (unsigned long long)zd.gmem_clear, (unsigned long long)zd.sysmem_clear,
++                           (unsigned long long)zd.gmem_empty, (unsigned long long)zd.sysmem_empty,
++                           (unsigned long long)zd.gmem_tiles,
++                           (unsigned long long)(ps.gmem_emitted + ps.sysmem_emitted));
++                }
++            }
+             // iceland NMPERF (0042): the commit CPU time (see recordCommitTime above).
+             const uint64_t ctN = sCommitTimeN.load(std::memory_order_relaxed);
+             os_log(nm_v2_os_log(), "nmv2-commit-time on=%u commits=%llu mean_us=%llu max_us=%llu over2ms=%llu over8ms=%llu",
+-- 
+2.43.0
+

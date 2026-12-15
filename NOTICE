@@ -245,6 +245,18 @@ LICENSE-BASIS.md.
     mask (A725 descriptor slot), the A725 coherent-transition and limit changes, the GLES / IOSurface rework.
     Copyright (c) its authors (yzddmr6, kaedehoshimi and the NativeMetal contributors).
 
+25. Patches 0129-0132 (S16 lane K9) take four ideas, no code copied. The compositor submit mark (0129, off word
+    nm-wsmark=0) follows yzddmr6/onepluspad-2pro-macos userland/turnip/patches/0013-turnip-darwin-deadline-queue.patch
+    (SPDX MIT; origin Droid-VM/UniXNU 527b8b7a): only the mark on the compositor's submissions, as bit 30 of our own
+    submit record's reserved word; the clock floor is not taken. The present on a successful command buffer only
+    (0130, off word nm-present-gate=0) follows NativeBridgeMetalFrontend.mm:5358-5359 of the same repository (SPDX
+    MIT), and the render server's end after a GPU context loss (0131, default off, word nm-ws-exit=1) follows
+    NativeBridgeMetalFrontend.mm:600-630 (endRenderServerAfterGpuLoss; the idea and the 500 ms). The zero-draw pass
+    census (0132, off word nm-zd-census=0) counts what UniXNU/NativeMetal pull request 73, squashed in e82098e
+    (files carry "SPDX-License-Identifier: BSD-2-Clause-Patent"), demotes on the A740; only the idea of counting
+    first is used, with this repository's own counters.
+    Copyright (c) their authors (yzddmr6, Droid-VM / HuJK and the NativeMetal contributors).
+
 Changes in patches/nativemetal-nm/0001-0059 (no 0013 and 0023 since 8 Dec 2026) are by the iceland project,
 except patch 0036, which is the commit of item 14 by its own author (patch 0001 imports item 2; patch 0025
 ports item 6; patches 0048-0050 restore item 20's code of item 1), and are offered

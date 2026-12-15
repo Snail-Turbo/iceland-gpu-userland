@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzak <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 21:09:37 +0200
+Subject: [PATCH 131/132] S16 K9 NMG-09: WindowServer ends itself 500 ms after
+ it has lost its GPU context (DEFAULT OFF: nm-ws-exit=1 turns it on)
+
+When the fence wait or the status poll says the device faulted (nm_v2_note_device_status "fault"; a bare timeout is not a
+loss), WindowServer sends itself SIGTERM 500 ms later so launchd starts a fresh render server; if it is still alive 3 s
+after that, _exit(1). The kernel's K2 recovery brings the GPU back, but a WindowServer that keeps its dead context stays
+black. It can end the login session, so it is default OFF and only the crec1 case turns it on.
+
+On: boot word nm-ws-exit=1 or NATIVE_METAL_WS_EXIT_ON_LOSS=1; NATIVE_METAL_WS_EXIT_ON_LOSS=0 wins over the word. WindowServer
+only. Logs "nmv2-ws-exit: GPU context lost, ..." once.
+
+Adaptation: onepluspad-2pro-macos NativeBridgeMetalFrontend.mm:600-630 endRenderServerAfterGpuLoss (MIT): the idea and the
+500 ms; the loss test is our own nmv2-lost path. NM-GAINS NMG-09.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../NativeAdrenoMetalV2.mm                    | 33 +++++++++++++++++++
+ 1 file changed, 33 insertions(+)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 5db7285..3cabeea 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -29,6 +29,7 @@
+ #include <map>
+ #include <memory>
+ #include <mutex>
++#include <signal.h>
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -1463,6 +1464,37 @@ static void nm_v2_oslog_err(const char *fmt, ...) {
+ // once in the unified log (at most 32 lines a process). The poll runs the FFI's reset when a restart failed (the
+ // registry follows the new address-space generation, in-flight batches are abandoned), so the next command buffer
+ // starts clean instead of meeting a stale generation.
++// S16 K9 NMG-09: WindowServer ends itself 500 ms after it has lost its GPU context, so launchd starts a fresh render
++// server (the kernel's K2 recovery brings the GPU back, but a WindowServer that kept its dead context stays black).
++// The loss is the one nm_v2_note_device_status below names "fault" (the wait or the status poll says the device
++// faulted); a bare timeout is not a loss. SIGTERM goes 500 ms later from a global queue; if the process is still alive 3 s
++// after that, _exit(1) (a WindowServer that traps SIGTERM must not stay as the half-dead one). DEFAULT OFF: it can end the
++// login session, so only the crec1 case turns it on. On: boot word nm-ws-exit=1 or NATIVE_METAL_WS_EXIT_ON_LOSS=1;
++// NATIVE_METAL_WS_EXIT_ON_LOSS=0 wins over the word. WindowServer only; every other process ignores it.
++// Method: onepluspad-2pro-macos NativeBridgeMetalFrontend.mm:600-630 endRenderServerAfterGpuLoss (SIGTERM 500 ms after the
++// completed handlers saw the loss; MIT, the idea and the 500 ms only).
++static bool nm_v2_boot_word_present(const char *word);   // defined with the NMX bridges below
++static void nm_v2_ws_end_after_gpu_loss(void) {
++    static const bool armedByConfig = []() {
++        const char *prog = getprogname();
++        if (!prog || strcmp(prog, "WindowServer") != 0) return false;
++        const char *e = getenv("NATIVE_METAL_WS_EXIT_ON_LOSS");
++        if (e && e[0] == '0') return false;
++        if (e && e[0] == '1') return true;
++        return nm_v2_boot_word_present("nm-ws-exit=1");
++    }();
++    static std::atomic<bool> sFired{false};
++    if (!armedByConfig || sFired.exchange(true, std::memory_order_acq_rel)) return;
++    os_log(nm_v2_os_log(), "nmv2-ws-exit: GPU context lost, WindowServer ends itself in 500 ms (nm-ws-exit=1)");
++    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)), q, ^{
++        kill(getpid(), SIGTERM);
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), q, ^{
++            _exit(1);
++        });
++    });
++}
++
+ static void nm_v2_note_device_status(NmV2Device *dev, int32_t waitRc) {
+     if (!dev || (waitRc != NM_V2_ERR_FAULT && waitRc != NM_V2_ERR_TIMEOUT)) return;
+     static std::atomic<uint32_t> sLines{0};
+@@ -1470,6 +1502,7 @@ static void nm_v2_note_device_status(NmV2Device *dev, int32_t waitRc) {
+     const int32_t pollRc = nm_v2_device_poll_status(dev, &st);
+     const char *what = (waitRc == NM_V2_ERR_FAULT || pollRc == NM_V2_ERR_FAULT) ? "fault"
+                      : (pollRc != NM_V2_OK) ? "no-answer" : "timeout";
++    if (waitRc == NM_V2_ERR_FAULT || pollRc == NM_V2_ERR_FAULT) nm_v2_ws_end_after_gpu_loss();
+     if (sLines.fetch_add(1u, std::memory_order_relaxed) >= 32u) return;
+     os_log(nm_v2_os_log(),
+            "nmv2-lost %{public}s: wait rc %d, poll rc %d, faults %llu, suspends %llu, generation %llu, in flight %u",
+-- 
+2.43.0
+

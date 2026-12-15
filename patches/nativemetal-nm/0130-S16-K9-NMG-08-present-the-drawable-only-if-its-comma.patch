@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzak <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 21:08:59 +0200
+Subject: [PATCH 130/132] S16 K9 NMG-08: present the drawable only if its
+ command buffer has not failed; count the skips (nm-present-gate=0 off)
+
+The post-completion path already presented only on status Completed; the scheduled-time present of the single-ring A840
+(v79 / SCHED 0057) handed the drawable on before the GPU was done and without a look at the command buffer's state. The
+present-queue block now checks status/error as late as it can before the call and skips the present of a command buffer that
+has gone to Error. Every skipped present, on either path, is counted and logged: "nmv2-present-skip <where>: n= total=" (the
+first 8, then each 64th). A fault that retires after the present cannot be undone; that case is as before.
+
+Built in (1); off: boot word nm-present-gate=0 or NATIVE_METAL_DISABLE_PRESENT_GATE=1.
+
+Adaptation: onepluspad-2pro-macos NativeBridgeMetalFrontend.mm:5358-5359 (MIT) presents in the completed handler only if
+nmb_should_present_drawable_for_status(cb.status); the status test is the method, applied to our scheduled-present path.
+NM-GAINS NMG-08.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../NativeAdrenoMetalV2.mm                    | 31 +++++++++++++++++++
+ 1 file changed, 31 insertions(+)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 1c82960..5db7285 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1477,6 +1477,28 @@ static void nm_v2_note_device_status(NmV2Device *dev, int32_t waitRc) {
+            (unsigned long long)st.address_space_generation, (unsigned)st.inflight_batches);
+ }
+ 
++// S16 K9 NMG-08: a drawable is presented only if its command buffer has not failed. The post-completion path already
++// presents only on status Completed; the scheduled-time present of the single-ring A840 (v79 / SCHED 0057) hands the
++// drawable to CoreAnimation before the GPU is done, so the check there is made on the present queue, as late as it
++// can be made before the call, and a command buffer that has gone to Error (commit failure, a segment fault seen by
++// then) no longer presents. Every skipped present is counted and logged (first 8, then every 64th):
++//   nmv2-present-skip <where>: n=<drawables> total=<skipped so far in this process>
++// A fault that retires after the present cannot be undone; that case stays as before. Method: onepluspad-2pro-macos
++// NativeBridgeMetalFrontend.mm:5358-5359 presents in the completed handler only if nmb_should_present_drawable_for_status
++// (MIT, status check only). Built in (1); off: boot word nm-present-gate=0 or NATIVE_METAL_DISABLE_PRESENT_GATE=1.
++static bool nm_v2_present_gate_on(void) {
++    static const bool on = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_PRESENT_GATE", "nm-present-gate=0");
++    return on;
++}
++static void nm_v2_note_present_skip(const char *where, uint32_t n) {
++    static std::atomic<uint32_t> sSkipped{0u};
++    const uint32_t before = sSkipped.fetch_add(n, std::memory_order_relaxed);
++    const uint32_t total = before + n;
++    if (total <= 8u || (before / 64u) != (total / 64u)) {
++        os_log(nm_v2_os_log(), "nmv2-present-skip %{public}s: n=%u total=%u", where, (unsigned)n, (unsigned)total);
++    }
++}
++
+ // Log each distinct (code, message) error once per process, so a refusal is visible even when the
+ // client swallows the NSError (RenderBox, IconRendering, WebKit). Remembers up to 256 messages.
+ static void nm_v2_note_error_once(const char *domain, NSInteger code, NSString *msg) {
+@@ -22248,6 +22270,10 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         if (_waitCondWaiters > 0u) [_waitCond broadcast];
+         [_waitCond unlock];
+     }
++    // S16 K9 NMG-08: a failed command buffer presents nothing here (shouldPresent is NO); count the drawables dropped.
++    if (!shouldPresent && presents.count > 0 && nm_v2_present_gate_on()) {
++        nm_v2_note_present_skip("completion", (uint32_t)presents.count);
++    }
+     if (shouldPresent && presents.count > 0 && shadowSt && shadowSt->_presentQueue) {
+         dispatch_async(shadowSt->_presentQueue, ^{
+             [self _deliverPresentsAndFinishCompletion:presents
+@@ -23072,6 +23098,11 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         if (schedPresents.count > 0) {
+             hasAnyPresent = NO;
+             dispatch_async(st->_presentQueue, ^{
++                // S16 K9 NMG-08: no present for a command buffer that has failed by now (counted, nm-present-gate=0 off).
++                if (nm_v2_present_gate_on() && ([self status] == MTLCommandBufferStatusError || [self error] != nil)) {
++                    nm_v2_note_present_skip("scheduled", (uint32_t)schedPresents.count);
++                    return;
++                }
+                 for (NMV2PendingPresent *p in schedPresents) {
+                     if (p->_drawable) {
+                         if (p->_mode == kNMV2PresentAtTime &&
+-- 
+2.43.0
+
