@@ -1,0 +1,110 @@
+From 09e1c6184744c0f76f91cb9d9f60b547ffca190a Mon Sep 17 00:00:00 2001
+From: iceland <iceland@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 17:21:00 +0200
+Subject: [PATCH 137/144] S18 F152: WindowServer keeps an orphaned IOSurface
+ import idle for up to 2 s (nm-impkeep=0 off)
+
+WindowServer looks an app's IOSurface up every frame and drops its reference again, so at release time the import root's
+own retain was the only one left ("no external owner") and the root was destroyed at once and imported again next frame
+(BO_IMPORT + BO_MAP + invalidates; the window-drag cost). The idle-cache rules now ask nm_v2_iosurface_owner_or_grace: an
+orphan stays in the idle LRU like an owned surface and hits when the same surface id, base and size come back. The idle TTL
+in WindowServer becomes 2 s while it is on; the idle budget stays 160 MiB / 128 entries. Our own retain keeps the IOSurface
+id alive meanwhile, so no id can be recycled under a cached root; volatile surfaces are still never cached. WindowServer only.
+Built in (1); off: boot word nm-impkeep=0 or NATIVE_METAL_DISABLE_IMPKEEP=1.
+
+Credit: yzddmr6 Pad2Pro SurfaceImportCache.h (MIT), method only; code is our own.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../NativeAdrenoMetalV2.mm                    | 28 +++++++++++++++----
+ 1 file changed, 23 insertions(+), 5 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 3c70836..962f7b6 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3556,11 +3556,24 @@ static inline bool nm_v2_impcache_big(void) {
+     static const bool on = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_IMPCACHE", "nm-impcache=0");
+     return on;
+ }
++// S18 F152 (yzddmr6 Pad2Pro SurfaceImportCache.h, MIT; method only): WindowServer looks an app's IOSurface up again every
++// frame and drops it again, so at release time the only reference left in the process is the import root's own (no
++// "external owner"), and the old rule destroyed the root at once and imported again next frame (BO_IMPORT + BO_MAP +
++// invalidates, the window-drag cost). An orphaned root is now kept idle like an owned one for up to 2 s (the idle TTL in
++// WindowServer becomes 2 s; the idle budget stays WindowServer's 160 MiB / 128 entries) and hits when the same surface
++// id, base and size come back. Our own retain keeps the IOSurface (and so its id) alive meanwhile, so no id can be
++// recycled under a cached root; a volatile surface is still never cached. WindowServer only. Built in (1); off: boot word
++// nm-impkeep=0 or NATIVE_METAL_DISABLE_IMPKEEP=1.
++static inline bool nm_v2_orphan_grace_on(void) {
++    static const bool on = nm_v2_is_window_server_proc() && nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_IMPKEEP", "nm-impkeep=0");
++    return on;
++}
+ static inline uint64_t nm_v2_iosurface_idle_max_bytes(void) {
+     return nm_v2_is_window_server_proc() ? (160ULL * 1024ULL * 1024ULL)
+                                          : (nm_v2_impcache_big() ? (128ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL));
+ }
+ static inline uint64_t nm_v2_iosurface_idle_ttl_ns(void) {
++    if (nm_v2_orphan_grace_on()) return 2000ULL * 1000ULL * 1000ULL;  // S18 F152
+     return (nm_v2_is_window_server_proc() || nm_v2_impcache_big())
+         ? (1500ULL * 1000ULL * 1000ULL)
+         : (750ULL * 1000ULL * 1000ULL);
+@@ -3626,6 +3639,11 @@ static inline NMV2ChipIdentity nm_v2_chip_identity(uint32_t chip_id) {
+ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
+     return (s != nullptr) && (CFGetRetainCount(s) > 1 || IOSurfaceGetUseCount(s) > 0);
+ }
++// S18 F152: "owned, or an orphan inside its grace" - what the idle-cache rules below ask instead of the bare owner test.
++// With nm-impkeep=0 (or outside WindowServer) it is exactly nm_v2_iosurface_has_external_owner.
++static inline BOOL nm_v2_iosurface_owner_or_grace(IOSurfaceRef s) {
++    return (s != nullptr) && (nm_v2_orphan_grace_on() || nm_v2_iosurface_has_external_owner(s));
++}
+ 
+ @implementation NMV2DeviceState
+ - (instancetype)initWithAcceleratorPort:(io_service_t)port {
+@@ -4467,7 +4485,7 @@ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
+         NMV2IoSurfaceRoot *r = _idleIoSurfaceLru[(NSUInteger)i];
+         const BOOL expired = (!r ||
+                               (nowNs >= r->_idleSinceNs && (nowNs - r->_idleSinceNs) >= nm_v2_iosurface_idle_ttl_ns()) ||
+-                              !nm_v2_iosurface_has_external_owner(r->_iosurface));
++                              !nm_v2_iosurface_owner_or_grace(r->_iosurface));
+         if (expired) {
+             [_idleIoSurfaceLru removeObjectAtIndex:(NSUInteger)i];
+             if (r) {
+@@ -6382,7 +6400,7 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
+             if (r->_state == NMV2IoSurfaceRootStateIdle) {
+                 const BOOL expired = (nowNs >= r->_idleSinceNs &&
+                                       (nowNs - r->_idleSinceNs) >= nm_v2_iosurface_idle_ttl_ns()) ||
+-                                     (!overlaps && !nm_v2_iosurface_has_external_owner(r->_iosurface));
++                                     (!overlaps && !nm_v2_iosurface_owner_or_grace(r->_iosurface));
+                 if (expired) {
+                     [_idleIoSurfaceLru removeObjectIdenticalTo:r];
+                     if (_idleIoSurfaceBytes >= r->_totalPinBytes) _idleIoSurfaceBytes -= r->_totalPinBytes;
+@@ -6772,7 +6790,7 @@ nmv2_ios_root_unlocked:
+         nm_v2_iosurface_coherency_cacheable(root->_res.coherency_mode) &&
+         (root->_totalPinBytes <= kNMV2IoSurfaceIdleMaxSingleBytes) &&
+         (root->_totalPinBytes <= maxIdleBytes);
+-    BOOL hasExtOwner = cacheCandidate ? nm_v2_iosurface_has_external_owner(root->_iosurface) : NO;
++    BOOL hasExtOwner = cacheCandidate ? nm_v2_iosurface_owner_or_grace(root->_iosurface) : NO;  // S18 F152: orphan grace
+     BOOL surfaceNonVolatile = (cacheCandidate && hasExtOwner)
+         ? nm_v2_iosurface_is_non_volatile(root->_iosurface) : NO;
+     BOOL didEvictForBudget = NO;
+@@ -6819,7 +6837,7 @@ nmv2_ios_root_unlocked:
+                 NMV2IoSurfaceRoot *r = _idleIoSurfaceLru[(NSUInteger)i];
+                 const BOOL deadOrExpired =
+                     (!r || (nowNs >= r->_idleSinceNs && (nowNs - r->_idleSinceNs) >= nm_v2_iosurface_idle_ttl_ns()) ||
+-                     !nm_v2_iosurface_has_external_owner(r->_iosurface));
++                     !nm_v2_iosurface_owner_or_grace(r->_iosurface));
+                 if (deadOrExpired) {
+                     [_idleIoSurfaceLru removeObjectAtIndex:(NSUInteger)i];
+                     if (r) {
+@@ -6859,7 +6877,7 @@ nmv2_ios_root_unlocked:
+                     didEvictForBudget = YES;
+                     [_ioSurfaceRootCond unlock];
+                     [self _destroyMarkedIoSurfaceRoots:toEvict];
+-                    hasExtOwner = nm_v2_iosurface_has_external_owner(root->_iosurface);
++                    hasExtOwner = nm_v2_iosurface_owner_or_grace(root->_iosurface);
+                     surfaceNonVolatile = hasExtOwner ? nm_v2_iosurface_is_non_volatile(root->_iosurface) : NO;
+                     [_ioSurfaceRootCond lock];
+                     continue;
+-- 
+2.43.0
+

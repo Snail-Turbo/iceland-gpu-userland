@@ -1,0 +1,70 @@
+From c1e64c302ca06228df1dc9bc59fff7c98df6eccb Mon Sep 17 00:00:00 2001
+From: iceland <iceland@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 17:14:30 +0200
+Subject: [PATCH 133/144] S18 F-162: no setenv after process start - Mesa
+ disk-cache guard moves to a load-time constructor (nm-shcache-guard=0 off)
+
+The S12-010 guard called setenv("MESA_SHADER_CACHE_DISABLE") from nm_v2_pick_writable_cache_dir, i.e. after the process was
+running and possibly multi-threaded; setenv racing getenv in another thread can crash a random app. The same decision is
+now taken once at dylib load (single-threaded, like the other nm-* word bridges): in a sandboxed process whose Mesa cache
+directory the sandbox would refuse to create (silent sandbox_check), MESA_SHADER_CACHE_DISABLE=true is set before any
+thread exists. Default on, off with nm-shcache-guard=0 / NATIVE_METAL_DISABLE_SHCACHE_GUARD=1 (the existing word).
+
+Credit: method (no setenv after start) from opp 0a339949c3, 5b9cabc6c0, c50966d9de, f5bf81fcf5 (BSD-2-Clause-Patent / MIT);
+code is our own.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../NativeAdrenoMetalV2.mm                    | 29 +++++++++++++++++--
+ 1 file changed, 27 insertions(+), 2 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 3f22f01..01dadd5 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -590,8 +590,10 @@ static NSString *nm_v2_pick_writable_cache_dir(NSString *subName,
+     NSString *varTmp = [NSString stringWithFormat:@"/var/tmp/%@-%u", subName, (unsigned)getuid()];
+     if (tryDir(varTmp, nullptr, NO)) return varTmp;
+ 
+-    // S12-010: no writable cache directory in this sandbox; keep Mesa's own disk cache from probing $HOME/.cache.
+-    if (nm_v2_shcache_guard_on()) setenv("MESA_SHADER_CACHE_DISABLE", "true", 0);
++    // S12-010: Mesa's own disk cache is kept from probing $HOME/.cache by nm_v2_mesa_cache_guard_bridge (a load-time
++    // constructor). S18 F-162: this site used to call setenv() here, i.e. after process start while other threads may be in
++    // getenv(); a runtime setenv is a data race on the process environment (opp 0a339949c3 / 5b9cabc6c0 / c50966d9de /
++    // f5bf81fcf5, BSD-2-Clause-Patent / MIT: no setenv after start, method only).
+     if (nm_v2_log_cache_enabled()) {
+         fprintf(stderr, "[NM-V2 pid=%d] cache[%s] -> NONE (sandbox denied all candidates)\n",
+                 (int)getpid(), subName.UTF8String ?: "");
+@@ -3008,6 +3010,29 @@ static bool nm_v2_nmx_switch_on(const char *env, const char *offWord) {
+     }
+     return true;
+ }
++// S18 F-162 (replaces the setenv that nm_v2_pick_writable_cache_dir made after process start; nm-shcache-guard=0 turns
++// it off): Mesa's own disk cache is switched off at dylib load, when the process is still single-threaded and setenv is
++// safe, in a Seatbelt-sandboxed process whose Mesa cache directory ($MESA_SHADER_CACHE_DIR, else $XDG_CACHE_HOME or
++// $HOME/.cache, + /mesa_shader_cache) the sandbox would refuse to create (sandbox_check, silent). Not sandboxed, or the
++// cache directory allowed: untouched, as before. An already set MESA_SHADER_CACHE_DISABLE is left alone (overwrite 0).
++__attribute__((constructor)) static void nm_v2_mesa_cache_guard_bridge(void) {
++    if (!nm_v2_shcache_guard_on()) return;
++    if (getenv("MESA_SHADER_CACHE_DISABLE")) return;
++    char path[1024];
++    const char *dir = getenv("MESA_SHADER_CACHE_DIR");
++    int n;
++    if (dir && dir[0]) {
++        n = snprintf(path, sizeof(path), "%s/mesa_shader_cache", dir);
++    } else {
++        const char *xdg = getenv("XDG_CACHE_HOME");
++        const char *home = getenv("HOME");
++        if (xdg && xdg[0]) n = snprintf(path, sizeof(path), "%s/mesa_shader_cache", xdg);
++        else if (home && home[0]) n = snprintf(path, sizeof(path), "%s/.cache/mesa_shader_cache", home);
++        else return;
++    }
++    if (n <= 0 || (size_t)n >= sizeof(path)) return;
++    if (nm_v2_shcache_create_denied(path)) setenv("MESA_SHADER_CACHE_DISABLE", "true", 0);
++}
+ // S16 K9 NMG-02: the zero-draw pass census (emitter.cpp a840_zd_census_enabled) is off with the word nm-zd-census=0,
+ // translated to NATIVE_METAL_DISABLE_ZD_CENSUS=1 at dylib load (before any pass is emitted); the env var works alone too.
+ __attribute__((constructor)) static void nm_v2_zd_census_bridge(void) {
+-- 
+2.43.0
+

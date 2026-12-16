@@ -1,0 +1,239 @@
+From eb4462a3b76298708179a3baf96e3c9baeb54b62 Mon Sep 17 00:00:00 2001
+From: iceland <iceland@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 17:26:49 +0200
+Subject: [PATCH 142/144] S18 F160: screen-capture write sync in WindowServer
+ and replayd (nm-capsync=0 off)
+
+WindowServer and replayd hand linear capture IOSurfaces (screencapture, ScreenCaptureKit, CGDisplayCreateImage) back over IPC
+at command-buffer scheduled time. Stock macOS relies on IOGPUFamily's implicit write fence inside IOSurfaceLock; UniXNU has
+not, so a screenshot could be returned half written. A direct GPU write to a linear, non-UBWC, non-shadow IOSurface in these
+two processes is now flagged (NMV2CmdPhysAccess.syncDirectWrite -> CB _hasDirectCaptureWrite). Such a CB is never offloaded
+async, waits for its fence inside _executeCommitOnSubmitQueue before it reports scheduled (when it presents no drawable), and
+commit() calls waitUntilScheduled. Swapchain surfaces are skipped: compressed '&BGA' / '&w4a' and UBWC layouts (as upstream),
+plus an extra fourcc via boot word nm-capsync-skip=<8 hex> or NM_V2_CAPSYNC_SKIP_FOURCC with no rebuild. Every distinct
+synced fourcc is logged once ("nmv2-capsync sync fourcc=0x... '....' WxH"), so the display-out (DP) swapchain format is read
+from the log on the first run and added to the skip word; no format is guessed here. Built in (1); off: boot word
+nm-capsync=0, NATIVE_METAL_DISABLE_CAPSYNC=1 (upstream NATIVE_METAL_DISABLE_CAPTURE_SYNC=1 also honoured).
+
+Credit: UniXNU/NativeMetal PR #74 ade6b0b (nm_v2_is_ws_linear_iosurface_write, syncDirectWrite, BSD-2-Clause-Patent).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../NativeAdrenoMetalV2.mm                    | 125 +++++++++++++++++-
+ 1 file changed, 119 insertions(+), 6 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 415a9cd..6eb0bc6 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2565,6 +2565,7 @@ struct NMV2CmdPhysAccess {
+     NMV2PhysRange range;                 // always valid (byteExtent > 0)
+     NmV2ResourceInfo directToken;        // valid when shadowRoot == nil
+     BOOL isWrite;
++    BOOL syncDirectWrite = NO;           // S18 F160: capture write, wait GPU fence before IPC return (WindowServer / replayd)
+ };
+ 
+ @interface NMV2ShadowSyncEntry : NSObject {
+@@ -11600,6 +11601,7 @@ struct NMV2RenderSlotTable {
+     BOOL _finished;
+     BOOL _countedDeferredPresent;
+     std::vector<uint32_t> _scheduledPresentTokens;  // S18 F172: drawable token ids this CB registered as in flight (scheduled present)
++    BOOL _hasDirectCaptureWrite;                    // S18 F160: this CB writes a linear capture IOSurface (WindowServer / replayd)
+     BOOL _hasGpuCommands;
+     BOOL _curBatchHasGpuBufferWrite;
+     BOOL _hasEventWaits;
+@@ -12101,6 +12103,88 @@ static inline void nm_v2_sync_buffer_shadow_tex(NMV2Texture *tex) {
+     }
+ }
+ 
++// ============================================================================
++// S18 F160: screen-capture write sync. Credit: UniXNU/NativeMetal PR #74 ade6b0b (nm_v2_is_ws_linear_iosurface_write,
++// BSD-2-Clause-Patent), reworked: nm-capsync word, replayd detection, fourcc log-once and a boot-word skip list.
++// WindowServer / replayd return linear capture IOSurfaces (screencapture, ScreenCaptureKit, CGDisplayCreateImage) over IPC
++// after commit/scheduled without waiting for GPU completion; stock macOS relies on IOGPUFamily's implicit write fence inside
++// IOSurfaceLock, which UniXNU has not. A direct GPU write to a non-swapchain linear IOSurface in these two processes is
++// therefore flagged (syncDirectWrite) and the command buffer waits for GPU retirement before it reports scheduled, which is
++// the "screenshot completeness" fix (no half-written screenshot). Swapchain surfaces (compressed '&BGA' / '&w4a', UBWC
++// layouts, shadow roots) are skipped so the compositor frame path keeps its async pacing. Unknown linear formats are logged
++// once per fourcc ("nmv2-capsync sync fourcc=...") so the display-out swapchain format can be added to the skip list; an
++// extra skip fourcc can be passed as boot word nm-capsync-skip=<8 hex digits> (or NM_V2_CAPSYNC_SKIP_FOURCC) with no
++// rebuild. Built in (1); off: boot word nm-capsync=0 or NATIVE_METAL_DISABLE_CAPSYNC=1 (the upstream spelling
++// NATIVE_METAL_DISABLE_CAPTURE_SYNC=1 is honoured too).
++// ============================================================================
++static inline BOOL nm_v2_is_replayd_proc(void) {
++    static BOOL sIsReplayd = NO;
++    static dispatch_once_t sOnce;
++    dispatch_once(&sOnce, ^{
++        const char *prog = getprogname();
++        sIsReplayd = (prog != nullptr && strcmp(prog, "replayd") == 0);
++    });
++    return sIsReplayd;
++}
++static uint32_t nm_v2_capsync_extra_skip_fourcc(void) {
++    static uint32_t sSkip = 0;
++    static dispatch_once_t sOnce;
++    dispatch_once(&sOnce, ^{
++        const char *e = getenv("NM_V2_CAPSYNC_SKIP_FOURCC");
++        char args[2048];
++        size_t len = sizeof(args) - 1;
++        if (e && e[0]) {
++            sSkip = (uint32_t)strtoul(e, nullptr, 16);
++        } else if (sysctlbyname("kern.bootargs", args, &len, nullptr, 0) == 0) {
++            args[(len < sizeof(args)) ? len : (sizeof(args) - 1)] = '\0';
++            static const char kKey[] = "nm-capsync-skip=";
++            for (const char *w = strstr(args, kKey); w; w = strstr(w + 1, kKey)) {
++                if (w == args || w[-1] == ' ') {
++                    sSkip = (uint32_t)strtoul(w + sizeof(kKey) - 1, nullptr, 16);
++                    break;
++                }
++            }
++        }
++    });
++    return sSkip;
++}
++static inline BOOL nm_v2_is_ws_linear_iosurface_write(NMV2Texture *tex) {
++    if (__builtin_expect(!nm_v2_is_window_server_proc() && !nm_v2_is_replayd_proc(), 1)) return NO;
++    static const bool sCapSyncOn = []() {
++        const char *old = getenv("NATIVE_METAL_DISABLE_CAPTURE_SYNC");
++        if (old && old[0] != '\0' && old[0] != '0') return false;
++        return nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_CAPSYNC", "nm-capsync=0");
++    }();
++    if (!sCapSyncOn || !tex) return NO;
++    NMV2Texture *base = tex;
++    while (base->_parentTexture) base = base->_parentTexture;
++    if (!base->_iosurface || base->_iosurfaceShadowRoot || !base->_iosurfaceRoot) return NO;
++    if (base->_layout == NM_LAYOUT_UBWC_4) return NO;
++    const OSType fourcc = IOSurfaceGetPixelFormat(base->_iosurface);
++    if (fourcc == 0x26424741u /* '&BGA' */ || fourcc == 0x26773461u /* '&w4a' */) return NO;
++    const uint32_t extra = nm_v2_capsync_extra_skip_fourcc();
++    if (extra != 0u && fourcc == extra) return NO;
++    // log each distinct synced fourcc once (small fixed table; the display-out swapchain format shows up here if it is not skipped)
++    static std::atomic<uint32_t> sSeen[8];
++    static std::atomic<uint32_t> sSeenN{0};
++    bool seen = false;
++    const uint32_t n = std::min<uint32_t>(sSeenN.load(std::memory_order_acquire), 8u);
++    for (uint32_t i = 0; i < n; ++i) {
++        if (sSeen[i].load(std::memory_order_relaxed) == (uint32_t)fourcc) { seen = true; break; }
++    }
++    if (!seen) {
++        const uint32_t idx = sSeenN.fetch_add(1u, std::memory_order_acq_rel);
++        if (idx < 8u) {
++            sSeen[idx].store((uint32_t)fourcc, std::memory_order_relaxed);
++            const char c[5] = {(char)(fourcc >> 24), (char)(fourcc >> 16), (char)(fourcc >> 8), (char)fourcc, 0};
++            os_log(nm_v2_os_log(), "nmv2-capsync sync fourcc=0x%08x '%{public}s' %ux%u (add nm-capsync-skip=%08x to skip if this is a display swapchain)",
++                   (unsigned)fourcc, c, (unsigned)IOSurfaceGetWidth(base->_iosurface), (unsigned)IOSurfaceGetHeight(base->_iosurface),
++                   (unsigned)fourcc);
++        }
++    }
++    return YES;
++}
++
+ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess> &out,
+                                                  NMV2Texture *tex,
+                                                  BOOL isWrite) {
+@@ -12108,6 +12192,7 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess>
+     if (tex->_isBufferShadow) {
+         nm_v2_sync_buffer_shadow_tex(tex);
+     }
++    const BOOL syncDirect = isWrite && nm_v2_is_ws_linear_iosurface_write(tex);
+     // Plane 0 (shadow OR direct)
+     if (tex->_iosurfaceShadowRoot) {
+         out.push_back(NMV2CmdPhysAccess{
+@@ -12115,7 +12200,7 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess>
+     } else {
+         NMV2PhysRange pr{};
+         if (nm_v2_texture_effective_phys_range(tex, &pr)) {
+-            out.push_back(NMV2CmdPhysAccess{nil, pr, tex->_res, isWrite});
++            out.push_back(NMV2CmdPhysAccess{nil, pr, tex->_res, isWrite, syncDirect});
+         }
+     }
+     // Plane 1 (bi-planar YCbCr: shadow OR direct, #510 P2 #17)
+@@ -12125,7 +12210,7 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess>
+     } else if (tex->_plane1Res.token_id != 0) {
+         NMV2PhysRange p1Pr{};
+         if (nm_v2_texture_effective_plane1_phys_range(tex, &p1Pr)) {
+-            out.push_back(NMV2CmdPhysAccess{nil, p1Pr, tex->_plane1Res, isWrite});
++            out.push_back(NMV2CmdPhysAccess{nil, p1Pr, tex->_plane1Res, isWrite, syncDirect});
+         }
+     }
+ }
+@@ -21761,10 +21846,14 @@ static void nm_v2_residency_latch_gpu_written(NSArray<id<MTLAllocation>> *allocs
+ 
+     NMV2DeviceState *st = _deviceState ? _deviceState : nm_v2_state(_device);
+     BOOL anyShadow = NO;
++    BOOL anySyncDirect = NO;
+     for (const NMV2CmdPhysAccess &a : accesses) {
+-        if (a.shadowRoot != nil) {
+-            anyShadow = YES;
+-            break;
++        if (a.shadowRoot != nil) anyShadow = YES;
++        if (a.syncDirectWrite) anySyncDirect = YES;
++    }
++    if (__builtin_expect(anySyncDirect, 0)) {
++        NMV2_LOCK(self) {
++            _hasDirectCaptureWrite = YES;   // S18 F160
+         }
+     }
+     // R13/R14-2 fast-path: when no access is a shadow root and the active batch has no shadow syncs,
+@@ -22948,6 +23037,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     std::vector<NmV2ResourceInfo> sharedArenaDirtyBos;
+     BOOL hasAnyPresent = NO;
+     BOOL hasShadowedPresent = NO;
++    BOOL hasDirectCaptureWrite = NO;   // S18 F160
+     NMV2DeviceState *st = nm_v2_state(_device);
+     uint64_t submittedFence = 0;
+     uint64_t lastAsyncSegFence = 0;
+@@ -22969,6 +23059,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         tailDeferredUboCopies = (_curBatchDeferredUboCopies.count > 0) ? [_curBatchDeferredUboCopies copy] : nil;
+         tailDirectAccesses = _curBatchDirectAccesses;
+         hasAnyPresent = (_presentedDrawables.count > 0);
++        hasDirectCaptureWrite = _hasDirectCaptureWrite;
+         for (NMV2PendingPresent *p in _presentedDrawables) {
+             if (p && p->_texture && (p->_texture->_iosurfaceShadowRoot || p->_texture->_plane1ShadowRoot)) {
+                 hasShadowedPresent = YES;
+@@ -23480,6 +23571,16 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         }
+     }
+ 
++    // S18 F160 (PR #74 ade6b0b, BSD-2-Clause-Patent): a capture write (linear non-swapchain IOSurface in WindowServer /
++    // replayd) must be retired before this CB reports scheduled, because the capture IOSurface goes back over IPC at
++    // scheduled time. A CB that presents a drawable keeps the present path's own ordering. nm-capsync=0 turns it off.
++    if (__builtin_expect(hasDirectCaptureWrite && !hasAnyPresent && commitRc == NM_V2_OK && st && st->_dev, 0)) {
++        const uint64_t capFence = submittedFence ? submittedFence : lastAsyncSegFence;
++        if (capFence != 0ULL) {
++            (void)nm_v2_wait_fence(st->_dev, capFence, nm_v2_fence_wait_timeout_ns());
++        }
++    }
++
+     // Fix one immutable callback queue per CB for both scheduled and completed phases so
+     // concurrent/switched completionQueues still strictly order scheduled BEFORE completed!
+     dispatch_queue_t cbQ = _queue ? ([_queue completionQueue] ?: _queue->_callbackQueue) : nil;
+@@ -23789,12 +23890,24 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+             return (e && e[0] != '\0') ? (uint32_t)strtoul(e, nullptr, 10) : 16u;
+         }();
+         const BOOL isGlQueue = (_queue->_isOpenGLQueue || _queue->_openGLModeEnabled);
++        // S18 F160: a capture write (WindowServer / replayd) is waited on at commit, never offloaded async
++        BOOL hasCapWrite = NO;
++        BOOL hasPresentAtCommit = NO;
++        if (__builtin_expect(_hasDirectCaptureWrite, 0)) {
++            NMV2_LOCK(self) {
++                hasCapWrite = _hasDirectCaptureWrite;
++                hasPresentAtCommit = (_presentedDrawables.count > 0);
++            }
++        }
+         const BOOL shouldOffloadAsync =
+-            _hasGpuCommands && !nm_v2_is_window_server_proc() &&
++            _hasGpuCommands && !nm_v2_is_window_server_proc() && !hasCapWrite &&
+             ((isGlQueue && sGlAsyncCommit) ||
+              (!isGlQueue && (_diagDispatchCount + _diagDrawCount) >= sInlineMaxOps));
+         const BOOL preferInline = inlineCommitEnabled && !shouldOffloadAsync;
+         [_queue _commitBuffer:self preferInline:preferInline];
++        if (__builtin_expect(hasCapWrite && !hasPresentAtCommit && !_hasShadowAtCommit, 0)) {
++            [self waitUntilScheduled];   // S18 F160: scheduled implies retired for capture CBs (see _executeCommitOnSubmitQueue)
++        }
+         nm_v2_cpuprof_on_commit();
+         return;
+     }
+-- 
+2.43.0
+

@@ -1,0 +1,186 @@
+From 9a99d648f1adab676d6b1ffee4a90ead819d79ab Mon Sep 17 00:00:00 2001
+From: iceland <iceland@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 17:22:49 +0200
+Subject: [PATCH 138/144] S18 F178: pipeline-state cache evicts only the
+ least-recently-used entry (nm-psolru=0 off)
+
+When the cache was full (256 entries in WindowServer, 128 elsewhere) it was swapped for an empty one, so WindowServer rebuilt
+every pipeline it used over the next frames, a burst of PSO builds on its thread. Now _pipelineOrder (an ordered set, LRU
+first) tracks the keys; a hit moves its key to the recent end, and when full only the first key's pipeline leaves. The
+displaced pipeline is released after the lock is dropped (its teardown can re-enter the slab and BO pools). Lookups and
+publishes of the compute and render pipeline paths go through nm_v2_find_pipeline_locked / nm_v2_publish_pipeline (a racing
+builder's entry wins, as before); the memory-pressure and unloadShaderCaches resets clear the order too. A drop-all event is
+counted and logged as "nmv2-pso-cache dropall=N lru_evict=M lru=0|1" (first, then every 16th) so a log-only run can count
+them. Limits unchanged. Built in (1); off (the old drop-all): boot word nm-psolru=0 or NATIVE_METAL_DISABLE_PSOLRU=1.
+
+Credit: UniXNU/NativeMetal PR #74 ade6b0b (nm_v2_find_pipeline_locked / nm_v2_publish_pipeline / _pipelineOrder,
+BSD-2-Clause-Patent), adapted to our two call sites and our limits.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../NativeAdrenoMetalV2.mm                    | 86 ++++++++++++++-----
+ 1 file changed, 64 insertions(+), 22 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 962f7b6..3476f14 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2612,6 +2612,7 @@ struct NMV2CmdPhysAccess {
+     dispatch_source_t _ioSurfaceMemPressureSource;
+     NSObject *_ioSurfaceTimerLock;
+     NSMutableDictionary<NSString *, id> *_pipelineCache;
++    NSMutableOrderedSet<NSString *> *_pipelineOrder;  // S18 F178: least-recently-used first; keys of _pipelineCache
+     NSMutableDictionary<NSString *, id> *_stitchedLibCache;
+     NMV2TransientBO *_wavePvtMemBOs[8];
+     NMV2TransientBO *_fiberPvtMemBOs[8];
+@@ -3585,6 +3586,61 @@ static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 64ULL * 1024ULL * 1
+ static inline NSUInteger nm_v2_pipeline_cache_max_entries(void) {
+     return nm_v2_is_window_server_proc() ? 256u : 128u;
+ }
++// S18 F178 (UniXNU/NativeMetal PR #74 ade6b0b nm_v2_find_pipeline_locked / nm_v2_publish_pipeline, BSD-2-Clause-Patent):
++// when the pipeline-state cache is full only the least-recently-used entry leaves, instead of the whole cache being
++// swapped for an empty one (which made WindowServer rebuild every pipeline it uses over the next frames, a burst of PSO
++// builds on its thread). A hit moves the key to the most-recent end of _pipelineOrder. The displaced pipeline is released
++// AFTER the lock is dropped (its teardown can re-enter the slab and BO pools). The limits stay ours: 256 in WindowServer,
++// 128 elsewhere. Built in (1); off (the old drop-all): boot word nm-psolru=0 or NATIVE_METAL_DISABLE_PSOLRU=1. A drop-all
++// event (either mode) is counted and logged once per 16 events as "nmv2-pso-cache dropall=N lru_evict=M".
++static inline bool nm_v2_psolru_on(void) {
++    static const bool on = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_PSOLRU", "nm-psolru=0");
++    return on;
++}
++static std::atomic<uint32_t> gNmPsoDropAll{0}, gNmPsoLruEvict{0};
++// Caller holds st's lock.
++static id nm_v2_find_pipeline_locked(NMV2DeviceState *st, NSString *key) {
++    id hit = st->_pipelineCache[key];
++    if (hit && ![st->_pipelineOrder.lastObject isEqual:key]) {
++        [st->_pipelineOrder removeObject:key];
++        [st->_pipelineOrder addObject:key];
++    }
++    return hit;
++}
++// Publishes `pso` under `key`; returns the entry that ends up cached (a racing builder's, when there is one).
++static id nm_v2_publish_pipeline(NMV2DeviceState *st, NSString *key, id pso) {
++    __attribute__((objc_precise_lifetime)) id evicted = nil;
++    id result = pso;
++    NMV2_LOCK(st) {
++        id hit = nm_v2_find_pipeline_locked(st, key);
++        if (hit) {
++            result = hit;
++        } else {
++            if (st->_pipelineCache.count >= nm_v2_pipeline_cache_max_entries()) {
++                NSString *old = nm_v2_psolru_on() ? st->_pipelineOrder.firstObject : nil;
++                if (old && st->_pipelineCache[old]) {
++                    evicted = st->_pipelineCache[old];
++                    [st->_pipelineCache removeObjectForKey:old];
++                    [st->_pipelineOrder removeObjectAtIndex:0];
++                    gNmPsoLruEvict.fetch_add(1u, std::memory_order_relaxed);
++                } else {
++                    evicted = st->_pipelineCache;
++                    st->_pipelineCache = [[NSMutableDictionary alloc] init];
++                    [st->_pipelineOrder removeAllObjects];
++                    const uint32_t n = gNmPsoDropAll.fetch_add(1u, std::memory_order_relaxed) + 1u;
++                    if ((n & 15u) == 1u) {
++                        os_log(nm_v2_os_log(), "nmv2-pso-cache dropall=%u lru_evict=%u lru=%u",
++                               n, gNmPsoLruEvict.load(std::memory_order_relaxed), (unsigned)nm_v2_psolru_on());
++                    }
++                }
++            }
++            st->_pipelineCache[key] = pso;
++            [st->_pipelineOrder addObject:key];
++        }
++    }
++    evicted = nil;
++    return result;
++}
+ // Owned textures may pick the UBWC layout on A7XX (0 = host mock default A740) and on the A840. The layout
+ // (NM_LAYOUT_UBWC_4, nm_a740_compute_ubwc4_layout) is Mesa's fdl6 one, the same for a6xx..a8xx; the A840's
+ // UBWC 6.0 / highest bank bit 16 are mode-register values our kernel programs (hakios_iceland_gpu.c, from
+@@ -3687,6 +3743,7 @@ static inline BOOL nm_v2_iosurface_owner_or_grace(IOSurfaceRef s) {
+                                                  DISPATCH_QUEUE_SERIAL);
+     _ioSurfaceTimerLock = [[NSObject alloc] init];
+     _pipelineCache = [[NSMutableDictionary alloc] init];
++    _pipelineOrder = [[NSMutableOrderedSet alloc] init];
+     _volatileResources = [NSHashTable weakObjectsHashTable];
+     _lastMallocReliefNs.store(0ULL, std::memory_order_relaxed);
+     _mallocReliefFirstRequestNs.store(0ULL, std::memory_order_relaxed);
+@@ -3842,6 +3899,7 @@ static inline BOOL nm_v2_iosurface_owner_or_grace(IOSurfaceRef s) {
+         if (_pipelineCache.count > 64u) {
+             dropPipelines = _pipelineCache;
+             _pipelineCache = [[NSMutableDictionary alloc] init];
++            [_pipelineOrder removeAllObjects];
+         }
+         if (_stitchedLibCache.count > 0u) {
+             dropStitched = _stitchedLibCache;
+@@ -9240,6 +9298,7 @@ nmv2_ios_root_unlocked:
+     _ioSurfaceMaintQueue = nil;
+     _ioSurfaceTimerLock = nil;
+     _pipelineCache = nil;
++    _pipelineOrder = nil;
+     {
+         NMV2UnfairGuard glGuard(&_glSurfaceLock);
+         if (_glSurfaceConnect) {
+@@ -33001,6 +33060,7 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
+         if (st->_pipelineCache.count > 0u) {
+             dropPipelines = st->_pipelineCache;
+             st->_pipelineCache = [[NSMutableDictionary alloc] init];
++            [st->_pipelineOrder removeAllObjects];
+         }
+         if (st->_stitchedLibCache.count > 0u) {
+             dropStitched = st->_stitchedLibCache;
+@@ -37583,7 +37643,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+     }
+     NSString *cacheKey = [NSString stringWithFormat:@"cs:%@", nm_v2_hex16(cacheDigest)];
+     NMV2_LOCK(st) {
+-        id cached = st->_pipelineCache[cacheKey];
++        id cached = nm_v2_find_pipeline_locked(st, cacheKey);  // S18 F178: a hit refreshes its LRU position
+         if ([cached isKindOfClass:[NMV2ComputePipelineState class]]) {
+             return (id<MTLComputePipelineState>)cached;
+         }
+@@ -37705,16 +37765,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+     pso->_linkedFunctionsDescriptor = linkedFunctions ? [linkedFunctions copy] : nil;
+     pso->_preloadedLibraries = preloadedLibraries.count > 0 ? [preloadedLibraries copy] : nil;
+     pso->_isTpgSpecialized = hasLocalOverride;
+-    __attribute__((objc_precise_lifetime)) NSMutableDictionary<NSString *, id> *dropPipelines = nil;
+-    NMV2_LOCK(st) {
+-        if (st->_pipelineCache.count >= nm_v2_pipeline_cache_max_entries()) {
+-            dropPipelines = st->_pipelineCache;
+-            st->_pipelineCache = [[NSMutableDictionary alloc] init];
+-        }
+-        st->_pipelineCache[cacheKey] = pso;
+-    }
+-    dropPipelines = nil;
+-    return pso;
++    return nm_v2_publish_pipeline(st, cacheKey, pso);  // S18 F178: LRU single-entry eviction (nm-psolru=0 = drop all)
+ }
+ 
+ - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
+@@ -38356,7 +38407,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+     }
+     NSString *cacheKey = [[NSString alloc] initWithBytes:keyBuf length:sizeof(keyBuf) encoding:NSASCIIStringEncoding];
+     NMV2_LOCK(st) {
+-        id cached = st->_pipelineCache[cacheKey];
++        id cached = nm_v2_find_pipeline_locked(st, cacheKey);  // S18 F178: a hit refreshes its LRU position
+         if ([cached isKindOfClass:[NMV2RenderPipelineState class]]) {
+             return (id<MTLRenderPipelineState>)cached;
+         }
+@@ -38786,16 +38837,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+             }
+         }
+     }
+-    __attribute__((objc_precise_lifetime)) NSMutableDictionary<NSString *, id> *dropPipelines = nil;
+-    NMV2_LOCK(st) {
+-        if (st->_pipelineCache.count >= nm_v2_pipeline_cache_max_entries()) {
+-            dropPipelines = st->_pipelineCache;
+-            st->_pipelineCache = [[NSMutableDictionary alloc] init];
+-        }
+-        st->_pipelineCache[cacheKey] = pso;
+-    }
+-    dropPipelines = nil;
+-    return pso;
++    return nm_v2_publish_pipeline(st, cacheKey, pso);  // S18 F178: LRU single-entry eviction (nm-psolru=0 = drop all)
+ }
+ 
+ - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+-- 
+2.43.0
+

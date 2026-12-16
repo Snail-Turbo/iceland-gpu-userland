@@ -1,0 +1,387 @@
+From e2a9f5e928cc7bc1771559d9e23c40a9436ab62d Mon Sep 17 00:00:00 2001
+From: iceland <iceland@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 17:19:07 +0200
+Subject: [PATCH 135/144] S18 F190: trigger-gated per-API CPU profiler for
+ WindowServer, log only (nm-cpuprof=0 off)
+
+Per-bucket wall and thread-CPU time of the Metal API calls on the thread that takes the trigger (newTex, newBuf, newPSO,
+render/blit/compute encoder creation, setPSO, setBytes, setTex, draw, endEnc, commit, waitUntilScheduled/Completed), plus
+the caller backtrace of the last blocking waitUntil*. `touch /tmp/nm_cpuprof_trigger_<WindowServer pid>` (or /var/tmp)
+starts it; 90 commits later the report is written to /tmp/nm_cpuprof_dump_<pid>.txt and one "nmv2-cpuprof done" os_log
+line. Zero cost until triggered (one relaxed atomic load per call; in WindowServer a stat() every 8th commit). Changes
+nothing in the rendering path. Built in (1); off: boot word nm-cpuprof=0 or NATIVE_METAL_DISABLE_CPUPROF=1.
+
+Credit: UniXNU/NativeMetal PR #74 ade6b0b (NMV2CpuProfState / NM_CPUPROF_SCOPE, BSD-2-Clause-Patent). Reworked: thread
+identity by pthread_threadid_np (no pthread_t race), trigger dir /tmp or /var/tmp, per-commit frame unit when the CA
+update hook is not installed, os_log summary, unique scope names (the upstream ##__LINE__ paste did not expand).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../NativeAdrenoMetalV2.mm                    | 218 ++++++++++++++++++
+ 1 file changed, 218 insertions(+)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 36ca3fd..4a1acf1 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -14,6 +14,7 @@
+ #include <malloc/malloc.h>
+ #include <dlfcn.h>
+ #include <errno.h>
++#include <execinfo.h>
+ #include <mach-o/dyld.h>
+ #include <mach-o/getsect.h>
+ #include <objc/message.h>
+@@ -3020,6 +3021,201 @@ static bool nm_v2_nmx_switch_on(const char *env, const char *offWord) {
+     }
+     return true;
+ }
++// ============================================================================
++// S18 F190: trigger-gated per-API CPU profiler (log only). Credit: UniXNU/NativeMetal PR #74 ade6b0b (NMV2CpuProfState /
++// NM_CPUPROF_SCOPE, BSD-2-Clause-Patent), reworked: trigger file in /tmp or /var/tmp, one os_log summary line, WS frames
++// from the CA update hook when ca-free-wakeup is on (else per-commit). Zero cost until triggered: one relaxed atomic load
++// per API call, and in WindowServer a stat() every 8th commit. Built in (1); off: boot word nm-cpuprof=0 or
++// NATIVE_METAL_DISABLE_CPUPROF=1. Use: `touch /tmp/nm_cpuprof_trigger_<WindowServer pid>`; after 90 commits of the thread
++// that saw the trigger the report is written to /tmp/nm_cpuprof_dump_<pid>.txt (same directory as the trigger) and one
++// "nmv2-cpuprof" os_log line. It changes nothing in the rendering path.
++// ============================================================================
++static bool nm_v2_cpuprof_enabled(void) {
++    static const bool on = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_CPUPROF", "nm-cpuprof=0");
++    return on;
++}
++enum NmProfBucket : uint32_t {
++    kNmProfNewTex = 0, kNmProfNewTexIOS, kNmProfNewTexView, kNmProfNewBuf, kNmProfNewPSO,
++    kNmProfRenderEnc, kNmProfBlitEnc, kNmProfCompEnc, kNmProfSetPSO, kNmProfSetBytes,
++    kNmProfSetTex, kNmProfDraw, kNmProfEndEnc, kNmProfCommit, kNmProfWaitSched, kNmProfWaitComp,
++    kNmProfBucketCount
++};
++static const char *const kNmProfBucketNames[kNmProfBucketCount] = {
++    "newTex", "newTexIOS", "newTexView", "newBuf", "newPSO",
++    "renderEnc", "blitEnc", "compEnc", "setPSO", "setBytes",
++    "setTex", "draw", "endEnc", "commit", "waitSched", "waitComp"
++};
++struct NMV2CpuProfState {
++    std::atomic<bool> active{false};
++    std::atomic<uint64_t> startWallNs{0};
++    std::atomic<uint64_t> startCpuNs{0};
++    std::atomic<uint64_t> commits{0};
++    std::atomic<uint64_t> wsFrames{0};     // counted by the CA update hook (F177) when installed
++    std::atomic<uint64_t> pollCounter{0};
++    std::atomic<int64_t> lastTrigMtimeSec{0};
++    std::atomic<int64_t> lastTrigMtimeNsec{0};
++    std::atomic<uint64_t> calls[kNmProfBucketCount];
++    std::atomic<uint64_t> wallNs[kNmProfBucketCount];
++    std::atomic<uint64_t> cpuNs[kNmProfBucketCount];
++    std::atomic<uintptr_t> lastWaitBt[6];  // caller backtrace of the last blocking waitUntil* on the profiled thread
++    std::atomic<uint32_t> lastWaitBtLen{0};
++    std::atomic<uint32_t> lastWaitKind{0}; // 1 = waitUntilScheduled, 2 = waitUntilCompleted
++    std::atomic<uint32_t> lastWaitDraws{0};
++    std::atomic<uint32_t> lastWaitFlags{0};
++    std::atomic<uint64_t> mainTidNp{0};    // pthread_threadid_np of the thread that took the trigger
++    char dir[16] = "/tmp";
++};
++static NMV2CpuProfState gNmCpuProf;
++static thread_local uint32_t gNmCpuProfDepth = 0u;
++static inline uint64_t nm_v2_cpuprof_tid(void) {
++    uint64_t t = 0;
++    pthread_threadid_np(nullptr, &t);
++    return t;
++}
++struct NMV2CpuProfScope {
++    uint32_t bucket;
++    uint64_t tWall;
++    uint64_t tCpu;
++    bool armed;
++    explicit inline NMV2CpuProfScope(uint32_t b) noexcept : bucket(b), tWall(0), tCpu(0), armed(false) {
++        if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
++            if (gNmCpuProfDepth == 0u && nm_v2_cpuprof_tid() == gNmCpuProf.mainTidNp.load(std::memory_order_relaxed)) {
++                armed = true;
++                tWall = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++                tCpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
++            }
++            ++gNmCpuProfDepth;
++        }
++    }
++    inline ~NMV2CpuProfScope() noexcept {
++        if (__builtin_expect(armed, 0)) {
++            const uint64_t eWall = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++            const uint64_t eCpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
++            gNmCpuProf.calls[bucket].fetch_add(1u, std::memory_order_relaxed);
++            gNmCpuProf.wallNs[bucket].fetch_add(eWall - tWall, std::memory_order_relaxed);
++            gNmCpuProf.cpuNs[bucket].fetch_add(eCpu - tCpu, std::memory_order_relaxed);
++            --gNmCpuProfDepth;
++        } else if (__builtin_expect(gNmCpuProfDepth > 0u, 0)) {
++            --gNmCpuProfDepth;
++        }
++    }
++};
++#define NM_CPUPROF_CAT2(a, b) a##b
++#define NM_CPUPROF_CAT(a, b) NM_CPUPROF_CAT2(a, b)
++#define NM_CPUPROF_SCOPE(b) NMV2CpuProfScope NM_CPUPROF_CAT(_nmCpuProfScope_, __LINE__)(b)
++// The caller backtrace of a blocking wait on the profiled thread (kind 1 = scheduled, 2 = completed).
++static inline void nm_v2_cpuprof_note_wait(uint32_t kind, uint32_t draws, uint32_t flags) {
++    if (__builtin_expect(!gNmCpuProf.active.load(std::memory_order_relaxed), 1)) return;
++    if (nm_v2_cpuprof_tid() != gNmCpuProf.mainTidNp.load(std::memory_order_relaxed)) return;
++    void *bt[8] = {};
++    const int nbt = backtrace(bt, 8);
++    const uint32_t saveN = (nbt > 1) ? (uint32_t)std::min(nbt - 1, 6) : 0u;
++    for (uint32_t k = 0; k < saveN; ++k)
++        gNmCpuProf.lastWaitBt[k].store((uintptr_t)bt[k + 1], std::memory_order_relaxed);
++    gNmCpuProf.lastWaitBtLen.store(saveN, std::memory_order_relaxed);
++    gNmCpuProf.lastWaitKind.store(kind, std::memory_order_relaxed);
++    gNmCpuProf.lastWaitDraws.store(draws, std::memory_order_relaxed);
++    gNmCpuProf.lastWaitFlags.store(flags, std::memory_order_relaxed);
++}
++// Called after every commit. In WindowServer only: poll for the trigger file, and while a profile runs count commits and
++// write the report after 90 of them on the thread that took the trigger.
++static void nm_v2_cpuprof_on_commit(void) {
++    if (!nm_v2_cpuprof_enabled() || !nm_v2_is_window_server_proc()) return;
++    static const char *const kDirs[2] = {"/tmp", "/var/tmp"};
++    if (!gNmCpuProf.active.load(std::memory_order_relaxed)) {
++        const uint64_t n = gNmCpuProf.pollCounter.fetch_add(1u, std::memory_order_relaxed);
++        if ((n & 7u) != 0u) return;
++        for (int d = 0; d < 2; ++d) {
++            char trig[160];
++            snprintf(trig, sizeof(trig), "%s/nm_cpuprof_trigger_%d", kDirs[d], (int)getpid());
++            struct stat st{};
++            if (stat(trig, &st) != 0) continue;
++            if (st.st_mtimespec.tv_sec == gNmCpuProf.lastTrigMtimeSec.load(std::memory_order_relaxed) &&
++                st.st_mtimespec.tv_nsec == gNmCpuProf.lastTrigMtimeNsec.load(std::memory_order_relaxed)) continue;
++            gNmCpuProf.lastTrigMtimeSec.store(st.st_mtimespec.tv_sec, std::memory_order_relaxed);
++            gNmCpuProf.lastTrigMtimeNsec.store(st.st_mtimespec.tv_nsec, std::memory_order_relaxed);
++            for (uint32_t i = 0; i < kNmProfBucketCount; ++i) {
++                gNmCpuProf.calls[i].store(0, std::memory_order_relaxed);
++                gNmCpuProf.wallNs[i].store(0, std::memory_order_relaxed);
++                gNmCpuProf.cpuNs[i].store(0, std::memory_order_relaxed);
++            }
++            gNmCpuProf.commits.store(0, std::memory_order_relaxed);
++            gNmCpuProf.wsFrames.store(0, std::memory_order_relaxed);
++            for (uint32_t k = 0; k < 6; ++k) gNmCpuProf.lastWaitBt[k].store(0, std::memory_order_relaxed);
++            gNmCpuProf.lastWaitBtLen.store(0, std::memory_order_relaxed);
++            gNmCpuProf.lastWaitKind.store(0, std::memory_order_relaxed);
++            gNmCpuProf.lastWaitDraws.store(0, std::memory_order_relaxed);
++            gNmCpuProf.lastWaitFlags.store(0, std::memory_order_relaxed);
++            snprintf(gNmCpuProf.dir, sizeof(gNmCpuProf.dir), "%s", kDirs[d]);
++            gNmCpuProf.mainTidNp.store(nm_v2_cpuprof_tid(), std::memory_order_relaxed);
++            gNmCpuProf.startWallNs.store(clock_gettime_nsec_np(CLOCK_UPTIME_RAW), std::memory_order_relaxed);
++            gNmCpuProf.startCpuNs.store(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID), std::memory_order_relaxed);
++            gNmCpuProf.active.store(true, std::memory_order_release);
++            os_log(nm_v2_os_log(), "nmv2-cpuprof start dir=%{public}s", gNmCpuProf.dir);
++            return;
++        }
++        return;
++    }
++    if (nm_v2_cpuprof_tid() != gNmCpuProf.mainTidNp.load(std::memory_order_relaxed)) return;
++    const uint64_t c = gNmCpuProf.commits.fetch_add(1u, std::memory_order_relaxed) + 1u;
++    if (c < 90u) return;
++    gNmCpuProf.active.store(false, std::memory_order_release);
++    const uint64_t totWallNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - gNmCpuProf.startWallNs.load(std::memory_order_relaxed);
++    const uint64_t totCpuNs = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - gNmCpuProf.startCpuNs.load(std::memory_order_relaxed);
++    const uint64_t wsFrames = gNmCpuProf.wsFrames.load(std::memory_order_relaxed);
++    const double denom = wsFrames > 0 ? (double)wsFrames : (double)c;
++    char trig[160], dump[160];
++    snprintf(trig, sizeof(trig), "%s/nm_cpuprof_trigger_%d", gNmCpuProf.dir, (int)getpid());
++    snprintf(dump, sizeof(dump), "%s/nm_cpuprof_dump_%d.txt", gNmCpuProf.dir, (int)getpid());
++    uint64_t sumMetalWallNs = 0, sumMetalCpuNs = 0;
++    for (uint32_t i = 0; i < kNmProfBucketCount; ++i) {
++        sumMetalWallNs += gNmCpuProf.wallNs[i].load(std::memory_order_relaxed);
++        sumMetalCpuNs += gNmCpuProf.cpuNs[i].load(std::memory_order_relaxed);
++    }
++    os_log(nm_v2_os_log(),
++           "nmv2-cpuprof done commits=%llu ws_frames=%llu total_wall_ms=%.2f main_cpu_ms=%.2f wall_per_f_ms=%.2f cpu_per_f_ms=%.2f metal_cpu_per_f_us=%.1f frame_unit=%{public}s",
++           (unsigned long long)c, (unsigned long long)wsFrames, totWallNs / 1e6, totCpuNs / 1e6,
++           (totWallNs / 1e6) / denom, (totCpuNs / 1e6) / denom, (sumMetalCpuNs / 1e3) / denom,
++           wsFrames > 0 ? "ca-update" : "commit");
++    FILE *fp = fopen(dump, "w");
++    if (fp) {
++        fprintf(fp, "pid=%d commits=%llu ws_frames=%llu frame_unit=%s total_wall=%.2fms main_cpu=%.2fms wall/f=%.2fms cpu/f=%.2fms est_fps=%.1f\n",
++                (int)getpid(), (unsigned long long)c, (unsigned long long)wsFrames, wsFrames > 0 ? "ca-update" : "commit",
++                totWallNs / 1e6, totCpuNs / 1e6, (totWallNs / 1e6) / denom, (totCpuNs / 1e6) / denom,
++                totWallNs > 0 ? (denom * 1e9 / (double)totWallNs) : 0.0);
++        fprintf(fp, "  %-12s %8s %9s %9s %9s\n", "bucket", "calls/f", "wall_us/f", "cpu_us/f", "tot_cpu_ms");
++        for (uint32_t i = 0; i < kNmProfBucketCount; ++i) {
++            const uint64_t calls = gNmCpuProf.calls[i].load(std::memory_order_relaxed);
++            const uint64_t w = gNmCpuProf.wallNs[i].load(std::memory_order_relaxed);
++            const uint64_t cpu = gNmCpuProf.cpuNs[i].load(std::memory_order_relaxed);
++            if (calls == 0) continue;
++            fprintf(fp, "  %-12s %8.1f %9.1f %9.1f %9.2f\n",
++                    kNmProfBucketNames[i], calls / denom, (w / 1e3) / denom, (cpu / 1e3) / denom, cpu / 1e6);
++        }
++        fprintf(fp, "  %-12s %8s %9.1f %9.1f %9.2f\n", "METAL_SUM", "-",
++                (sumMetalWallNs / 1e3) / denom, (sumMetalCpuNs / 1e3) / denom, sumMetalCpuNs / 1e6);
++        fprintf(fp, "  %-12s %8s %9.1f %9.1f %9.2f\n", "NON_METAL", "-",
++                ((int64_t)totWallNs - (int64_t)sumMetalWallNs) / 1e3 / denom,
++                ((int64_t)totCpuNs - (int64_t)sumMetalCpuNs) / 1e3 / denom,
++                ((int64_t)totCpuNs - (int64_t)sumMetalCpuNs) / 1e6);
++        const uint32_t btLen = gNmCpuProf.lastWaitBtLen.load(std::memory_order_relaxed);
++        if (btLen > 0) {
++            fprintf(fp, "  WAIT_INFO: kind=%u(1=sched,2=comp) draws=%u flags=0x%x\n",
++                    gNmCpuProf.lastWaitKind.load(std::memory_order_relaxed),
++                    gNmCpuProf.lastWaitDraws.load(std::memory_order_relaxed),
++                    gNmCpuProf.lastWaitFlags.load(std::memory_order_relaxed));
++            for (uint32_t k = 0; k < btLen && k < 6; ++k) {
++                const uintptr_t addr = gNmCpuProf.lastWaitBt[k].load(std::memory_order_relaxed);
++                Dl_info dli{};
++                dladdr((const void *)addr, &dli);
++                fprintf(fp, "    bt[%u]: 0x%lx %s (%s)\n", k, (unsigned long)addr,
++                        dli.dli_sname ? dli.dli_sname : "?", dli.dli_fname ? dli.dli_fname : "?");
++            }
++        }
++        fclose(fp);
++    }
++    unlink(trig);
++}
+ // S18 F-162 (replaces the setenv that nm_v2_pick_writable_cache_dir made after process start; nm-shcache-guard=0 turns
+ // it off): Mesa's own disk cache is switched off at dylib load, when the process is still single-threaded and setenv is
+ // safe, in a Seatbelt-sandboxed process whose Mesa cache directory ($MESA_SHADER_CACHE_DIR, else $XDG_CACHE_HOME or
+@@ -23399,6 +23595,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     }
+ }
+ - (void)commit {
++    NM_CPUPROF_SCOPE(kNmProfCommit);
+     if (_queue) {
+         static dispatch_once_t inlineCommitOnce;
+         static BOOL inlineCommitEnabled = YES;
+@@ -23429,6 +23626,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+              (!isGlQueue && (_diagDispatchCount + _diagDrawCount) >= sInlineMaxOps));
+         const BOOL preferInline = inlineCommitEnabled && !shouldOffloadAsync;
+         [_queue _commitBuffer:self preferInline:preferInline];
++        nm_v2_cpuprof_on_commit();
+         return;
+     }
+     [self _runCommitTimeUboCopies];
+@@ -23461,6 +23659,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+ - (BOOL)commitAndWaitUntilSubmitted {
+     if (_queue) {
+         [_queue _commitBuffer:self preferInline:YES];
++        nm_v2_cpuprof_on_commit();
+     } else {
+         [self commit];
+     }
+@@ -23543,6 +23742,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     }
+ }
+ - (void)waitUntilScheduled {
++    NM_CPUPROF_SCOPE(kNmProfWaitSched);
++    nm_v2_cpuprof_note_wait(1u, _diagDrawCount,
++                            (_submitDone ? 1u : 0u) | (_scheduledHandlersDone ? 2u : 0u) | (_completionStatePublished ? 4u : 0u));
+     if ([self status] < MTLCommandBufferStatusCommitted) {
+         if (_queue) {
+             [_queue _commitBuffer:self preferInline:YES];
+@@ -23566,6 +23768,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     [_waitCond unlock];
+ }
+ - (void)waitUntilCompleted {
++    NM_CPUPROF_SCOPE(kNmProfWaitComp);
++    nm_v2_cpuprof_note_wait(2u, _diagDrawCount,
++                            (_submitDone ? 1u : 0u) | (_scheduledHandlersDone ? 2u : 0u) | (_completionStatePublished ? 4u : 0u));
+     if ([self status] < MTLCommandBufferStatusCommitted) {
+         if (_queue) {
+             [_queue _commitBuffer:self preferInline:YES];
+@@ -23593,6 +23798,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     [_waitCond unlock];
+ }
+ - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
++    NM_CPUPROF_SCOPE(kNmProfBlitEnc);
+     NMV2BlitCommandEncoder *enc = [[NMV2BlitCommandEncoder alloc] init];
+     enc->_cmdBuf = self;
+     return enc;
+@@ -23615,6 +23821,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     return [self computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
+ }
+ - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)dispatchType {
++    NM_CPUPROF_SCOPE(kNmProfCompEnc);
+     NMV2ComputeCommandEncoder *enc = [[NMV2ComputeCommandEncoder alloc] init];
+     enc->_cmdBuf = self;
+     enc->_dispatchType = dispatchType;
+@@ -23748,6 +23955,7 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+ }
+ 
+ - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
++    NM_CPUPROF_SCOPE(kNmProfRenderEnc);
+     if (!desc || !_batch) {
+         NMV2_LOCK(self) {
+             _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"renderCommandEncoderWithDescriptor: invalid descriptor or batch");
+@@ -29179,6 +29387,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+ }
+ 
+ - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState {
++    NM_CPUPROF_SCOPE(kNmProfSetPSO);  // S18 F190
+     if (_ended || !_cmdBuf || !_cmdBuf->_batch) return;
+     __unsafe_unretained NMV2RenderPipelineState *pso = nm_v2_as_render_pso(pipelineState);
+     if (!pso) {
+@@ -29517,6 +29726,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+ }
+ 
+ - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
++    NM_CPUPROF_SCOPE(kNmProfSetBytes);  // S18 F190
+     if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch || index >= kNMV2MaxComputeBufferSlots) return;
+     const uint32_t bit = 1u << (uint32_t)index;
+     _slots->vertexBuffers[index] = nil;
+@@ -29557,6 +29767,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+ }
+ 
+ - (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
++    NM_CPUPROF_SCOPE(kNmProfSetTex);  // S18 F190
+     if (_ended || !_slots || index >= kNMV2MaxTextureSlots) return;
+     if (!texture) {
+         if (!_slots->vertexTextures[index]) return;
+@@ -29684,6 +29895,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+ }
+ 
+ - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
++    NM_CPUPROF_SCOPE(kNmProfSetBytes);  // S18 F190
+     if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch || index >= kNMV2MaxComputeBufferSlots) return;
+     const uint32_t bit = 1u << (uint32_t)index;
+     _slots->fragmentBuffers[index] = nil;
+@@ -29722,6 +29934,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+ }
+ 
+ - (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
++    NM_CPUPROF_SCOPE(kNmProfSetTex);  // S18 F190
+     if (_ended || !_slots || index >= kNMV2MaxTextureSlots) return;
+     if (!texture) {
+         if (!_slots->fragmentTextures[index]) return;
+@@ -29811,6 +30024,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+ }
+ 
+ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
++    NM_CPUPROF_SCOPE(kNmProfDraw);  // S18 F190
+     if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return NO;
+     if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return NO;
+     if (!_pipeline || _pipeline->_vsRes.token_id == 0 || _pipeline->_fsRes.token_id == 0) {
+@@ -31150,6 +31364,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+     [self _setVertexAttributeStride:stride atIndex:index];
+ }
+ - (void)endEncoding {
++    NM_CPUPROF_SCOPE(kNmProfEndEnc);  // S18 F190
+     if (_ended) return;
+     _ended = YES;
+     if (_slots) {
+@@ -33163,6 +33378,7 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
+ }
+ 
+ - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
++    NM_CPUPROF_SCOPE(kNmProfNewBuf);  // S18 F190
+     return [self _newOwnedBufferWithLength:length initialBytes:nullptr options:options];
+ }
+ 
+@@ -33444,6 +33660,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+ }
+ 
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
++    NM_CPUPROF_SCOPE(kNmProfNewTex);  // S18 F190
+     NMV2DeviceState *st = nm_v2_state(self);
+     if (!st || !st->_dev || !desc || desc.width == 0 || desc.height == 0) {
+         nm_v2_log_nil_tex("newTextureWithDescriptor:", "invalid_dev_or_desc", desc, 0, 0);
+@@ -37566,6 +37783,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+ 
+ - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
+                                                              error:(NSError **)error {
++    NM_CPUPROF_SCOPE(kNmProfNewPSO);  // S18 F190
+     NMV2DeviceState *st = nm_v2_state(self);
+     if (!st || !st->_dev) {
+         if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"device unavailable");
+-- 
+2.43.0
+

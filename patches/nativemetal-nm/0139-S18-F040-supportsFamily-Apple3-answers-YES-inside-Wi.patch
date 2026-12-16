@@ -1,0 +1,52 @@
+From 7f5cdcdef64b30d71b1b05292296d85d9e67b9e2 Mon Sep 17 00:00:00 2001
+From: iceland <iceland@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 17:23:09 +0200
+Subject: [PATCH 139/144] S18 F040: supportsFamily:Apple3 answers YES inside
+ WindowServer only (nm-ws-apple3=0 off)
+
+QuartzCore's CA::OGL::new_metal_context asks supportsFamily:Apple3; when the answer is NO it installs the legacy
+discrete-GPU watchdog that calls MetalContext::finish() ([cb waitUntilCompleted]) every 128 passes, a ~1.7 ms stall on
+WindowServer's main thread (a periodic window-drag spike, class a). Answering YES for Apple3 in WindowServer removes it;
+Apple1/2/4+ stay NO, every other process and the gen8 Metal3 rule are unchanged. Gated on the process, not on a chip id, so
+it applies to the A840 as is (OS-side behaviour). One os_log line "nmv2-ws-apple3 on" when active. Built in (1); off: boot
+word nm-ws-apple3=0, NM_V2_DISABLE_WS_APPLE3=1, or the file /tmp/nm_disable_ws_apple3. Test: with F190 profiler on,
+waitUntilCompleted calls per 1000 WindowServer frames before/after.
+
+Credit: UniXNU/NativeMetal PR #74 ade6b0b (supportsFamily case MTLGPUFamilyApple3, BSD-2-Clause-Patent).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 3476f14..4bfafd8 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -33281,6 +33281,23 @@ static BOOL nm_v2_device_superclass_bool(id device, SEL sel) {
+             }();
+             return sEnableMetal3;
+         }
++        case MTLGPUFamilyApple3: {
++            // S18 F040 (UniXNU/NativeMetal PR #74 ade6b0b, BSD-2-Clause-Patent; OS-side behaviour, same on macOS 27.3):
++            // inside WindowServer only, QuartzCore's CA::OGL::new_metal_context asks supportsFamily:Apple3 and, when the
++            // answer is NO, installs the legacy discrete-GPU watchdog that calls MetalContext::finish()
++            // ([cb waitUntilCompleted]) every 128 passes, a ~1.7 ms stall on WindowServer's main thread. Answering YES for
++            // Apple3 in WindowServer removes it; Apple1/2/4+ stay NO and every other process is untouched. Gated on the
++            // process, not on a chip id, so it applies to the A840 as is. Built in (1); off: boot word nm-ws-apple3=0,
++            // NM_V2_DISABLE_WS_APPLE3=1, or the file /tmp/nm_disable_ws_apple3 (read once at first use).
++            static const BOOL sWsApple3 = []() -> BOOL {
++                if (!nm_v2_is_window_server_proc()) return NO;
++                if (!nm_v2_nmx_switch_on("NM_V2_DISABLE_WS_APPLE3", "nm-ws-apple3=0")) return NO;
++                if (access("/tmp/nm_disable_ws_apple3", F_OK) == 0) return NO;
++                os_log(nm_v2_os_log(), "nmv2-ws-apple3 on: supportsFamily:Apple3 answers YES in WindowServer");
++                return YES;
++            }();
++            return sWsApple3;
++        }
+         default:
+             // Honest capability reporting: do NOT claim unsupported Apple imageblock tile families.
+             return NO;
+-- 
+2.43.0
+

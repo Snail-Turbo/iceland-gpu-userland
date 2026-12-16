@@ -1,0 +1,58 @@
+From efa4fbb77c9b5848eb540172e9ef56fd05a10c78 Mon Sep 17 00:00:00 2001
+From: iceland <iceland@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 17:20:32 +0200
+Subject: [PATCH 136/144] S18 F151: app IOSurface idle import cache 16 -> 128
+ MiB, TTL 1.5 s, headroom 32 MiB (nm-impcache=0 off)
+
+A fullscreen CAMetalLayer app rotates three drawables; at 3392x2400x4 B = 32.6 MB each that is 97.7 MiB, which the old
+16 MiB idle cap of an app process could not hold, so every frame re-imported (BO_IMPORT + BO_MAP + TLB invalidate + cache
+clean). App processes now keep up to 128 MiB of idle imports (per entry <= 64 MiB as before) for 1.5 s with 32 MiB evicting
+headroom (was 16 MiB / 750 ms / 16 MiB). WindowServer values unchanged. Memory pressure still empties the cache. Our 97.7 MiB
+need is why 128 MiB, not upstream's 77 MiB sizing of the A750 panel. Built in (1); off: boot word nm-impcache=0 or
+NATIVE_METAL_DISABLE_IMPCACHE=1.
+
+Credit: UniXNU/NativeMetal PR #74 ade6b0b (v348; BSD-2-Clause-Patent), numbers re-derived for our 3392x2400 panel.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm | 17 ++++++++++++++---
+ 1 file changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 4a1acf1..3c70836 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3546,16 +3546,27 @@ static inline BOOL nm_v2_iosurface_allow_ro_import(void) {
+     const char *env = getenv("NATIVE_METAL_IOSURFACE_ALLOW_RO");
+     return !(env && env[0] == '0');
+ }
++// S18 F151 (UniXNU/NativeMetal PR #74 ade6b0b v348, BSD-2-Clause-Patent): a fullscreen CAMetalLayer app rotates three
++// drawables; at 3392x2400x4 B = 32.6 MB each that is 97.7 MiB, which the old 16 MiB idle cap of an app process could not
++// hold, so every frame paid BO_IMPORT + BO_MAP + a TLB invalidate + a cache clean. App processes now keep up to 128 MiB
++// of idle imports (per entry still <= 64 MiB), for 1.5 s, with 32 MiB evicting headroom; WindowServer is unchanged. Memory
++// pressure still empties the cache (existing sweep). Built in (1); off (the old 16 MiB / 750 ms / 16 MiB):
++// boot word nm-impcache=0 or NATIVE_METAL_DISABLE_IMPCACHE=1.
++static inline bool nm_v2_impcache_big(void) {
++    static const bool on = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_IMPCACHE", "nm-impcache=0");
++    return on;
++}
+ static inline uint64_t nm_v2_iosurface_idle_max_bytes(void) {
+-    return nm_v2_is_window_server_proc() ? (160ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
++    return nm_v2_is_window_server_proc() ? (160ULL * 1024ULL * 1024ULL)
++                                         : (nm_v2_impcache_big() ? (128ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL));
+ }
+ static inline uint64_t nm_v2_iosurface_idle_ttl_ns(void) {
+-    return nm_v2_is_window_server_proc()
++    return (nm_v2_is_window_server_proc() || nm_v2_impcache_big())
+         ? (1500ULL * 1000ULL * 1000ULL)
+         : (750ULL * 1000ULL * 1000ULL);
+ }
+ static inline uint64_t nm_v2_iosurface_evicting_headroom_bytes(void) {
+-    return nm_v2_is_window_server_proc() ? (32ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
++    return (nm_v2_is_window_server_proc() || nm_v2_impcache_big()) ? (32ULL * 1024ULL * 1024ULL) : (16ULL * 1024ULL * 1024ULL);
+ }
+ static constexpr uint64_t kNMV2IoSurfaceIdleMaxSingleBytes = 64ULL * 1024ULL * 1024ULL;
+ static inline NSUInteger nm_v2_pipeline_cache_max_entries(void) {
+-- 
+2.43.0
+

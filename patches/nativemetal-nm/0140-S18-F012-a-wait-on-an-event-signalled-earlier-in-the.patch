@@ -1,0 +1,47 @@
+From 11a8c8d6f50b0d5fcfef8bd461352e1079b3fffd Mon Sep 17 00:00:00 2001
+From: iceland <iceland@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 17:23:27 +0200
+Subject: [PATCH 140/144] S18 F012: a wait on an event signalled earlier in the
+ same command buffer skips the GPU poll (nm-evnopoll=0 off)
+
+encodeWaitForEvent: found the matching signal in the same command buffer already, but still emitted a
+CP_WAIT_REG_MEM poll of the event memory when the signal sat in the current unsealed batch and both values fit 32 bits.
+Our ring is single and in order, so the earlier signal (cache barrier + CP_MEM_WRITE + CP_WAIT_MEM_WRITES) has executed
+before the wait: gpuPoll is now 0 and NM_CMD_WAIT_FENCE emits only the cache barrier + CP_WAIT_FOR_ME. Removes a DRAM poll
+and a CPU/GPU race on the event backing (upstream's v402 PADBTGPU fence=61131 stall). Waits on events signalled by OTHER
+command buffers or processes are untouched. Built in (1); off: boot word nm-evnopoll=0 or NATIVE_METAL_DISABLE_EVNOPOLL=1.
+
+Credit: UniXNU/NativeMetal PR #74 ade6b0b (encodeWaitForEvent signaledInSelf, BSD-2-Clause-Patent). The barrier encoder is
+our gen8 one, unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 4bfafd8..dd49689 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -22514,8 +22514,16 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         // #237.4 + D2-P0.3: CP_WAIT_REG_MEM(WRITE_GE) is a 32-bit hardware compare on A740.
+         // Only enable gpuPoll=1 when BOTH the waited value AND the latest signaled value fit in 32 bits
+         // and sit in the current unsealed GPU batch.
+-        const uint32_t gpuPoll = (latestInCurrentBatch && ev->_eventRes.token_id != 0 &&
+-                                  value <= UINT32_MAX && latestSignaledVal <= UINT32_MAX) ? 1u : 0u;
++        // S18 F012 (UniXNU/NativeMetal PR #74 ade6b0b encodeWaitForEvent gpuPoll=0, BSD-2-Clause-Patent; v402 PADBTGPU
++        // fence=61131 stall): the signal was encoded EARLIER IN THIS SAME command buffer, and on our single in-order
++        // ring it has already executed (cache barrier + CP_MEM_WRITE + CP_WAIT_MEM_WRITES) before this wait, so the
++        // wait needs only the cache barrier + CP_WAIT_FOR_ME and no CP_WAIT_REG_MEM poll of event memory (a DRAM poll,
++        // and a CPU/GPU race on the event backing). Built in (1); off (the old poll rule): boot word nm-evnopoll=0 or
++        // NATIVE_METAL_DISABLE_EVNOPOLL=1.
++        static const bool sEvNoPoll = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_EVNOPOLL", "nm-evnopoll=0");
++        const uint32_t gpuPoll = sEvNoPoll ? 0u
++            : ((latestInCurrentBatch && ev->_eventRes.token_id != 0 &&
++                value <= UINT32_MAX && latestSignaledVal <= UINT32_MAX) ? 1u : 0u);
+         const int32_t rc = nm_v2_batch_wait_event(
+             _batch, ev->_eventRes.token_id, ev->_eventRes.token_generation,
+             ev->_eventRes.token_kind, ev->_eventRes.token_flags, 0ULL, value, gpuPoll);
+-- 
+2.43.0
+

@@ -1,0 +1,143 @@
+From 77e9037796d99c243b686a07f0bc2c85770f0dbf Mon Sep 17 00:00:00 2001
+From: iceland <iceland@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 17:24:28 +0200
+Subject: [PATCH 141/144] S18 F172: scheduled-present guard - at most 3
+ drawables in flight, never the same drawable twice (nm-schedcap=0 off)
+
+Scheduled-time presents (on by default for the single-ring A840) hand the drawable over before the GPU has finished. Two of
+them for the same drawable, or more than 3 in flight, can make the display latch a frame still being written or an old one.
+The device state now tracks the token ids of drawables whose scheduled present has not completed (_inFlightScheduledTokens
+under _schedPresentLock); a command buffer whose drawables hit a token already in flight, or would take the total above 3
+(our CAMetalLayer maximumDrawableCount default), takes the post-completion present path instead (the same accounting as the
+non-scheduled branch). Otherwise it registers its tokens, and _deliverPresentsAndFinishCompletion removes them when the CB
+completes. A collision is logged ("nmv2-schedcap collisions= same_drawable= over_cap= scheduled_ok=", first then every 64th),
+which is the census the class c-latch / c-flip tests read. Built in (1); off: boot word nm-schedcap=0 or
+NATIVE_METAL_DISABLE_SCHEDCAP=1. Independent of the K9 present gate (nm-present-gate), which still applies in the dispatched
+block.
+
+Credit: UniXNU/NativeMetal PR #74 ade6b0b (v244, _schedPresentLock / _inFlightScheduledTokens, BSD-2-Clause-Patent). The
+single-ring reasoning holds for our kernel (one in-order ring); no hardware values involved.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../NativeAdrenoMetalV2.mm                    | 81 ++++++++++++++++++-
+ 1 file changed, 77 insertions(+), 4 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index dd49689..415a9cd 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2613,6 +2613,8 @@ struct NMV2CmdPhysAccess {
+     NSObject *_ioSurfaceTimerLock;
+     NSMutableDictionary<NSString *, id> *_pipelineCache;
+     NSMutableOrderedSet<NSString *> *_pipelineOrder;  // S18 F178: least-recently-used first; keys of _pipelineCache
++    std::mutex _schedPresentLock;                     // S18 F172: guards _inFlightScheduledTokens
++    std::vector<uint32_t> _inFlightScheduledTokens;   // S18 F172: drawable token ids of scheduled presents not yet completed
+     NSMutableDictionary<NSString *, id> *_stitchedLibCache;
+     NMV2TransientBO *_wavePvtMemBOs[8];
+     NMV2TransientBO *_fiberPvtMemBOs[8];
+@@ -11597,6 +11599,7 @@ struct NMV2RenderSlotTable {
+     BOOL _completing;
+     BOOL _finished;
+     BOOL _countedDeferredPresent;
++    std::vector<uint32_t> _scheduledPresentTokens;  // S18 F172: drawable token ids this CB registered as in flight (scheduled present)
+     BOOL _hasGpuCommands;
+     BOOL _curBatchHasGpuBufferWrite;
+     BOOL _hasEventWaits;
+@@ -22788,6 +22791,18 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+             dpSt->_pendingDeferredPresents.fetch_sub(1u, std::memory_order_acq_rel);
+         }
+     }
++    if (!_scheduledPresentTokens.empty()) {
++        // S18 F172: this CB's scheduled presents are done; drop its drawables from the in-flight set
++        NMV2DeviceState *spSt = capturedState ?: nm_v2_state(_device);
++        if (spSt) {
++            std::lock_guard<std::mutex> lk(spSt->_schedPresentLock);
++            for (uint32_t tok : _scheduledPresentTokens) {
++                auto it = std::find(spSt->_inFlightScheduledTokens.begin(), spSt->_inFlightScheduledTokens.end(), tok);
++                if (it != spSt->_inFlightScheduledTokens.end()) spSt->_inFlightScheduledTokens.erase(it);
++            }
++        }
++        _scheduledPresentTokens.clear();
++    }
+     if (wrc != NM_V2_OK) {
+         nm_v2_oslog_err("CB complete error wrc=%d fence=%llu draws=%u dispatches=%u err=%s",
+                         wrc, (unsigned long long)_fenceValue, _diagDrawCount, _diagDispatchCount,
+@@ -23524,12 +23539,70 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         st && st->_presentQueue &&
+         st->_pendingDeferredPresents.load(std::memory_order_acquire) == 0u) {
+         NSArray<NMV2PendingPresent *> *schedPresents = nil;
+-        NMV2_LOCK(self) {
+-            if (_presentedDrawables.count > 0) {
+-                schedPresents = [_presentedDrawables copy];
+-                [_presentedDrawables removeAllObjects];
++        // S18 F172 (UniXNU/NativeMetal PR #74 ade6b0b v244 _schedPresentLock / _inFlightScheduledTokens, BSD-2-Clause-Patent):
++        // a scheduled present leaves before the GPU has finished, so two of them for the same drawable, or more than 3 in
++        // flight (our CAMetalLayer maximumDrawableCount), can let the display latch a frame still being written or an old
++        // one. When this CB's drawables collide with the in-flight set (a token already there, or in-flight + new > 3) it
++        // takes the post-completion present path below instead; otherwise it registers its tokens (removed again when the
++        // CB completes, _deliverPresentsAndFinishCompletion). Built in (1); off (no guard): boot word nm-schedcap=0 or
++        // NATIVE_METAL_DISABLE_SCHEDCAP=1.
++        static const bool sSchedCap = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_SCHEDCAP", "nm-schedcap=0");
++        BOOL schedCollided = NO;
++        BOOL schedGuardOk = YES;
++        if (sSchedCap) {
++            std::vector<uint32_t> candTokens;
++            NMV2_LOCK(self) {
++                for (NMV2PendingPresent *p in _presentedDrawables) {
++                    candTokens.push_back(p->_texture ? p->_texture->_res.token_id : 0u);
++                }
++            }
++            if (!candTokens.empty()) {
++                static std::atomic<uint32_t> sSchedOk{0}, sSchedSame{0}, sSchedOver{0};
++                std::lock_guard<std::mutex> lk(st->_schedPresentLock);
++                BOOL sameDrawable = NO;
++                for (uint32_t tok : candTokens) {
++                    if (tok != 0u && std::find(st->_inFlightScheduledTokens.begin(), st->_inFlightScheduledTokens.end(), tok) !=
++                                         st->_inFlightScheduledTokens.end()) {
++                        sameDrawable = YES;
++                        break;
++                    }
++                }
++                const BOOL over = (st->_inFlightScheduledTokens.size() + candTokens.size() > 3u);
++                if (sameDrawable || over) {
++                    schedGuardOk = NO;
++                    schedCollided = YES;
++                    const uint32_t nSame = sameDrawable ? sSchedSame.fetch_add(1u, std::memory_order_relaxed) + 1u
++                                                        : sSchedSame.load(std::memory_order_relaxed);
++                    const uint32_t nOver = (!sameDrawable && over) ? sSchedOver.fetch_add(1u, std::memory_order_relaxed) + 1u
++                                                                   : sSchedOver.load(std::memory_order_relaxed);
++                    const uint32_t nTot = nSame + nOver;
++                    if (nTot == 1u || (nTot & 63u) == 0u) {
++                        os_log(nm_v2_os_log(), "nmv2-schedcap collisions=%u same_drawable=%u over_cap=%u scheduled_ok=%u in_flight=%u",
++                               nTot, nSame, nOver, sSchedOk.load(std::memory_order_relaxed),
++                               (unsigned)st->_inFlightScheduledTokens.size());
++                    }
++                } else {
++                    for (uint32_t tok : candTokens) {
++                        st->_inFlightScheduledTokens.push_back(tok);
++                        _scheduledPresentTokens.push_back(tok);
++                    }
++                    sSchedOk.fetch_add(1u, std::memory_order_relaxed);
++                }
++            }
++        }
++        if (schedGuardOk) {
++            NMV2_LOCK(self) {
++                if (_presentedDrawables.count > 0) {
++                    schedPresents = [_presentedDrawables copy];
++                    [_presentedDrawables removeAllObjects];
++                }
+             }
+         }
++        if (schedCollided) {
++            // fall back to the post-completion present path (counted exactly like the else branch below)
++            _countedDeferredPresent = YES;
++            st->_pendingDeferredPresents.fetch_add(1u, std::memory_order_acq_rel);
++        }
+         if (schedPresents.count > 0) {
+             hasAnyPresent = NO;
+             dispatch_async(st->_presentQueue, ^{
+-- 
+2.43.0
+

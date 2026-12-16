@@ -1,0 +1,238 @@
+From 783c9ec7aa4134b82d1a43e1010889b1dac28cb9 Mon Sep 17 00:00:00 2001
+From: iceland <iceland@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 17:29:52 +0200
+Subject: [PATCH 144/144] S18 F032: MPS / CoreML / Vision sweep tool
+ (tools/nm-ml-sweep, test only, no driver code)
+
+nm_ml_sweep.m runs five cases through public frameworks on the NativeMetal route and prints PASS / FAIL / REFUSED per case:
+mps_matmul (MPSMatrixMultiplication 128x128 vs a CPU reference), mps_blur (MPSImageGaussianBlur on a constant image must
+stay constant), vision_featureprint and vision_classify (Vision requests, CoreML underneath), coreml_devices (whether
+MLAllComputeDevices offers a GPU device). REFUSED = the framework reports an API gap, FAIL = a wrong result or a failed
+command buffer; exit status is the FAIL count. run.sh builds it with clang, runs it under a 120 s alarm, and lists the
+nmv2-* / refusal / fault lines the driver logged during the run. MPS kernels ship as AIR metallibs, so a REFUSED or FAIL
+here points at compute / simdgroup coverage (no simdgroup_matrix on either side, see survey F032). No switch (nothing runs
+in the driver); not compiled here (no Apple SDK on the PC): first build is on the tablet or the runner.
+
+Own code, BSD-2-Clause-Patent.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tools/nm-ml-sweep/nm_ml_sweep.m | 175 ++++++++++++++++++++++++++++++++
+ tools/nm-ml-sweep/run.sh        |  23 +++++
+ 2 files changed, 198 insertions(+)
+ create mode 100644 tools/nm-ml-sweep/nm_ml_sweep.m
+ create mode 100755 tools/nm-ml-sweep/run.sh
+
+diff --git a/tools/nm-ml-sweep/nm_ml_sweep.m b/tools/nm-ml-sweep/nm_ml_sweep.m
+new file mode 100644
+index 0000000..3660b55
+--- /dev/null
++++ b/tools/nm-ml-sweep/nm_ml_sweep.m
+@@ -0,0 +1,175 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// S18 F032: MPS / CoreML / Vision sweep for the NativeMetal route. TEST ONLY: this file contains no driver code and
++// changes nothing in NativeMetal; it only calls public frameworks and prints one line per case:
++//   PASS|FAIL|REFUSED <case> <detail>
++// REFUSED = the framework says "no GPU path here / API unavailable" (a gap to read from the os_log, not a crash).
++// Exit status = number of FAIL cases. Build and run with run.sh next to this file (macOS 27.3 on the tablet, or any Mac).
++// Cases: mps_matmul (MPSMatrixMultiplication vs a CPU reference), mps_blur (MPSImageGaussianBlur on a constant image
++// must stay constant), vision_featureprint and vision_classify (Vision requests, CoreML under the hood), coreml_devices
++// (lists MLAllComputeDevices and notes whether a GPU device is offered).
++#import <CoreGraphics/CoreGraphics.h>
++#import <CoreML/CoreML.h>
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++#import <MetalPerformanceShaders/MetalPerformanceShaders.h>
++#import <Vision/Vision.h>
++#include <math.h>
++#include <stdlib.h>
++
++static int gFails = 0;
++static void report(const char *verdict, const char *name, NSString *detail) {
++    printf("%s %s %s\n", verdict, name, detail ? detail.UTF8String : "");
++    fflush(stdout);
++    if (strcmp(verdict, "FAIL") == 0) ++gFails;
++}
++
++static void test_mps_matmul(id<MTLDevice> dev) {
++    const NSUInteger n = 128;
++    const size_t bytes = n * n * sizeof(float);
++    float *a = (float *)malloc(bytes), *b = (float *)malloc(bytes), *ref = (float *)calloc(n * n, sizeof(float));
++    for (NSUInteger i = 0; i < n * n; ++i) {
++        a[i] = (float)((i * 7u) % 13u) / 13.0f;
++        b[i] = (float)((i * 5u) % 11u) / 11.0f;
++    }
++    for (NSUInteger i = 0; i < n; ++i)
++        for (NSUInteger k = 0; k < n; ++k)
++            for (NSUInteger j = 0; j < n; ++j) ref[i * n + j] += a[i * n + k] * b[k * n + j];
++    id<MTLBuffer> ba = [dev newBufferWithBytes:a length:bytes options:MTLResourceStorageModeShared];
++    id<MTLBuffer> bb = [dev newBufferWithBytes:b length:bytes options:MTLResourceStorageModeShared];
++    id<MTLBuffer> bc = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
++    if (!ba || !bb || !bc) {
++        report("FAIL", "mps_matmul", @"buffer allocation failed");
++        goto done;
++    }
++    {
++        MPSMatrixDescriptor *d = [MPSMatrixDescriptor matrixDescriptorWithRows:n columns:n rowBytes:n * sizeof(float)
++                                                                      dataType:MPSDataTypeFloat32];
++        MPSMatrix *A = [[MPSMatrix alloc] initWithBuffer:ba descriptor:d];
++        MPSMatrix *B = [[MPSMatrix alloc] initWithBuffer:bb descriptor:d];
++        MPSMatrix *C = [[MPSMatrix alloc] initWithBuffer:bc descriptor:d];
++        MPSMatrixMultiplication *mm = [[MPSMatrixMultiplication alloc] initWithDevice:dev resultRows:n resultColumns:n
++                                                                      interiorColumns:n];
++        id<MTLCommandQueue> q = [dev newCommandQueue];
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        [mm encodeToCommandBuffer:cb leftMatrix:A rightMatrix:B resultMatrix:C];
++        [cb commit];
++        [cb waitUntilCompleted];
++        if (cb.status != MTLCommandBufferStatusCompleted) {
++            report("FAIL", "mps_matmul", [NSString stringWithFormat:@"command buffer status %ld error %@", (long)cb.status, cb.error]);
++            goto done;
++        }
++        const float *c = (const float *)bc.contents;
++        float maxd = 0.0f;
++        for (NSUInteger i = 0; i < n * n; ++i) maxd = fmaxf(maxd, fabsf(c[i] - ref[i]));
++        report(maxd < 1e-3f ? "PASS" : "FAIL", "mps_matmul", [NSString stringWithFormat:@"%lux%lu max_abs_diff=%g", (unsigned long)n, (unsigned long)n, maxd]);
++    }
++done:
++    free(a);
++    free(b);
++    free(ref);
++}
++
++static void test_mps_blur(id<MTLDevice> dev) {
++    const NSUInteger w = 256, h = 256;
++    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
++                                                                                  width:w height:h mipmapped:NO];
++    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++    td.storageMode = MTLStorageModeShared;
++    id<MTLTexture> src = [dev newTextureWithDescriptor:td];
++    id<MTLTexture> dst = [dev newTextureWithDescriptor:td];
++    if (!src || !dst) {
++        report("FAIL", "mps_blur", @"texture allocation failed");
++        return;
++    }
++    uint8_t *px = (uint8_t *)malloc(w * h * 4);
++    memset(px, 128, w * h * 4);
++    [src replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:px bytesPerRow:w * 4];
++    MPSImageGaussianBlur *blur = [[MPSImageGaussianBlur alloc] initWithDevice:dev sigma:2.0f];
++    blur.edgeMode = MPSImageEdgeModeClamp;
++    id<MTLCommandQueue> q = [dev newCommandQueue];
++    id<MTLCommandBuffer> cb = [q commandBuffer];
++    [blur encodeToCommandBuffer:cb sourceTexture:src destinationTexture:dst];
++    [cb commit];
++    [cb waitUntilCompleted];
++    if (cb.status != MTLCommandBufferStatusCompleted) {
++        report("FAIL", "mps_blur", [NSString stringWithFormat:@"command buffer status %ld error %@", (long)cb.status, cb.error]);
++        free(px);
++        return;
++    }
++    memset(px, 0, w * h * 4);
++    [dst getBytes:px bytesPerRow:w * 4 fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
++    int bad = 0;
++    for (NSUInteger i = 0; i < w * h * 4; ++i)
++        if (abs((int)px[i] - 128) > 1) ++bad;
++    report(bad == 0 ? "PASS" : "FAIL", "mps_blur", [NSString stringWithFormat:@"%lux%lu constant 128 image, %d bytes off by more than 1", (unsigned long)w, (unsigned long)h, bad]);
++    free(px);
++}
++
++static CGImageRef makeGradientImage(size_t w, size_t h) {
++    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
++    CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, w * 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
++    uint8_t *p = (uint8_t *)CGBitmapContextGetData(ctx);
++    for (size_t y = 0; y < h; ++y)
++        for (size_t x = 0; x < w; ++x) {
++            uint8_t *q = p + y * w * 4 + x * 4;
++            q[0] = (uint8_t)(x * 255 / w);
++            q[1] = (uint8_t)(y * 255 / h);
++            q[2] = (uint8_t)(((x / 32) + (y / 32)) % 2 ? 220 : 40);
++            q[3] = 255;
++        }
++    CGImageRef img = CGBitmapContextCreateImage(ctx);
++    CGContextRelease(ctx);
++    CGColorSpaceRelease(cs);
++    return img;
++}
++
++static void test_vision(const char *name, VNImageBasedRequest *req) {
++    CGImageRef img = makeGradientImage(512, 512);
++    if (!img) {
++        report("FAIL", name, @"could not build the test image");
++        return;
++    }
++    VNImageRequestHandler *h = [[VNImageRequestHandler alloc] initWithCGImage:img options:@{}];
++    NSError *err = nil;
++    const BOOL ok = [h performRequests:@[ req ] error:&err];
++    CGImageRelease(img);
++    if (!ok) {
++        // a framework that reports "unsupported" is a gap, a crash or hang is the real failure (the exit status shows those)
++        report("REFUSED", name, [NSString stringWithFormat:@"%@", err]);
++        return;
++    }
++    report(req.results.count > 0 ? "PASS" : "FAIL", name, [NSString stringWithFormat:@"%lu results", (unsigned long)req.results.count]);
++}
++
++static void test_coreml_devices(void) {
++    if (@available(macOS 14.0, *)) {
++        NSArray<id<MLComputeDeviceProtocol>> *devs = MLAllComputeDevices();
++        BOOL gpu = NO;
++        NSMutableString *names = [NSMutableString string];
++        for (id<MLComputeDeviceProtocol> d in devs) {
++            [names appendFormat:@"%@ ", NSStringFromClass([d class])];
++            if ([d isKindOfClass:[MLGPUComputeDevice class]]) gpu = YES;
++        }
++        report(gpu ? "PASS" : "REFUSED", "coreml_devices", [NSString stringWithFormat:@"%lu devices: %@", (unsigned long)devs.count, names]);
++    } else {
++        report("REFUSED", "coreml_devices", @"MLAllComputeDevices needs macOS 14");
++    }
++}
++
++int main(void) {
++    @autoreleasepool {
++        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
++        if (!dev) {
++            report("FAIL", "metal_device", @"no default Metal device");
++            return 1;
++        }
++        printf("DEVICE %s\n", dev.name.UTF8String);
++        test_mps_matmul(dev);
++        test_mps_blur(dev);
++        test_vision("vision_featureprint", [[VNGenerateImageFeaturePrintRequest alloc] init]);
++        test_vision("vision_classify", [[VNClassifyImageRequest alloc] init]);
++        test_coreml_devices();
++    }
++    printf("SUMMARY fails=%d\n", gFails);
++    return gFails;
++}
+diff --git a/tools/nm-ml-sweep/run.sh b/tools/nm-ml-sweep/run.sh
+new file mode 100755
+index 0000000..86b7d76
+--- /dev/null
++++ b/tools/nm-ml-sweep/run.sh
+@@ -0,0 +1,23 @@
++#!/bin/bash
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++# S18 F032: build and run the MPS / CoreML / Vision sweep (nm_ml_sweep.m) on a Mac, then list what the NativeMetal side
++# logged during the run. Test only. Usage: run.sh [outdir]   (default /tmp/nm_ml_sweep)
++# Needs clang from the Command Line Tools; without them build nm_ml_sweep.m on the runner or another Mac and copy the binary.
++set -u
++HERE="$(cd "$(dirname "$0")" && pwd)"
++OUT="${1:-/tmp/nm_ml_sweep}"
++mkdir -p "$OUT"
++clang -fobjc-arc -O1 -o "$OUT/nm_ml_sweep" "$HERE/nm_ml_sweep.m" \
++  -framework Foundation -framework Metal -framework MetalPerformanceShaders -framework CoreML -framework Vision \
++  -framework CoreGraphics || { echo "BUILD FAILED"; exit 2; }
++T0="$(date '+%Y-%m-%d %H:%M:%S')"
++# one hard limit per run: a hung GPU job must not wedge the session
++perl -e 'alarm shift; exec @ARGV' 120 "$OUT/nm_ml_sweep" | tee "$OUT/result.txt"
++RC=${PIPESTATUS[0]}
++# what the driver said during the run (nmv2-* lines, refusals, faults); log show can need sudo on some builds
++log show --start "$T0" --style compact \
++  --predicate 'eventMessage CONTAINS "nmv2-" OR eventMessage CONTAINS "NativeAdrenoMetalV2" OR process == "nm_ml_sweep"' 2>/dev/null \
++  | grep -iE 'refus|unsupported|unimplemented|fail|fault|hang|timeout|nil_tex|nmv2-oomretry' > "$OUT/driver-lines.txt" || true
++echo "driver lines of interest: $(wc -l < "$OUT/driver-lines.txt") (see $OUT/driver-lines.txt)"
++echo "sweep exit status $RC (number of FAIL cases); REFUSED lines in result.txt are API gaps, not crashes"
++exit "$RC"
+-- 
+2.43.0
+

@@ -1,0 +1,195 @@
+From 094169918133bfc2d615cf9c57555b3ef8d99443 Mon Sep 17 00:00:00 2001
+From: iceland <iceland@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 17:27:35 +0200
+Subject: [PATCH 143/144] S18 F177: CA pacing hooks ca-free-wakeup /
+ ca-triple-buffer on the NativeMetal route, default OFF (A/B)
+
+Two WindowServer hooks, each off unless asked for, using the boot words the kernel line already reserves (no new word):
+ca-triple-buffer=1 sets CA_FORCE_TRIPLE_BUFFERED_LATENCY via CASetDebugOption; ca-free-wakeup=1 wraps
+CAWindowServerDisplay -nextWakeupTime (wake ~0.5 ms before the next refresh instead of at the hardware grid) and
+-beginExternalUpdate:usingSoftwareRenderer: (learns when the update began, and counts WindowServer frames for the F190
+profiler). Env spellings NATIVE_METAL_CA_TRIPLE_BUFFER=1 / NATIVE_METAL_CA_FREE_WAKEUP=1 for one process. Live A/B with both
+words on and no reboot: touch /tmp/nm_disable_triple_buf and /tmp/nm_disable_free_wakeup (read once a second); arms none /
+wakeup / triple / both. The refresh period comes from vsync=<Hz> on the boot line (default 120). Adapted from upstream: the
+hw.opd2404_panel_hz sysctl (another device) is dropped; the class is retried for 8 s if QuartzCore is not mapped when our dylib
+loads; the ABI checks (type encoding, argument count) stay and skip the hook with one os_log line. Default OFF because the
+effect on our panel is untested: A/B plan in READY.md.
+
+Credit: UniXNU/NativeMetal PR #74 ade6b0b (nm_v2_init_ca_pacing_from_bootargs, BSD-2-Clause-Patent), hooks from AdrenoMetal
+NativeAdrenoMetalPlugin.mm (MIT).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../NativeAdrenoMetalV2.mm                    | 149 ++++++++++++++++++
+ 1 file changed, 149 insertions(+)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 6eb0bc6..11b19d2 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -27,6 +27,7 @@
+ #include <atomic>
+ #include <condition_variable>
+ #include <deque>
++#include <functional>
+ #include <map>
+ #include <memory>
+ #include <mutex>
+@@ -3220,6 +3221,154 @@ static void nm_v2_cpuprof_on_commit(void) {
+     }
+     unlink(trig);
+ }
++// ============================================================================
++// S18 F177: WindowServer CoreAnimation pacing hooks on the NativeMetal route, DEFAULT OFF (test-gated, A/B). Credit:
++// UniXNU/NativeMetal PR #74 ade6b0b (nm_v2_init_ca_pacing_from_bootargs; the hooks themselves come from AdrenoMetal
++// NativeAdrenoMetalPlugin.mm, MIT; BSD-2-Clause-Patent here). Two independent hooks, honouring the boot words the kernel
++// line already reserves (pe_builtin_args.c) so no new word is invented:
++//   ca-triple-buffer=1  sets CA_FORCE_TRIPLE_BUFFERED_LATENCY through CASetDebugOption (QuartzCore keeps 3 frames in flight)
++//   ca-free-wakeup=1    wraps CAWindowServerDisplay -nextWakeupTime so CA wakes ~0.5 ms before the next refresh instead of at
++//                       the hardware grid, and -beginExternalUpdate:usingSoftwareRenderer: to learn when the update began
++// Env spellings for one process: NATIVE_METAL_CA_TRIPLE_BUFFER=1, NATIVE_METAL_CA_FREE_WAKEUP=1. Live A/B with no reboot, both
++// words on: touch /tmp/nm_disable_triple_buf and /tmp/nm_disable_free_wakeup (read once a second). The refresh period is
++// vsync=<Hz> from the boot line (default 120, our panel's rate); the upstream hw.opd2404_panel_hz sysctl (another device) is
++// not used. QuartzCore's class and symbols are ABI-checked (type encoding, argument count) and the hook is skipped with one
++// os_log line when they differ, so a different OS build keeps stock pacing. WindowServer only. Increments the F190 profiler's
++// WindowServer frame counter while a profile is running.
++// ============================================================================
++static const char *nm_v2_bootarg_token(const char *args, const char *prefix) {
++    const size_t len = strlen(prefix);
++    const char *p = args;
++    while (p && *p) {
++        while (*p == ' ' || *p == '\t') ++p;
++        if (!*p) break;
++        if (strncmp(p, prefix, len) == 0) {
++            const char tail = p[len];
++            if (prefix[len - 1] == '=' || tail == '\0' || tail == ' ' || tail == '\t') return p;
++        }
++        while (*p && *p != ' ' && *p != '\t') ++p;
++    }
++    return nullptr;
++}
++static std::atomic<uint64_t> gNmCaUpdateBeganNs{0};
++static std::atomic<uint64_t> gNmCaLastAskNs{0};
++static void (*gNmCaSetDebugOption)(unsigned, bool) = nullptr;
++static unsigned gNmCaTripleBufOptIdx = ~0u;
++static std::atomic<bool> gNmCaTripleBufCur{false};
++static std::atomic<bool> gNmCaFreeWakeupDisabled{false};
++static std::atomic<uint64_t> gNmCaToggleLastCheckNs{0};
++static std::atomic<bool> gNmCaWakeInstalled{false};
++static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs) {
++    uint64_t prev = gNmCaToggleLastCheckNs.load(std::memory_order_relaxed);
++    if (nowNs - prev < 1000000000ULL) return;
++    if (!gNmCaToggleLastCheckNs.compare_exchange_strong(prev, nowNs, std::memory_order_relaxed)) return;
++    const bool wantTriple = (access("/tmp/nm_disable_triple_buf", F_OK) != 0);
++    if (gNmCaSetDebugOption && gNmCaTripleBufOptIdx != ~0u && wantTriple != gNmCaTripleBufCur.load(std::memory_order_relaxed)) {
++        gNmCaSetDebugOption(gNmCaTripleBufOptIdx, wantTriple);
++        gNmCaTripleBufCur.store(wantTriple, std::memory_order_relaxed);
++    }
++    gNmCaFreeWakeupDisabled.store(access("/tmp/nm_disable_free_wakeup", F_OK) == 0, std::memory_order_relaxed);
++}
++static bool nm_v2_ca_install_free_wakeup(unsigned hz) {
++    if (gNmCaWakeInstalled.load(std::memory_order_acquire)) return true;
++    Class display = objc_getClass("CAWindowServerDisplay");
++    static SEL wakeSel = sel_registerName("nextWakeupTime");
++    static SEL beginSel = sel_registerName("beginExternalUpdate:usingSoftwareRenderer:");
++    Method wake = display ? class_getInstanceMethod(display, wakeSel) : nullptr;
++    Method begin = display ? class_getInstanceMethod(display, beginSel) : nullptr;
++    if (!wake || !begin) return false;   // class not loaded yet (caller may retry) or API absent
++    if (method_getTypeEncoding(wake)[0] != 'd' || method_getNumberOfArguments(begin) != 4) {
++        os_log(nm_v2_os_log(), "nmv2-ca-pacing free-wakeup skipped: CAWindowServerDisplay ABI differs");
++        gNmCaWakeInstalled.store(true, std::memory_order_release);   // do not retry
++        return true;
++    }
++    const double refresh = 1.0 / (double)hz;
++    gNmCaFreeWakeupDisabled.store(access("/tmp/nm_disable_free_wakeup", F_OK) == 0, std::memory_order_relaxed);
++    static auto wakeGrid = reinterpret_cast<double (*)(id, SEL)>(method_getImplementation(wake));
++    static auto beginOriginal = reinterpret_cast<uint64_t (*)(id, SEL, void *, uint64_t)>(method_getImplementation(begin));
++    method_setImplementation(begin, imp_implementationWithBlock(^uint64_t(id selfObj, void *update, uint64_t software) {
++        const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        const uint64_t askedNs = gNmCaLastAskNs.load(std::memory_order_relaxed);
++        gNmCaUpdateBeganNs.store((askedNs && nowNs > askedNs && (nowNs - askedNs) < 3000000ULL) ? askedNs : nowNs,
++                                 std::memory_order_relaxed);
++        if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
++            gNmCpuProf.wsFrames.fetch_add(1u, std::memory_order_relaxed);
++        }
++        return beginOriginal(selfObj, beginSel, update, software);
++    }));
++    method_setImplementation(wake, imp_implementationWithBlock(^double(id selfObj) {
++        const double grid = wakeGrid(selfObj, wakeSel);
++        const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        gNmCaLastAskNs.store(nowNs, std::memory_order_relaxed);
++        nm_v2_ca_refresh_live_toggles(nowNs);
++        if (gNmCaFreeWakeupDisabled.load(std::memory_order_relaxed)) return grid;
++        const uint64_t beganNs = gNmCaUpdateBeganNs.load(std::memory_order_relaxed);
++        if (grid <= 0.0 || !beganNs) return grid;
++        const double now = (double)nowNs * 1e-9;
++        const double start = (double)beganNs * 1e-9;
++        if (now - start > 1.0) return grid;
++        const double due = start + refresh - 0.0005;
++        const double ahead = start + 1.25 * refresh + 0.001;
++        if (now < due) return due < grid ? due : grid;
++        return now > ahead ? now : ahead;
++    }));
++    gNmCaWakeInstalled.store(true, std::memory_order_release);
++    os_log(nm_v2_os_log(), "nmv2-ca-pacing free-wakeup on (%.2f ms, hz=%u)", refresh * 1e3, hz);
++    return true;
++}
++__attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
++    const char *prog = getprogname();
++    if (!prog || strcmp(prog, "WindowServer") != 0) return;
++    char args[2048] = {};
++    size_t sz = sizeof(args) - 1;
++    const bool haveArgs = (sysctlbyname("kern.bootargs", args, &sz, nullptr, 0) == 0);
++    auto envOn = [](const char *n) { const char *e = getenv(n); return e && e[0] == '1'; };
++    const bool wantTriple = envOn("NATIVE_METAL_CA_TRIPLE_BUFFER") || (haveArgs && nm_v2_bootarg_token(args, "ca-triple-buffer=1"));
++    const bool wantWake = envOn("NATIVE_METAL_CA_FREE_WAKEUP") || (haveArgs && nm_v2_bootarg_token(args, "ca-free-wakeup=1"));
++    if (!wantTriple && !wantWake) return;   // default: off, nothing touched
++    if (wantTriple) {
++        auto setOption = reinterpret_cast<void (*)(unsigned, bool)>(dlsym(RTLD_DEFAULT, "CASetDebugOption"));
++        auto optionName = reinterpret_cast<const char *(*)(unsigned)>(dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"));
++        unsigned index = ~0u;
++        for (unsigned i = 0; optionName && i < 1024; ++i) {
++            const char *name = optionName(i);
++            if (!name) break;
++            if (strcmp(name, "CA_FORCE_TRIPLE_BUFFERED_LATENCY") == 0) { index = i; break; }
++        }
++        const bool ok = (setOption != nullptr && index != ~0u);
++        if (ok) {
++            gNmCaSetDebugOption = setOption;
++            gNmCaTripleBufOptIdx = index;
++            const bool on = (access("/tmp/nm_disable_triple_buf", F_OK) != 0);
++            setOption(index, on);
++            gNmCaTripleBufCur.store(on, std::memory_order_relaxed);
++        }
++        os_log(nm_v2_os_log(), "nmv2-ca-pacing triple-buffer %{public}s (option %u)", ok ? "set" : "not found", index);
++    }
++    if (wantWake) {
++        unsigned hz = 120u;
++        if (haveArgs) {
++            if (const char *at = nm_v2_bootarg_token(args, "vsync=")) {
++                const int val = atoi(at + 6);
++                if (val >= 30 && val <= 240) hz = (unsigned)val;
++            }
++        }
++        if (!nm_v2_ca_install_free_wakeup(hz)) {
++            // QuartzCore may not be mapped yet when this dylib loads: retry a few times, one second apart, off the main thread
++            auto retry = std::make_shared<int>(0);
++            auto step = std::make_shared<std::function<void()>>();
++            *step = [hz, retry, step]() {
++                if (nm_v2_ca_install_free_wakeup(hz)) return;
++                if (++*retry >= 8) {
++                    os_log(nm_v2_os_log(), "nmv2-ca-pacing free-wakeup skipped: CAWindowServerDisplay not found");
++                    return;
++                }
++                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ (*step)(); });
++            };
++            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ (*step)(); });
++        }
++    }
++}
+ // S18 F-162 (replaces the setenv that nm_v2_pick_writable_cache_dir made after process start; nm-shcache-guard=0 turns
+ // it off): Mesa's own disk cache is switched off at dylib load, when the process is still single-threaded and setenv is
+ // safe, in a Seatbelt-sandboxed process whose Mesa cache directory ($MESA_SHADER_CACHE_DIR, else $XDG_CACHE_HOME or
+-- 
+2.43.0
+
