@@ -37,3 +37,8 @@ tool iceland-audio-rec "AudioToolbox CoreAudio CoreFoundation" "-std=c11 -O2 -se
 # 16 KiB, and prints the executable's and dyld's slides (kernel branch m16-1, word icevm16; runs/m16/REPORT.txt). Its
 # entitlement (com.apple.security.cs.allow-jit) is for the MAP_JIT class alone.
 tool iceland-vm16 "" "-std=c11 -O2" "$here/iceland-vm16.c"
+
+# Ours (INST17R7): puts the owner's network into macOS's saved networks once (the System keychain item and CoreWLAN's Known Networks) from a
+# root-only profile file, then removes the file; airportd joins the saved network by itself. Method credit: yzddmr6/onepluspad-2pro-macos
+# sm8750-wifi-join (BSD-2-Clause-Patent). Private CoreWiFi / Security calls as that helper's; the Sec* keychain calls are deprecated (-Wno-deprecated-declarations).
+tool iceland-wifijoin "Foundation CoreWLAN Security CoreFoundation" "-std=gnu11 -O2 -fobjc-arc -Wno-deprecated-declarations -Wno-unused-parameter" "$here/iceland-wifijoin.m"

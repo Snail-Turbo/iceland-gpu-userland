@@ -18,6 +18,11 @@
       "entitlements": "iceland-audio-rec.entitlements"
     },
     {
+      "path": "iceland-wifijoin",
+      "identifier": "org.iceland.wifijoin",
+      "install": "bin/iceland-wifijoin"
+    },
+    {
       "path": "iceland-vm16",
       "identifier": "org.iceland.vm16",
       "install": "bin/iceland-vm16",
