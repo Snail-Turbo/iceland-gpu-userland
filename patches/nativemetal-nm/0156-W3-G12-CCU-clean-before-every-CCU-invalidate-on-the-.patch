@@ -1,0 +1,312 @@
+From 2998611ce6aed094df7c802ea18cf7c0a987946e Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 16:40:51 +0200
+Subject: [PATCH 156/157] W3 G12: CCU clean before every CCU invalidate on the
+ A840 barrier path (nm-ccu-guard=0 off)
+
+CCU_INVALIDATE_COLOR / _DEPTH drop every line of that CCU partition without
+writeback. On the A840 per-domain FastSync barrier
+(emit_a840_fastsync_barrier_ex) the fast_ccu clean terms required a non-CCU
+destination stage, so a barrier into a CCU stage after a non-CCU producer
+invalidated a dirty partition without cleaning it. Example (host test): a
+sysmem colour draw, then a COMPUTE->COLOR barrier, emitted CCU_INVALIDATE_COLOR
+with the draw's colour lines still dirty.
+
+Now the per-domain invalidate is decided first, and a needed invalidate forces
+the matching clean of a dirty partition:
+- colour invalidate: CCU_CLEAN_COLOR + CCU_RESOLVE_CLEAN (blit) first;
+- depth invalidate: CCU_CLEAN_DEPTH first, and after a BLIT (or unknown)
+  producer also CCU_CLEAN_COLOR + CCU_RESOLVE_CLEAN (A2D writes depth through
+  CCU colour);
+- a barrier called with clean_ccu = false (only the GMEM tile-replay barrier)
+  no longer invalidates CCU either.
+Cleans are still skipped when the partition is clean. The A7XX barrier body,
+the A740 stream and the A830 are unchanged.
+
+.rd of the example batches (intended, A840 only; the A740 .rd are identical):
+emit_sample, emit_ubwc4, emit_layer8a gain CCU_CLEAN_COLOR / CCU_CLEAN_DEPTH
+before a CCU_INVALIDATE_COLOR and a CCU_RESOLVE_CLEAN; emit_layer6_7 loses the
+CCU_INVALIDATE_COLOR / _DEPTH pair of its GMEM tile-replay barrier. With
+NATIVE_METAL_DISABLE_CCU_GUARD=1 all 9 A840 .rd are byte-identical to the
+series before W3.
+Host test: a8xx_perf_rules_test ccuguard-on / ccuguard-off (COMPUTE->COLOR,
+COMPUTE->DEPTH, BLIT->DEPTH internal barriers after a draw).
+
+Source/Credit: UniXNU/NativeMetal PR #74 f4e09e78 ("clean-before-invalidate"
+guards in emit_a740_barrier_ex, BSD-2-Clause-Patent), method only; Mesa Turnip
+tu_cmd_buffer.cc cache-flush model (MIT), method only.
+gen8 branch (the A840 body only); no A740/A750 values; upstream's A750-only
+blit-dirty and split-barrier parts are not taken.
+Built in (1). Off: boot word nm-ccu-guard=0 (bridged at dylib load) or
+NATIVE_METAL_DISABLE_CCU_GUARD=1.
+---
+ cpp/pm4-a740/src/ib_writer.cpp                | 65 +++++++++----
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   | 95 ++++++++++++++++++-
+ .../NativeAdrenoMetalV2.mm                    | 12 ++-
+ 3 files changed, 147 insertions(+), 25 deletions(-)
+
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index b118c4b..a225132 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -1135,24 +1135,63 @@ NmEmitStatus IbWriter::emit_a840_fastsync_barrier_ex(bool flush_writes, bool inv
+     const bool eff_clean_ccu =
+         clean_ccu && (!stages_exclude_ccu && (has_dirty_ccu_color || has_dirty_ccu_depth || has_dirty_blit));
+ 
++    // W3 G12 (method: UniXNU/NativeMetal PR #74 f4e09e78 "symmetric CCU clean-before-invalidate",
++    // BSD-2-Clause-Patent; Mesa Turnip tu_cmd_buffer.cc cache model, MIT). CCU_INVALIDATE_COLOR /
++    // _DEPTH drop every line of that CCU partition without writeback. Below, the per-domain
++    // invalidate is decided FIRST, and a needed invalidate forces the matching clean of a dirty
++    // partition. Before this, the fast_ccu clean terms required dst_has_non_ccu, so e.g. a sysmem
++    // colour pass (CCU colour dirty) -> compute -> COMPUTE->COLOR barrier invalidated the colour
++    // partition with the first pass's lines still dirty. Also forced: CCU colour + blit (resolve)
++    // cleans before a colour invalidate, and before a depth invalidate after a BLIT producer (A2D
++    // writes depth through CCU colour); the depth clean before a depth invalidate. A barrier
++    // called with clean_ccu = false (mid-GMEM-tile) no longer invalidates CCU either, as upstream.
++    // Gen8 only: this is the A840 per-domain body (emit_a840_fastsync_barrier_ex); the A7XX body is
++    // unchanged. Built in; off: nm-ccu-guard=0 (NATIVE_METAL_DISABLE_CCU_GUARD=1), byte-identical
++    // to the stream before W3.
++    static const bool sDisableCcuGuard = []() {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_CCU_GUARD");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    const bool ccu_guard = !sDisableCcuGuard;
++    const bool dst_wants_ccu_color =
++        (dst_stages == 0u) || ((dst_stages & (NM_STAGE_COLOR_OUTPUT | NM_STAGE_BLIT)) != 0u);
++    const bool dst_wants_ccu_depth =
++        (dst_stages == 0u) || ((dst_stages & (NM_STAGE_DEPTH_STENCIL | NM_STAGE_BLIT)) != 0u);
++    // CCU invalidate per domain: only when the destination accesses that CCU domain after a
++    // non-CCU producer (e.g. COMPUTE/BLIT -> COLOR/DEPTH), never when FRAGMENT merely samples.
++    const bool ccu_inv_color_needed =
++        invalidate_reads && (!ccu_guard || clean_ccu) &&
++        (fast_ccu ? (dst_wants_ccu_color && src_has_non_ccu) : (eff_clean_ccu && has_dirty_ccu_color));
++    const bool ccu_inv_depth_needed =
++        invalidate_reads && (!ccu_guard || clean_ccu) &&
++        (fast_ccu ? (dst_wants_ccu_depth && (src_has_non_ccu || (dst_stages & NM_STAGE_BLIT) != 0u))
++                  : (eff_clean_ccu && has_dirty_ccu_depth));
++    const bool src_blit_or_any = (src_stages == 0u) || ((src_stages & NM_STAGE_BLIT) != 0u);
++    const bool guard_clean_color =
++        ccu_guard && (ccu_inv_color_needed || (ccu_inv_depth_needed && src_blit_or_any));
++    const bool guard_clean_depth = ccu_guard && ccu_inv_depth_needed;
++
+     const bool want_ccu_clean_color =
+         eff_clean_ccu && has_dirty_ccu_color && !barrier_ccu_flushed_ &&
+         (!fast_ccu ||
+          is_explicit_untracked ||
+          (dst_has_non_ccu &&
+-          (src_stages == 0u || (src_stages & (NM_STAGE_COLOR_OUTPUT | NM_STAGE_BLIT)) != 0u)));
++          (src_stages == 0u || (src_stages & (NM_STAGE_COLOR_OUTPUT | NM_STAGE_BLIT)) != 0u)) ||
++         guard_clean_color);
+     const bool want_ccu_clean_depth =
+         eff_clean_ccu && has_dirty_ccu_depth && !barrier_ccu_flushed_ &&
+         (!fast_ccu ||
+          is_explicit_untracked ||
+          (dst_has_non_ccu &&
+-          (src_stages == 0u || (src_stages & (NM_STAGE_DEPTH_STENCIL | NM_STAGE_BLIT)) != 0u)));
++          (src_stages == 0u || (src_stages & (NM_STAGE_DEPTH_STENCIL | NM_STAGE_BLIT)) != 0u)) ||
++         guard_clean_depth);
+     const bool want_ccu_clean_blit =
+         eff_clean_ccu && has_dirty_blit && !barrier_ccu_flushed_ &&
+         (!fast_ccu ||
+          is_explicit_untracked ||
+          (dst_has_non_ccu &&
+-          (src_stages == 0u || (src_stages & NM_STAGE_BLIT) != 0u)));
++          (src_stages == 0u || (src_stages & NM_STAGE_BLIT) != 0u)) ||
++         guard_clean_color);
+     const bool want_ccu_clean = want_ccu_clean_color || want_ccu_clean_depth || want_ccu_clean_blit;
+     // Cache-clean-only barrier, adapted from 06331be (A7xx) to A840 (upstream UniXNU/NativeMetal
+     // 06331be, squashed in e82098e; MIT at the per-commit sha): a barrier whose only provable
+@@ -1193,24 +1232,8 @@ NmEmitStatus IbWriter::emit_a840_fastsync_barrier_ex(bool flush_writes, bool inv
+         want_uche_clean = true;
+     }
+     const bool did_clean = want_ccu_clean || want_uche_clean;
+-    // CCU invalidate per domain: only when the destination accesses that CCU domain after a
+-    // non-CCU producer (e.g. COMPUTE/BLIT -> COLOR/DEPTH), never when FRAGMENT merely samples.
+-    const bool dst_wants_ccu_color =
+-        (dst_stages == 0u) || ((dst_stages & (NM_STAGE_COLOR_OUTPUT | NM_STAGE_BLIT)) != 0u);
+-    const bool dst_wants_ccu_depth =
+-        (dst_stages == 0u) || ((dst_stages & (NM_STAGE_DEPTH_STENCIL | NM_STAGE_BLIT)) != 0u);
+-    bool want_ccu_inv_color =
+-        invalidate_reads &&
+-        (fast_ccu
+-             ? (dst_wants_ccu_color && src_has_non_ccu && (did_clean || !barrier_ccu_invalidated_))
+-             : (eff_clean_ccu && has_dirty_ccu_color && (did_clean || !barrier_ccu_invalidated_)));
+-    bool want_ccu_inv_depth =
+-        invalidate_reads &&
+-        (fast_ccu
+-             ? (dst_wants_ccu_depth &&
+-                (src_has_non_ccu || (dst_stages & NM_STAGE_BLIT) != 0u) &&
+-                (did_clean || !barrier_ccu_invalidated_))
+-             : (eff_clean_ccu && has_dirty_ccu_depth && (did_clean || !barrier_ccu_invalidated_)));
++    bool want_ccu_inv_color = ccu_inv_color_needed && (did_clean || !barrier_ccu_invalidated_);
++    bool want_ccu_inv_depth = ccu_inv_depth_needed && (did_clean || !barrier_ccu_invalidated_);
+     if (indirect_read_only) {
+         // CP_EXEC_CS_INDIRECT reads the indirect buffer from DDR (TU_ACCESS_SYSMEM_READ):
+         // writeback + WFI suffices, CCU/UCHE invalidates only wipe hot L2 lines.
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index b92a550..aee698b 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -105,6 +105,8 @@
+ //   present-off only those cases run, with only NATIVE_METAL_DISABLE_PRESENT_SHORT=1 set (full preamble)
+ //   profext-on  only the W12 G26 profiler blit-entry case, with NATIVE_METAL_PROFILE_PASSES_EXT=1 set
+ //   profext-off only that case, with no switch set (default off: no extra entry or timestamp)
++//   ccuguard-on  only the W3 G12 CCU clean-before-invalidate cases, with no switch set
++//   ccuguard-off only those cases, with only NATIVE_METAL_DISABLE_CCU_GUARD=1 set (stream before W3)
+ // The switches are read once per process, so the states are separate runs.
+ //
+ // Framebuffer-fetch drain (iceland 0038; lenzhang/UniXNU-xiaomipad8pro Turnip patch 0007, MIT): in an A840 sysmem
+@@ -3415,6 +3417,81 @@ void test_present_short(bool on) {
+     }
+ }
+ 
++// W3 G12 symmetric CCU clean-before-invalidate (UniXNU/NativeMetal PR #74 f4e09e78, A840 per-domain
++// FastSync body). Cases: a 1-draw A840 sysmem colour pass (the draw leaves CCU dirty) whose internal
++// barrier after the draw is COMPUTE->COLOR, COMPUTE->DEPTH_STENCIL or BLIT->DEPTH_STENCIL. The
++// barrier's run is the events from the draw to the next CP_WAIT_FOR_IDLE; counted: CCU_INVALIDATE_x
++// with no CCU_CLEAN_x before it in that run (an invalidate that drops dirty lines).
++// ccuguard-on (no switch): 0 such invalidates. ccuguard-off (NATIVE_METAL_DISABLE_CCU_GUARD=1): the
++// stream before W3, which has one.
++struct CcuRuns {
++    int unguarded_color = 0, unguarded_depth = 0, clean_color = 0, clean_depth = 0, inv_color = 0, inv_depth = 0;
++};
++static CcuRuns ccu_runs(const std::vector<Op> &ops, size_t from) {
++    CcuRuns r{};
++    bool cc = false, cd = false;
++    for (size_t i = from; i < ops.size(); ++i) {
++        const Op &op = ops[i];
++        if (op.opcode == CP_WAIT_FOR_IDLE) {
++            cc = cd = false;
++            continue;
++        }
++        if (op.opcode != CP_EVENT_WRITE7) continue;
++        if (op.event == CCU_CLEAN_COLOR) { cc = true; ++r.clean_color; }
++        if (op.event == CCU_CLEAN_DEPTH) { cd = true; ++r.clean_depth; }
++        if (op.event == CCU_INVALIDATE_COLOR) { ++r.inv_color; if (!cc) ++r.unguarded_color; }
++        if (op.event == CCU_INVALIDATE_DEPTH) { ++r.inv_depth; if (!cd) ++r.unguarded_depth; }
++    }
++    return r;
++}
++void test_ccu_guard(bool on) {
++    constexpr uint32_t kA840 = 0x44050a31u;
++    const Pass p{NM_RENDER_MODE_SYSMEM, 256, 256, 1, NM_LOAD_ACTION_LOAD};
++    const struct {
++        const char *name;
++        uint32_t src, dst;
++    } cases[] = {
++        {"COMPUTE->COLOR", NM_STAGE_COMPUTE, NM_STAGE_COLOR_OUTPUT},
++        {"COMPUTE->DEPTH", NM_STAGE_COMPUTE, NM_STAGE_DEPTH_STENCIL},
++        {"BLIT->DEPTH", NM_STAGE_BLIT, NM_STAGE_DEPTH_STENCIL},
++    };
++    {
++        for (const auto &k : cases) {
++            // The barrier is the pass's internal barrier after its draw (texture/image hint 1).
++            std::vector<uint32_t> words;
++            const NmEmitStatus st = emit(kA840, true, make_batch(p, true, nullptr, true, k.src, k.dst, 1u), &words);
++            CHECK(st == NM_EMIT_OK, "ccu guard %s: emit rc=%d [%s]", k.name, static_cast<int>(st),
++                  nm_pm4_a8xx_last_error_detail());
++            const std::vector<Op> ops = decode_pkt7(words);
++            // The internal barrier's run: from the pass's draw to the next CP_WAIT_FOR_IDLE.
++            size_t draw = ops.size();
++            for (size_t i = 0; i < ops.size(); ++i) {
++                if (ops[i].opcode == CP_DRAW_INDX_OFFSET) { draw = i; break; }
++            }
++            CHECK(draw < ops.size(), "ccu guard %s: no draw in the pass", k.name);
++            std::vector<Op> run;
++            for (size_t i = draw + 1u; i < ops.size() && ops[i].opcode != CP_WAIT_FOR_IDLE; ++i) run.push_back(ops[i]);
++            const CcuRuns r = ccu_runs(run, 0u);
++            std::printf("A840   %-16s ccu_guard=%d barrier run: clean c/d=%d/%d inv c/d=%d/%d unguarded c/d=%d/%d\n",
++                        k.name, on ? 1 : 0, r.clean_color, r.clean_depth, r.inv_color, r.inv_depth, r.unguarded_color,
++                        r.unguarded_depth);
++            CHECK(r.inv_color + r.inv_depth >= 1, "ccu guard %s: the barrier must invalidate the CCU domain it feeds",
++                  k.name);
++            if (on) {
++                // The draw left CCU colour (and, in the gen8 dirty model, depth) dirty: every invalidate in
++                // the run follows a clean of its own partition.
++                CHECK(r.unguarded_color == 0 && r.unguarded_depth == 0,
++                      "ccu guard %s: invalidate with no clean before it (c=%d d=%d)", k.name, r.unguarded_color,
++                      r.unguarded_depth);
++            } else {
++                // The stream before W3: the invalidate runs with no clean before it.
++                CHECK(r.unguarded_color + r.unguarded_depth >= 1,
++                      "ccu guard %s: switch-off stream changed (expected the pre-W3 unguarded invalidate)", k.name);
++            }
++        }
++    }
++}
++
+ int main(int argc, char **argv) {
+     static const char *const kModes[] = {"on",        "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
+                                          "fsync-on",  "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm",
+@@ -3424,14 +3501,15 @@ int main(int argc, char **argv) {
+                                          "gmemlrz-off", "fewdraw-on", "fewdraw-off", "compvsc-on", "compvsc-off", "learn-on", "learn-off",
+                                          "hazard-on", "hazard-off", "scoped-on", "scoped-off",
+                                          "cleanonly-on", "cleanonly-off", "fastsub-on", "fastsub-off",
+-                                         "present-on", "present-off", "profext-on", "profext-off"};
++                                         "present-on", "present-off", "profext-on", "profext-off",
++                                         "ccuguard-on", "ccuguard-off"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+         std::fprintf(stderr,
+                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+                      "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
+-                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off [batch-dir]\n",
++                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off|ccuguard-on|ccuguard-off [batch-dir]\n",
+                      argv[0]);
+         return 2;
+     }
+@@ -3705,6 +3783,19 @@ int main(int argc, char **argv) {
+                                  "to unflagged, full final close kept");
+         return 0;
+     }
++    // W3 G12: ccuguard-on / ccuguard-off run only the CCU clean-before-invalidate cases (the caller sets
++    // NATIVE_METAL_DISABLE_CCU_GUARD=1 for ccuguard-off; read once per process).
++    const bool ccuguard_on = std::strcmp(argv[1], "ccuguard-on") == 0;
++    const bool ccuguard_off = std::strcmp(argv[1], "ccuguard-off") == 0;
++    if (ccuguard_on || ccuguard_off) {
++        test_ccu_guard(ccuguard_on);
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: CCU clean-before-invalidate %s\n", argv[1]);
++        return 0;
++    }
+     // W12 G10: present-on / present-off run only the present-only batch cases (the caller sets
+     // NATIVE_METAL_DISABLE_PRESENT_SHORT=1 for present-off; read once per process).
+     const bool present_on = std::strcmp(argv[1], "present-on") == 0;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 784e501..156ab5a 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3533,6 +3533,13 @@ __attribute__((constructor)) static void nm_v2_present_short_bridge(void) {
+     if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_PRESENT_SHORT", "nm-present-short=0"))
+         setenv("NATIVE_METAL_DISABLE_PRESENT_SHORT", "1", 0);
+ }
++// W3 G12 symmetric CCU clean-before-invalidate (UniXNU/NativeMetal PR #74 f4e09e78,
++// BSD-2-Clause-Patent; A840 PM4 instance only): nm-ccu-guard=0 -> NATIVE_METAL_DISABLE_CCU_GUARD=1
++// at dylib load.
++__attribute__((constructor)) static void nm_v2_ccu_guard_bridge(void) {
++    if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_CCU_GUARD", "nm-ccu-guard=0"))
++        setenv("NATIVE_METAL_DISABLE_CCU_GUARD", "1", 0);
++}
+ // FPSPROG-2 (12 Dec 2026): device spellings for the two emitter switches of this lane, same bridge
+ // shape as above (the gesture lines fit the short boot words, not the exec_env spellings):
+ // nm-compositor-vsc=0 -> NM_A840_COMPOSITOR_VSC=0 (compositor VSC exception off, DESKFPS#2;
+@@ -8492,9 +8499,10 @@ nmv2_ios_root_unlocked:
+                                    nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_RT_SUBMIT", "nm-rt-submit=0") ? 1u : 0u,
+                                    nm_v2_cb_scratch_on() ? 1u : 0u);
+                             // W3 (patches 0153-): the state of each W3 word as this process sees it (log only).
+-                            os_log(nm_v2_os_log(), "nmv2-w3 heap_small_tile=%u ubo_stage=%u",
++                            os_log(nm_v2_os_log(), "nmv2-w3 heap_small_tile=%u ubo_stage=%u ccu_guard=%u",
+                                    nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_HEAP_SMALL_TILE", "nm-heap-small-tile=0") ? 1u : 0u,
+-                                   nm_v2_ubo_stage_on() ? 1u : 0u);
++                                   nm_v2_ubo_stage_on() ? 1u : 0u,
++                                   nmxOn("NATIVE_METAL_DISABLE_CCU_GUARD"));
+                         }
+                     }
+                 }
+-- 
+2.43.0
+

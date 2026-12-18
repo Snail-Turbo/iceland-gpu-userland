@@ -168,6 +168,22 @@ used under BSD-2-Clause-Patent (`NOTICE` item 26). Our base files keep their MIT
 | 0151 G10 | `ib_writer.hpp`, `ib_writer.cpp`, `cpp/pm4-a740/src/emitter.cpp`, `cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp`, `.mm` | present-only short IB of f4e09e78, BSD-2-Clause-Patent; A840 (gen8) only |
 | 0152 G26 | `emitter.cpp`, `cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h`, `rust/native-metal-v2-ffi/src/lib.rs`, `a8xx_perf_rules_test.cpp`, `.mm` | pass-profiler entry kinds of f4e09e78, BSD-2-Clause-Patent; default off |
 
+## W3 patches 0153-0156 (18 Dec 2026, from UniXNU/NativeMetal pull request 74)
+
+Same basis as W12 (`NOTICE` item 27): upstream commits after `63cde7a`, files with an SPDX `BSD-2-Clause-Patent`
+line, used under BSD-2-Clause-Patent. Our base files keep their MIT headers. No GPL code is used.
+
+| Patch | Files | Basis |
+|---|---|---|
+| 0153 G18 | `.mm` | small heap render target TILED_6_3 rule of f4e09e78, BSD-2-Clause-Patent; gen8 threshold from our UBWC layout |
+| 0154 G13 | `.mm` | per-command-buffer GPU UBO staging BO and per-pass dedup of ade6b0b5 / 093bd685, BSD-2-Clause-Patent |
+| 0155 G13 | `rust/metal-plan/src/batch_builder.rs`, `rust/native-metal-v2-ffi/src/lib.rs` | tests for the staging copies of 093bd685, BSD-2-Clause-Patent |
+| 0156 G12 | `cpp/pm4-a740/src/ib_writer.cpp`, `cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp`, `.mm` | clean-before-invalidate guards of f4e09e78, BSD-2-Clause-Patent; A840 barrier body only; Turnip flush model (Mesa, MIT) method |
+
+G25 (UBWC attachment layer / plane fields of f4e09e78 and their gen8 consumer) is not in this series: no texture
+creation path makes a multi-layer or mipmapped UBWC render target yet, so nothing would set the fields and its off
+word would be dead. It waits for that creation-side producer.
+
 ## UniXNU/NativeMetal at f884d7ea60
 
 - No `LICENSE` file in the repository.

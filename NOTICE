@@ -270,6 +270,15 @@ LICENSE-BASIS.md.
     freedreno_devices.py (MIT) at the pinned Mesa commit.
     Copyright (c) 2026, UniXNU contributors (Jelly10086 and the NativeMetal contributors).
 
+27. Patches 0153-0156 (W3) take methods and small code from UniXNU/NativeMetal pull request 74 (commits ade6b0b5,
+    093bd685, f4e09e78), past 63cde7a, from files that carry "SPDX-License-Identifier: BSD-2-Clause-Patent", so the
+    material is used under BSD-2-Clause-Patent (text below). These patches are: TILED_6_3 instead of UBWC for small
+    single-level heap render targets on the A840 (0153, nm-heap-small-tile=0); a per-command-buffer GPU staging BO
+    for coherent UBO uploads with per-pass dedup (0154, nm-ubo-stage=0) and its planner tests (0155); CCU clean
+    before every CCU invalidate on the A840 barrier path (0156, nm-ccu-guard=0). A740 / A750 values are not used for the A840: each item is a gen8 branch with values from
+    this hardware's own layout code or from Mesa (MIT, methods only).
+    Copyright (c) 2026, UniXNU contributors (Jelly10086 and the NativeMetal contributors).
+
 Changes in patches/nativemetal-nm/0001-0059 (no 0013 and 0023 since 8 Dec 2026) are by the iceland project,
 except patch 0036, which is the commit of item 14 by its own author (patch 0001 imports item 2; patch 0025
 ports item 6; patches 0048-0050 restore item 20's code of item 1), and are offered

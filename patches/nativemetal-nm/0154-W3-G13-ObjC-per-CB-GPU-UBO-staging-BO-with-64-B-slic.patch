@@ -1,0 +1,284 @@
+From 970a8efaca8764b5a24aee1e4f320cc509793627 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 16:33:30 +0200
+Subject: [PATCH 154/157] W3 G13 (ObjC): per-CB GPU UBO staging BO with 64 B
+ slices and per-pass reuse (nm-ubo-stage=0 off)
+
+An unaligned constant buffer slice (Metal allows 4/8 B offsets, the bindless
+UBO descriptor needs 16 B) that cannot be read on the CPU at encode time is
+staged on the GPU. For a CPU-mapped, owned-coherent, non-aliasable buffer
+(no IOSurface, no host import), with a dword-aligned slice of at most 64 KiB:
+- When an earlier command buffer of the same queue writes the slice, the
+  encode thread no longer blocks on the queue condition until that writer
+  retires: the copy runs on the GPU timeline, after the writer on our single
+  ring.
+- Inside a render pass, a slice not written in the current batch is copied
+  before the pass's BeginPass instead of taking the submit-time CPU copy.
+- These copies go into 64 B-bumped slices of one staging BO per command
+  buffer instead of one pooled BO per copy.
+- A later draw of the same render pass that binds the same (token, offset,
+  length) reuses the copy (16-entry cache, cleared at every render pass begin
+  and batch seal; never used when the source was written in the current
+  batch).
+Everything else (Private buffers, aliasable / IOSurface buffers, same-batch
+writes, the commit-time copy of never-written buffers) is unchanged.
+
+Adapted to ours: the slice alignment is the A840's 64 B
+minConstantBufferAlignmentBytes (A840CAP, patch 0090); the staging BO size is
+our owned-BO pool's smallest bucket (kNMV2OwnedPoolMinBytes, 16 KiB) instead
+of upstream's 4 KiB. Not taken: upstream's Bloom-filter "never written" fast
+path (part of G15) and the air.buffer_size copy cap (needs reflection plumbing).
+The nmv2-w3 startup log line reports the word's state.
+
+Source/Credit: UniXNU/NativeMetal PR #74 ade6b0b5 ("v410" GPU UBO staging,
+BSD-2-Clause-Patent), method only.
+Chip-neutral.
+Built in (1). Off: boot word nm-ubo-stage=0 or NATIVE_METAL_DISABLE_UBO_STAGE=1
+(staging exactly as before).
+---
+ .../NativeAdrenoMetalV2.mm                    | 146 ++++++++++++++++--
+ 1 file changed, 132 insertions(+), 14 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 07a6382..784e501 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -460,6 +460,7 @@ static BOOL nm_v2_log_cache_enabled(void) {
+ static bool nm_v2_nmx_switch_on(const char *env, const char *offWord);  // defined with the NMX switches below
+ static bool nm_v2_event_fix_on(void);  // W12 G02, defined before @implementation NMV2Event
+ static bool nm_v2_cb_scratch_on(void);  // W12 G19, defined after kNMV2MaxViewports
++static bool nm_v2_ubo_stage_on(void);  // W3 G13, defined before nm_v2_pack_ubo_or_stage
+ 
+ // iceland S12-010 (lane G-HM), method from yzddmr6 6979a232 (SharedShaderCache.h, MIT): inside a Seatbelt-sandboxed
+ // process ask sandbox_check (SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, so a "no" is silent and writes no sandbox
+@@ -8491,8 +8492,9 @@ nmv2_ios_root_unlocked:
+                                    nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_RT_SUBMIT", "nm-rt-submit=0") ? 1u : 0u,
+                                    nm_v2_cb_scratch_on() ? 1u : 0u);
+                             // W3 (patches 0153-): the state of each W3 word as this process sees it (log only).
+-                            os_log(nm_v2_os_log(), "nmv2-w3 heap_small_tile=%u",
+-                                   nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_HEAP_SMALL_TILE", "nm-heap-small-tile=0") ? 1u : 0u);
++                            os_log(nm_v2_os_log(), "nmv2-w3 heap_small_tile=%u ubo_stage=%u",
++                                   nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_HEAP_SMALL_TILE", "nm-heap-small-tile=0") ? 1u : 0u,
++                                   nm_v2_ubo_stage_on() ? 1u : 0u);
+                         }
+                     }
+                 }
+@@ -11787,6 +11789,15 @@ struct NMV2RenderSlotTable {
+     std::vector<NmV2ResourceInfo> _sharedArenaDirtyBos;
+     std::vector<NMV2CmdPhysAccess> _scratchPassAccesses;  // W12 G19: render-pass begin accesses, reused
+     NMV2BindlessRefStorage _cbBlRefs[2];                   // W12 G19: used by the encoder owning _renderSlotTable
++    // W3 G13: per-CB GPU UBO staging BO (64 B bump slices) + per-render-pass dedup of the pre-pass copies.
++    NMV2TransientBO *_gpuUboStageBo;
++    uint64_t _gpuUboStageOff;
++    uint32_t _gpuUboStageCacheCount;
++    uint64_t _gpuUboStageCacheTok[16];
++    uint64_t _gpuUboStageCacheSrcOff[16];
++    uint32_t _gpuUboStageCacheLen[16];
++    NmV2ResourceInfo _gpuUboStageCacheRes[16];
++    uint64_t _gpuUboStageCacheDstOff[16];
+     NSCondition *_waitCond;
+     dispatch_queue_t _resolvedCallbackQueue;
+     const void *_resolvedCallbackQueuePtr;
+@@ -17061,6 +17072,23 @@ static BOOL nm_v2_cb_has_unsatisfied_event_wait(NMV2CommandBuffer *cb) {
+     return NO;
+ }
+ 
++// W3 G13 (method: UniXNU/NativeMetal PR #74 ade6b0b5 "v410" per-CB GPU UBO staging, BSD-2-Clause-Patent;
++// adapted): an unaligned UBO slice of a CPU-mapped, owned-coherent, non-aliasable buffer (dword
++// aligned, <= 64 KiB) that cannot be read on the CPU at encode time is copied on the GPU into a 64 B
++// bump slice of one per-CB staging BO, instead of (a) blocking the encode thread on _queueCond until an
++// earlier writer CB of the queue retires, (b) a submit-time CPU copy (Path 2) inside a render pass, or
++// (c) one pooled BO per copy. Inside a render pass the copy goes before the pass's BeginPass and is
++// reused by later draws of the same pass for the same (token, offset, length) (16-entry cache, cleared
++// at every pass begin and batch seal). Ours: the slice alignment is the A840's 64 B
++// minConstantBufferAlignmentBytes (A840CAP, patch 0090); the staging BO size is our owned-BO pool's
++// smallest bucket (kNMV2OwnedPoolMinBytes, 16 KiB) instead of upstream's 4 KiB; upstream's Bloom-filter
++// fast path (G15) and the air.buffer_size copy cap are not taken. Chip-neutral.
++// Built in (1). Off: boot word nm-ubo-stage=0 or NATIVE_METAL_DISABLE_UBO_STAGE=1 (staging as before).
++static bool nm_v2_ubo_stage_on(void) {
++    static const bool on = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_UBO_STAGE", "nm-ubo-stage=0");
++    return on;
++}
++
+ // D2-P0.2 / #354 #1: Metal allows 4B/8B-aligned constant buffer offsets (e.g. QuartzCore/AppKit
+ // sub-allocated uniform rings), while Adreno 740 bindless UBO descriptors require 16B alignment.
+ // When `(va & 15) != 0` and the buffer is CPU-mapped, stage into a 16B-aligned CB data arena slice!
+@@ -17091,6 +17119,39 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
+         nm_v2_cb_has_write_to_buffer_in_current_batch(st, cmdBuf, buf, offset, (uint64_t)copyBytes);
+     const BOOL writtenInSameCB =
+         writtenInCurrentBatch || nm_v2_cb_has_write_to_buffer(st, cmdBuf, buf, offset, (uint64_t)copyBytes);
++    // W3 G13: a CPU-mapped, owned-coherent, non-aliasable buffer whose UBO slice is dword aligned and
++    // at most 64 KiB can always be staged by a GPU copy into the CB's staging BO (see nm_v2_ubo_stage_on).
++    const BOOL canCoherentGpuBlitStage =
++        nm_v2_ubo_stage_on() && !isPrivateNoCpuPtr && !buf->_iosurface &&
++        buf->_physRange.byteExtent == 0ULL &&
++        buf->_res.coherency_mode == NM_COHERENCY_OWNED_COHERENT &&
++        cmdBuf->_batch != nullptr &&
++        (offset & 3ULL) == 0ULL && (copyBytes & 3u) == 0u && copyBytes <= 65536u;
++    // W3 G13: reuse a pre-pass copy of this exact (token, offset, length) already made for this render
++    // pass, when the source was not written in the current (unsealed) batch.
++    if (inRenderPass && !writtenInCurrentBatch && canCoherentGpuBlitStage && buf->_res.token_id != 0ULL) {
++        BOOL hit = NO;
++        NmV2ResourceInfo hitRes{};
++        uint64_t hitOff = 0ULL;
++        NMV2_LOCK(cmdBuf) {
++            const uint32_t cn = cmdBuf->_gpuUboStageCacheCount;
++            for (uint32_t ci = 0u; ci < cn && ci < 16u; ++ci) {
++                if (cmdBuf->_gpuUboStageCacheTok[ci] == buf->_res.token_id &&
++                    cmdBuf->_gpuUboStageCacheSrcOff[ci] == offset &&
++                    cmdBuf->_gpuUboStageCacheLen[ci] == (uint32_t)copyBytes) {
++                    hitRes = cmdBuf->_gpuUboStageCacheRes[ci];
++                    hitOff = cmdBuf->_gpuUboStageCacheDstOff[ci];
++                    hit = YES;
++                    break;
++                }
++            }
++        }
++        if (hit && hitRes.gpu_va != 0ULL) {
++            *outBoundRes = hitRes;
++            if (outBoundOffset) *outBoundOffset = hitOff;
++            return nm_v2_pack_ubo_descriptor(hitRes.gpu_va + hitOff, (uint64_t)copyBytes, outSlotDwords);
++        }
++    }
+     BOOL needsDeferredStage = isPrivateNoCpuPtr;
+     // #510 F9: Any IOSurface or `bytesNoCopy` host-import buffer (`_physRange.byteExtent > 0`) can
+     // alias another live import token with `GpuDirty` state; route unaligned UBOs through submit-time
+@@ -17144,7 +17205,12 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
+                 [writers addObject:other];
+             }
+         }
+-        if (writers.count > 0) {
++        if (writers.count > 0 && canCoherentGpuBlitStage) {
++            // W3 G13: an earlier CB of this queue writes the slice. Instead of blocking this encode
++            // thread on _queueCond until it retires, copy the slice on the GPU timeline: this CB's
++            // batches run after the writer's on the same ring.
++            needsDeferredStage = YES;
++        } else if (writers.count > 0) {
+             const BOOL onActiveSubmit = (tNMV2ActiveSubmitQueue == (__bridge const void *)q);
+             const BOOL onSubmitQ = [q _isOnSubmitQueue];
+             for (;;) {
+@@ -17205,7 +17271,11 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
+         // - Inside an active render pass when `buf` was written in this same batch OR is a
+         //   Private buffer (no CPU mapping): insert `BlitCopyBuffer` strictly BEFORE the active
+         //   `BeginPass` so 3D/GMEM pass state and pre-pass producer ordering remain intact.
+-        const BOOL usePrePassGpuBlit = inRenderPass && (writtenInCurrentBatch || isPrivateNoCpuPtr);
++        // W3 G13: a coherent slice not written in the current batch is copied before the active pass
++        // (instead of Path 2's submit-time CPU copy) into a 64 B slice of the CB's staging BO.
++        const BOOL useCoherentBumpStage = canCoherentGpuBlitStage && !writtenInCurrentBatch;
++        const BOOL usePrePassGpuBlit =
++            inRenderPass && (writtenInCurrentBatch || isPrivateNoCpuPtr || useCoherentBumpStage);
+         if ((!inRenderPass || usePrePassGpuBlit) && cmdBuf && cmdBuf->_batch &&
+             (offset & 3ULL) == 0ULL && (copyBytes & 3u) == 0u) {
+             std::vector<NMV2CmdPhysAccess> uboAcc;
+@@ -17213,10 +17283,44 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
+             if (![cmdBuf _recordCommandAccesses:uboAcc allowSplit:NO outDidSplit:nullptr]) {
+                 return NM_EMIT_ERR_INVALID_ARGUMENT;
+             }
+-            NMV2TransientBO *gpuStage = nm_v2_alloc_pooled_staging_bo(
+-                device, nullptr, 0, allocBytes, NO);
+-            if (!gpuStage || gpuStage->_res.gpu_va == 0ULL) {
+-                return NM_EMIT_ERR_INVALID_ARGUMENT;
++            NMV2TransientBO *gpuStage = nil;
++            uint64_t gpuStageOff = 0ULL;
++            if (useCoherentBumpStage) {
++                // allocBytes is a multiple of 64 B, the A840's minConstantBufferAlignmentBytes (A840CAP),
++                // so every slice stays 64 B aligned (the bindless UBO descriptor needs 16 B).
++                NMV2_LOCK(cmdBuf) {
++                    NMV2TransientBO *cur = cmdBuf->_gpuUboStageBo;
++                    if (cur && cmdBuf->_gpuUboStageOff <= cur->_res.size_bytes &&
++                        cur->_res.size_bytes - cmdBuf->_gpuUboStageOff >= (uint64_t)allocBytes) {
++                        gpuStage = cur;
++                        gpuStageOff = cmdBuf->_gpuUboStageOff;
++                        cmdBuf->_gpuUboStageOff += (uint64_t)allocBytes;
++                    }
++                }
++                if (!gpuStage) {
++                    // Our owned-BO pool's smallest bucket (kNMV2OwnedPoolMinBytes) is the BO size.
++                    const size_t boBytes = std::max<size_t>(allocBytes, (size_t)kNMV2OwnedPoolMinBytes);
++                    NMV2TransientBO *freshStage = nm_v2_alloc_pooled_staging_bo(
++                        device, nullptr, 0, boBytes, NO);
++                    if (!freshStage || freshStage->_res.gpu_va == 0ULL) {
++                        return NM_EMIT_ERR_INVALID_ARGUMENT;
++                    }
++                    NMV2_LOCK(cmdBuf) {
++                        [cmdBuf->_retainedObjects addObject:freshStage];
++                        cmdBuf->_gpuUboStageBo = freshStage;
++                        cmdBuf->_gpuUboStageOff = (uint64_t)allocBytes;
++                    }
++                    gpuStage = freshStage;
++                    gpuStageOff = 0ULL;
++                }
++            } else {
++                gpuStage = nm_v2_alloc_pooled_staging_bo(device, nullptr, 0, allocBytes, NO);
++                if (!gpuStage || gpuStage->_res.gpu_va == 0ULL) {
++                    return NM_EMIT_ERR_INVALID_ARGUMENT;
++                }
++                NMV2_LOCK(cmdBuf) {
++                    [cmdBuf->_retainedObjects addObject:gpuStage];
++                }
+             }
+             const int32_t brc = usePrePassGpuBlit
+                 ? nm_v2_batch_blit_copy_buffer_before_active_pass(
+@@ -17224,25 +17328,35 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(id<MTLDevice> device,
+                       buf->_res.token_id, buf->_res.token_generation,
+                       buf->_res.token_kind, buf->_res.token_flags, offset,
+                       gpuStage->_res.token_id, gpuStage->_res.token_generation,
+-                      gpuStage->_res.token_kind, gpuStage->_res.token_flags, 0ULL,
++                      gpuStage->_res.token_kind, gpuStage->_res.token_flags, gpuStageOff,
+                       (uint64_t)copyBytes)
+                 : nm_v2_batch_blit_copy_buffer(
+                       cmdBuf->_batch,
+                       buf->_res.token_id, buf->_res.token_generation,
+                       buf->_res.token_kind, buf->_res.token_flags, offset,
+                       gpuStage->_res.token_id, gpuStage->_res.token_generation,
+-                      gpuStage->_res.token_kind, gpuStage->_res.token_flags, 0ULL,
++                      gpuStage->_res.token_kind, gpuStage->_res.token_flags, gpuStageOff,
+                       (uint64_t)copyBytes);
+             if (brc != NM_V2_OK) {
+                 return NM_EMIT_ERR_INVALID_ARGUMENT;
+             }
+-            NMV2_LOCK(cmdBuf) {
+-                [cmdBuf->_retainedObjects addObject:gpuStage];
++            if (useCoherentBumpStage && inRenderPass && buf->_res.token_id != 0ULL) {
++                NMV2_LOCK(cmdBuf) {
++                    const uint32_t ci = cmdBuf->_gpuUboStageCacheCount;
++                    if (ci < 16u) {
++                        cmdBuf->_gpuUboStageCacheTok[ci] = buf->_res.token_id;
++                        cmdBuf->_gpuUboStageCacheSrcOff[ci] = offset;
++                        cmdBuf->_gpuUboStageCacheLen[ci] = (uint32_t)copyBytes;
++                        cmdBuf->_gpuUboStageCacheRes[ci] = gpuStage->_res;
++                        cmdBuf->_gpuUboStageCacheDstOff[ci] = gpuStageOff;
++                        cmdBuf->_gpuUboStageCacheCount = ci + 1u;
++                    }
++                }
+             }
+             cmdBuf->_hasGpuCommands = YES;
+             *outBoundRes = gpuStage->_res;
+-            if (outBoundOffset) *outBoundOffset = 0ULL;
+-            return nm_v2_pack_ubo_descriptor(gpuStage->_res.gpu_va, (uint64_t)copyBytes, outSlotDwords);
++            if (outBoundOffset) *outBoundOffset = gpuStageOff;
++            return nm_v2_pack_ubo_descriptor(gpuStage->_res.gpu_va + gpuStageOff, (uint64_t)copyBytes, outSlotDwords);
+         }
+         // Path 2 (#510 P1 #4/#5/#8): Inside a render pass (or sub-dword alignment) when `buf` was NOT
+         // written in the CURRENT unsealed batch -> allocate a standalone staging BO and defer the CPU
+@@ -22051,6 +22165,7 @@ static void nm_v2_residency_latch_gpu_written(NSArray<id<MTLAllocation>> *allocs
+     NMV2CmdSegment *seg = [[NMV2CmdSegment alloc] init];
+     seg->_kind = kNMV2SegGpuBatch;
+     NMV2_LOCK(self) {
++        _gpuUboStageCacheCount = 0u;  // W3 G13: pre-pass UBO copies are reused within one batch only
+         seg->_batch = _batch;
+         if (_pendingEventSignals.count > 0) {
+             seg->_signals = [_pendingEventSignals mutableCopy];
+@@ -25601,6 +25716,9 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+     }
+     _hasGpuCommands = YES;
+     _inRenderPass = YES;
++    NMV2_LOCK(self) {
++        _gpuUboStageCacheCount = 0u;  // W3 G13: the pre-pass UBO copy cache belongs to one render pass
++    }
+ 
+     NMV2RenderCommandEncoder *enc = [[NMV2RenderCommandEncoder alloc] init];
+     enc->_cmdBuf = self;
+-- 
+2.43.0
+

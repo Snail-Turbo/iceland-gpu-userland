@@ -1,0 +1,192 @@
+From 8f2104fbf09fab4a3fc9449cba6ff870ff22b7ec Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 16:34:54 +0200
+Subject: [PATCH 155/157] W3 G13 (Rust): the planner keeps staged UBO slices
+ ordered and never elides them (tests)
+
+Upstream adds "no pending UBO patches" to its empty-batch test, because its
+planner patches staged UBO addresses later. Ours has no patch list: the ObjC
+staging (previous patch) records each staged slice as a BlitCopyBuffer into
+the per-CB staging BO, so the copy op itself keeps the batch from being
+elided. No planner code change is needed; two host tests pin the contract the
+ObjC half relies on:
+- metal-plan: a plan carrying only a staging copy is not empty; two 64 B-bumped
+  slices of one staging BO, recorded with blit_copy_buffer_before_active_pass
+  inside a render pass, are emitted before BeginPass in call order with their
+  own dst offsets, and a BLIT-sourced barrier orders them before the pass's
+  UBO reads.
+- native-metal-v2-ffi: a batch whose only work is a staged copy (dst offset 0,
+  then 256 in the same BO) submits a fresh fence each time.
+
+Source/Credit: UniXNU/NativeMetal PR #74 093bd685 (empty test with pending UBO
+patches, BSD-2-Clause-Patent), method only.
+Chip-neutral. Tests only; the runtime word is G13's nm-ubo-stage=0.
+---
+ rust/metal-plan/src/batch_builder.rs | 87 ++++++++++++++++++++++++++++
+ rust/native-metal-v2-ffi/src/lib.rs  | 52 +++++++++++++++++
+ 2 files changed, 139 insertions(+)
+
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 8512a70..67447f6 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -10912,6 +10912,93 @@ mod occlusion_query_tests {
+             "DispatchComputeIndirect must tag TOP_OF_PIPE + INDIRECT_READ (16u)"
+         );
+     }
++
++    #[test]
++    fn w3_g13_ubo_stage_bump_slices_before_active_pass() {
++        // W3 G13 (method of UniXNU/NativeMetal PR #74 ade6b0b5 / 093bd685, BSD-2-Clause-Patent):
++        // the ObjC driver stages unaligned UBO slices into 64 B-bumped slices of ONE per-CB
++        // staging BO, copied before the active pass's BeginPass. The plan must (1) never
++        // count a CB holding only such a staging copy as empty (upstream adds "no pending UBO
++        // patches" to its empty test; our staging is a recorded BlitCopyBuffer op, so the op
++        // itself keeps the batch from being elided), (2) keep the copies in call order ahead
++        // of BeginPass with each slice's own dst offset, and (3) order the copies before the
++        // pass's UBO read with a BLIT-sourced barrier ahead of BeginPass.
++        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
++        let rt = reg_rt(&mut reg, 1);
++        let src = reg_buf(&mut reg, 3, 4096);
++        let stage = reg_buf(&mut reg, 4, 16384);
++        let stage_va = ADRENO740_VA_START + 4 * 0x10_0000;
++        let src_va = ADRENO740_VA_START + 3 * 0x10_0000;
++
++        let mut only_copy = CommandPlan::new(40, BackendKind::XnuAdreno, 0, 0);
++        assert!(only_copy.is_empty());
++        only_copy.blit_copy_buffer_before_active_pass(src, 4, stage, 0, 256);
++        assert!(
++            !only_copy.is_empty(),
++            "a CB carrying only a UBO staging copy must not count as empty"
++        );
++
++        let color = [RenderPassAttachment {
++            texture: rt,
++            resolve_texture: None,
++            load_action: LoadAction::Clear,
++            store_action: StoreAction::Store,
++            clear_value: [0; 4],
++        }];
++        let mut plan = CommandPlan::new(41, BackendKind::XnuAdreno, 0, 0);
++        plan.begin_render_pass_from_parts_with_visibility(
++            &color,
++            None,
++            256,
++            256,
++            1,
++            RenderMode::Sysmem,
++            0,
++            0,
++            false,
++            0,
++            None,
++        )
++        .unwrap();
++        // Two staged slices of the same per-CB BO: 64 B-bumped offsets 0 and 256.
++        plan.blit_copy_buffer_before_active_pass(src, 4, stage, 0, 256);
++        plan.blit_copy_buffer_before_active_pass(src, 1028, stage, 256, 64);
++        plan.set_shader_ubo(0, 0, stage, 0, 256).unwrap();
++        plan.set_shader_ubo(0, 1, stage, 256, 64).unwrap();
++        plan.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
++            .unwrap();
++        plan.end_render_pass().unwrap();
++        assert!(!plan.is_empty());
++        let mut cache = CacheOwnershipTracker::default();
++        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
++        let (cmds, _) = decode_batch(&frozen.batch_bytes);
++        let b_idx = cmds
++            .iter()
++            .position(|c| c.opcode == CommandOpcode::BeginPass as u16)
++            .unwrap();
++        let copies: Vec<(usize, &NmCommandRecord)> = cmds
++            .iter()
++            .enumerate()
++            .filter(|(_, c)| c.opcode == CommandOpcode::BlitCopyBuffer as u16)
++            .collect();
++        assert_eq!(copies.len(), 2);
++        assert!(copies.iter().all(|(i, _)| *i < b_idx), "staging copies run before BeginPass");
++        assert!(copies[0].0 < copies[1].0, "staging copies keep their call order");
++        assert_eq!(copies[0].1.inline_args[0], src_va + 4);
++        assert_eq!(copies[0].1.inline_args[1], stage_va);
++        assert_eq!(copies[0].1.inline_args[2], 256);
++        assert_eq!(copies[1].1.inline_args[0], src_va + 1028);
++        assert_eq!(copies[1].1.inline_args[1], stage_va + 256);
++        assert_eq!(copies[1].1.inline_args[2], 64);
++        let last_copy = copies[1].0;
++        assert!(
++            cmds[last_copy..b_idx].iter().any(|c| {
++                c.opcode == CommandOpcode::Barrier as u16
++                    && (c.inline_args[0] as u32 & stage_mask::BLIT) != 0
++            }),
++            "a BLIT-sourced barrier orders the staging copies before the pass reads them"
++        );
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index b6165e0..064fbdb 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -18031,6 +18031,58 @@ mod tests {
+         assert_eq!(nm_v2_device_border_table(core::ptr::null_mut(), &mut NmV2ResourceInfo::default()), NM_V2_ERR_INVALID_ARG);
+     }
+ 
++    #[test]
++    fn w3_g13_ubo_stage_only_batch_is_never_elided() {
++        // W3 G13 (method of UniXNU/NativeMetal PR #74 093bd685, BSD-2-Clause-Patent): upstream's
++        // empty-batch test also requires "no pending UBO patches". Ours has no patch list: a staged
++        // UBO slice is a recorded BlitCopyBuffer into the per-CB staging BO (64 B-bumped dst offset),
++        // so a batch whose only work is that copy must submit a fresh fence, never reuse the last one.
++        // (Asserts nothing about elision of truly empty batches, so the env toggled by the elision
++        // test above cannot race this one.)
++        let mut dev: *mut NmV2Device = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++        let mut src = NmV2ResourceInfo::default();
++        let mut stage = NmV2ResourceInfo::default();
++        for r in [&mut src, &mut stage] {
++            assert_eq!(
++                nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 16384, 4096, PixelFormat::None as u16, 16384, 1, 16384, 0, r),
++                NM_V2_OK
++            );
++        }
++        let commit = |dev: *mut NmV2Device, with_copy: bool, dst_off: u64| {
++            let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
++            assert_eq!(nm_v2_batch_create(dev, &mut b), NM_V2_OK);
++            if with_copy {
++                assert_eq!(
++                    nm_v2_batch_blit_copy_buffer_before_active_pass(
++                        b, src.token_id, src.token_generation, src.token_kind, src.token_flags, 4,
++                        stage.token_id, stage.token_generation, stage.token_kind, stage.token_flags,
++                        dst_off, 256,
++                    ),
++                    NM_V2_OK
++                );
++            }
++            let mut fence = 0u64;
++            assert_eq!(nm_v2_batch_commit(dev, b, &mut fence), NM_V2_OK);
++            nm_v2_batch_destroy(b);
++            fence
++        };
++        let f0 = commit(dev, false, 0);
++        assert!(f0 > 0);
++        let f1 = commit(dev, true, 0);
++        assert!(f1 > f0, "a staging-copy-only batch must submit");
++        let f2 = commit(dev, true, 256);
++        assert!(f2 > f1, "a second 64 B-bumped slice of the same BO must submit too");
++        let mut s = NmV2TelemetrySnapshot::default();
++        assert_eq!(nm_v2_device_get_telemetry(dev, &mut s), NM_V2_OK);
++        assert!(s.submit_count >= 3);
++        assert_eq!(nm_v2_wait_fence(dev, f2, 1_000_000_000), NM_V2_OK);
++        for r in [&src, &stage] {
++            let _ = nm_v2_resource_destroy(dev, r.token_id, r.token_generation, r.token_kind, r.token_flags);
++        }
++        nm_v2_device_destroy(dev);
++    }
++
+     #[test]
+     fn test_empty_batch_elision_skips_submit_and_off_switch() {
+         // Env off-switch predicate (the OnceLock initializer's core): unset/empty/"0"
+-- 
+2.43.0
+

@@ -73,6 +73,9 @@ NATIVE_METAL_DISABLE_PRESENT_SHORT=1 "$W/a8xx_perf_rules_test" present-off 2>&1 
 NATIVE_METAL_PROFILE_PASSES_EXT=1 "$W/a8xx_perf_rules_test" profext-on 2>&1 | tee -a "$log"
 "$W/a8xx_perf_rules_test" profext-off 2>&1 | tee -a "$log"
 NATIVE_METAL_PROFILE_PASSES_EXT=1 "$W/a8xx_perf_rules_test" prof-on 2>&1 | tee -a "$log"
+# Patch 0156: CCU clean before every CCU invalidate on the A840 barrier path, and its off switch.
+"$W/a8xx_perf_rules_test" ccuguard-on 2>&1 | tee -a "$log"
+NATIVE_METAL_DISABLE_CCU_GUARD=1 "$W/a8xx_perf_rules_test" ccuguard-off 2>&1 | tee -a "$log"
 
 # Patch 0032: the build tag in the AIR compiler revision (the disk shader cache's key and file header). air-to-nir's
 # real air_cache.cpp, built twice with two tags: the keys differ, a file written under tag A is refused (MISMATCH)

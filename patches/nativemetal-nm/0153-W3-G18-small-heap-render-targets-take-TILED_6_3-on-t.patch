@@ -1,0 +1,98 @@
+From 68bbaf9edd42a057e002d8fbe4d55860cefba96a Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 16:31:18 +0200
+Subject: [PATCH 153/157] W3 G18: small heap render targets take TILED_6_3 on
+ the A840 (nm-heap-small-tile=0 off)
+
+- A single-level MTLHeap colour render target whose UBWC flag plane would be
+  more than 1/32 of its pixel plane takes TILED_6_3 instead of UBWC on gen8.
+  Such a target is mostly the padded 4 KiB flag page: it saves almost no
+  bandwidth and pays the UBWC flag hygiene and barriers.
+- The threshold comes from our gen8 UBWC layout (fdl6 math in ubwc_a740.cpp,
+  4 KiB flag-plane alignment), not from upstream's 32K pixel count. For
+  32 bpp it lands at the same 128 KiB pixel plane; 16 bpp switches at 64K px,
+  64 bpp at 16K px. The value is not yet measured on the tablet:
+  NM_A840_HEAP_SMALL_RT_RATIO=<n> (default 32, 0 = never) moves it for the
+  W3 RAM A/B (CB blit time via the profiler).
+- Heap RTs get no GPU flag-plane init on our tree (G05 not ported), so a small
+  RT whose first use is a load can no longer decode a previous tenant's flags.
+- heapTextureSizeAndAlignWithDescriptor: and _newHeapTextureWithDescriptor:
+  share the decision, so sizes and explicit placement stay identical.
+  Sampled-only (0054 NM_A840_UBWC_TEX) and compute-only storage heap textures
+  are unchanged; mipmapped heap RTs were never UBWC here. Other chips unchanged.
+- The nmv2-w3 startup log line reports the word's state.
+
+Source/Credit: UniXNU/NativeMetal 3706d81e ("TILE6_3 small heap RTs",
+BSD-2-Clause-Patent), method only.
+gen8 branch with our values; no A740/A750 values.
+Built in (1). Off: boot word nm-heap-small-tile=0 or
+NATIVE_METAL_DISABLE_HEAP_SMALL_TILE=1.
+---
+ .../NativeAdrenoMetalV2.mm                    | 37 ++++++++++++++++++-
+ 1 file changed, 36 insertions(+), 1 deletion(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index c09600d..07a6382 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -8490,6 +8490,9 @@ nmv2_ios_root_unlocked:
+                                    nmxOn("NATIVE_METAL_DISABLE_PRESENT_SHORT"),
+                                    nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_RT_SUBMIT", "nm-rt-submit=0") ? 1u : 0u,
+                                    nm_v2_cb_scratch_on() ? 1u : 0u);
++                            // W3 (patches 0153-): the state of each W3 word as this process sees it (log only).
++                            os_log(nm_v2_os_log(), "nmv2-w3 heap_small_tile=%u",
++                                   nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_HEAP_SMALL_TILE", "nm-heap-small-tile=0") ? 1u : 0u);
+                         }
+                     }
+                 }
+@@ -16060,6 +16063,35 @@ static inline BOOL nm_v2_heap_depth_wants_ubwc(uint16_t fmt, uint32_t chip_id) {
+            nm_v2_is_depth_ubwc_format(fmt) && nm_v2_a840_ubwc_depth_enabled(chip_id);
+ }
+ 
++// W3 G18 (method: UniXNU/NativeMetal 3706d81e "TILE6_3 small heap RTs", BSD-2-Clause-Patent; gen8
++// branch and threshold ours). Upstream routes MTLHeap colour render targets under 32K pixels to
++// TILE6_3 on the A750, because a small RT gains almost no bandwidth from UBWC while it pays a
++// whole padded flag plane plus the UBWC flag hygiene and barriers. On the A840 the threshold is
++// not a pixel count: it is taken from our own gen8 UBWC layout (fdl6 math in ubwc_a740.cpp, 4 KiB
++// flag-plane alignment). A single-level heap RT takes TILE6_3 when its padded flag plane is more
++// than 1/32 of its pixel plane, i.e. when the fixed 4 KiB flag page, not the surface, is what the
++// UBWC layout is made of. For 32 bpp that is the same 128 KiB pixel plane as upstream's 32K px,
++// but it follows the format: 16 bpp RTs switch at 64K px, 64 bpp at 16K px. Heap RTs also have no
++// GPU flag-plane init on our tree (G05 is not ported), so a small RT that is first loaded instead
++// of cleared can no longer decode a previous tenant's flags. Both heap size queries and creation
++// call nm_v2_heap_color_layout_for_desc, so sizes and placement stay identical.
++// gen8 only; other chips unchanged. Built in (1). Off: boot word nm-heap-small-tile=0 or
++// NATIVE_METAL_DISABLE_HEAP_SMALL_TILE=1. NM_A840_HEAP_SMALL_RT_RATIO=<n> (default 32, 0 = never)
++// moves the ratio for the tablet A/B (CB blit time); the default is not yet measured on hardware.
++static inline bool nm_v2_heap_small_rt_prefers_tiled(const NmA740Ubwc4Layout &ubwc, uint32_t chip_id) {
++    static const bool on = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_HEAP_SMALL_TILE", "nm-heap-small-tile=0");
++    static const uint64_t ratio = []() -> uint64_t {
++        const char *e = getenv("NM_A840_HEAP_SMALL_RT_RATIO");
++        if (!e || e[0] == '\0') return 32ULL;
++        char *end = nullptr;
++        const unsigned long long v = strtoull(e, &end, 10);
++        return (end && *end == '\0' && v <= 4096ULL) ? (uint64_t)v : 32ULL;
++    }();
++    if (!on || ratio == 0ULL || nm_chip_is_gen8(chip_id) == 0) return false;
++    if (ubwc.flag_layer_size == 0u || ubwc.pixel_layer_size == 0u) return false;
++    return (uint64_t)ubwc.pixel_layer_size < (uint64_t)ubwc.flag_layer_size * ratio;
++}
++
+ // Shared heap color texture layout decision used identically by both
+ // heapTextureSizeAndAlignWithDescriptor: and _newHeapTextureWithDescriptor:
+ // so explicit placement offsets and allocated sizes always match bit-for-bit.
+@@ -16138,7 +16170,10 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+         NmA740Ubwc4Layout ubwc{};
+         if (nm_a740_compute_ubwc4_layout((uint32_t)desc.width, (uint32_t)desc.height,
+                                          fmt, 1u, (uint32_t)mips, 1u, &ubwc) == NM_EMIT_OK) {
+-            return NM_LAYOUT_UBWC_4;
++            // W3 G18: a small single-level heap render target takes TILED_6_3 on gen8 (below).
++            if (!(isRt && mips == 1 && nm_v2_heap_small_rt_prefers_tiled(ubwc, chip_id))) {
++                return NM_LAYOUT_UBWC_4;
++            }
+         }
+     }
+     NmA740Tiled63Layout tiled{};
+-- 
+2.43.0
+
