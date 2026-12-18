@@ -184,6 +184,25 @@ G25 (UBWC attachment layer / plane fields of f4e09e78 and their gen8 consumer) i
 creation path makes a multi-layer or mipmapped UBWC render target yet, so nothing would set the fields and its off
 word would be dead. It waits for that creation-side producer.
 
+## W4 patches 0157-0160 (18 Dec 2026, from UniXNU/NativeMetal pull requests 74 and 75)
+
+Basis `NOTICE` item 28: commits cd6ba94c (#74) and 3706d81e (#75); every file used (`ir3_pipeline.cpp`,
+`air_to_nir_cabi.cpp`, `air_cache.cpp`, `air_to_nir_cabi.h`, `NativeAdrenoMetalV2.mm`) carries an SPDX
+`BSD-2-Clause-Patent` line at those commits and is used under BSD-2-Clause-Patent. Our base files keep their MIT
+headers. No GPL code is used.
+
+| Patch | Files | Basis |
+|---|---|---|
+| 0157 G22 | `cpp/air-to-nir/src/ir3_pipeline.cpp`, `air_cache.cpp`, `.mm` | LICM filters and spill / wave fallback of cd6ba94c, BSD-2-Clause-Patent; Mesa `nir_opt_licm` (MIT) as shipped at the pin |
+| 0158 G23 | `ir3_pipeline.cpp`, `air_to_nir_cabi.cpp`, `air_cache.cpp`, `.mm` | nosalu compiler pair and W64 occupancy retry of cd6ba94c, BSD-2-Clause-Patent; thresholds from Mesa a8xx_gen2 props (MIT) at the pin |
+| 0159 G24 | `ir3_pipeline.cpp`, `air_to_nir_cabi.h`, `air_cache.cpp`, `cpp/pm4-a740/include/pm4_a740/ib_writer.hpp`, `cpp/pm4-a740/src/emitter.cpp`, `.mm` | CS 3D-image reflection use of cd6ba94c, BSD-2-Clause-Patent; Mesa 38c71656 / be1c9063 launch-order rule (MIT) method |
+| 0160 G17 | `.mm` | WindowServer finishExternalUpdate drain and rt-submit offload of 3706d81e, BSD-2-Clause-Patent; default off |
+
+G14 (unlocked submit) and G15 (lock-free prepare_batch) are not in this series: on our FFI an unlocked kernel
+submit leaves the batch's leases unregistered between prepare and the fence bind, so a concurrent destroy could
+free a BO the submit uses; upstream closes that with G15's fused resolve + pin, which is a large rewrite of
+`rust/native-metal-v2-ffi/src/lib.rs` and `rust/metal-plan`. Both wait for that port.
+
 ## UniXNU/NativeMetal at f884d7ea60
 
 - No `LICENSE` file in the repository.

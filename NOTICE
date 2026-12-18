@@ -279,6 +279,17 @@ LICENSE-BASIS.md.
     this hardware's own layout code or from Mesa (MIT, methods only).
     Copyright (c) 2026, UniXNU contributors (Jelly10086 and the NativeMetal contributors).
 
+28. Patches 0157-0160 (W4) take methods and small code from UniXNU/NativeMetal pull request 74 (commit cd6ba94c)
+    and pull request 75 (commit 3706d81e), from files that carry "SPDX-License-Identifier: BSD-2-Clause-Patent", so
+    the material is used under BSD-2-Clause-Patent (text below). These patches are: AIR loop-invariant code motion
+    with a spill / wave fallback (0157, nm-air-licm=0); the W64 compute occupancy retry and the 1x1x1 compute
+    compiler (0158, nm-air-wave=0); Mesa's A7XX+ compute workgroup launch order, Z-first and tile height, for
+    fixed-size workgroups (0159, nm-cs-tpg=0); the WindowServer commit offload to the real-time submit executor
+    (0160, default off, nm-ws-offload=1). Thresholds come from Mesa's a8xx_gen2 properties for the A840 at the
+    pinned Mesa commit, not from A750 values; Mesa's nir_opt_licm and its ir3 launch-order rule (MIT) are used as
+    methods.
+    Copyright (c) 2026, UniXNU contributors (Jelly10086 and the NativeMetal contributors).
+
 Changes in patches/nativemetal-nm/0001-0059 (no 0013 and 0023 since 8 Dec 2026) are by the iceland project,
 except patch 0036, which is the commit of item 14 by its own author (patch 0001 imports item 2; patch 0025
 ports item 6; patches 0048-0050 restore item 20's code of item 1), and are offered

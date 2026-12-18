@@ -1,0 +1,211 @@
+From d8622f3aeb34c854ff673b5f06bc43d11ed6daef Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 22:34:20 +0200
+Subject: [PATCH 159/160] W4 G24: compute workgroup launch order, Mesa A7XX+
+ Z-first / tile height (nm-cs-tpg=0 off)
+
+For a compute shader whose workgroup size is fixed at compile time
+(threadgroup specialisation through the local-size override, or
+reqd_workgroup_size), the AIR compiler applies Mesa's workgroup launch
+order rule and reports it in the reflection (NM_AIR_REFL_CS_WG_RULE,
+NM_AIR_REFL_CS_Z_FIRST). The pipeline then programs
+SP_CS_WGE_CNTL.WORKGROUPRASTORDERZFIRSTEN and WGTILEHEIGHT from it:
+- Z column order = ir3_cs_z_column_order() with num_groups unknown:
+  on unless the shader writes a 3D/array image with local_size.z > 1.
+- tile height = ir3_cs_wg_tile_height(local_size.y, z): 3/5/9/17 with
+  Z column order, 16 / gcd(local_size.y, 16) without (UBWC macrotile
+  aligned).
+Shaders with a dynamic workgroup size keep today's state (no Z-first,
+tile 4x4).
+
+Source/Credit: UniXNU/NativeMetal PR #74 cd6ba94c (CS 3D-image reflection
+for the Z-first rule, threadgroup-size use; BSD-2-Clause-Patent), method
+only; Mesa 38c71656 "Speed up 3D image writes in CS by disabling Z-first"
+and be1c9063 "Align compute workgroup tiles to UBWC macrotiles" (MIT),
+the rule as in ir3_shader.h at our pin.
+
+Adaptation for the A840 / Mesa 1b7dfc3d:
+- Checked first: both Mesa commits are ancestors of our pin 1b7dfc3d and
+  their emit applies to CHIP >= A7XX, so the A840 (gen8) has the rule.
+- Threadgroup specialisation itself already exists in ours
+  (_specializedPipelineForThreadsPerThreadgroup, NATIVE_METAL_DISABLE_CS_
+  TPG_SPEC); this item adds the launch order that depends on it.
+- No new FFI argument: the tile height travels in free bits 9..13 of the
+  CS reflect flags (ib_writer.hpp NM_CS_REFLECT_WG_TILE_H_*), which the
+  FFI passes through unchanged, and the PM4 emitter prefers it over the
+  payload default. This keeps the item out of the Rust FFI file.
+- The disk shader-cache key gets a tag when the word is off.
+
+Built in (1). Off: boot word nm-cs-tpg=0 (bridged at dylib load) or
+NATIVE_METAL_DISABLE_CS_TPG=1. Startup log: nmv2-w4 ... cs_tpg=%u.
+---
+ .../include/air_to_nir/air_to_nir_cabi.h      |  5 ++++
+ cpp/air-to-nir/src/air_cache.cpp              |  5 ++++
+ cpp/air-to-nir/src/ir3_pipeline.cpp           | 20 ++++++++++++++
+ cpp/pm4-a740/include/pm4_a740/ib_writer.hpp   |  4 +++
+ cpp/pm4-a740/src/emitter.cpp                  |  4 +++
+ .../NativeAdrenoMetalV2.mm                    | 26 ++++++++++++++++---
+ 6 files changed, 61 insertions(+), 3 deletions(-)
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index dd9a0fe05bff..794738883cc2 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -102,6 +102,11 @@ enum NmAirReflectionFlags {
+     NM_AIR_REFL_FS_NO_SIDE_EFFECTS     = 1u << 25, /* FS writes no memory (ir3 v->has_no_side_effects) */
+     NM_AIR_REFL_FS_EMPTY               = 1u << 26, /* FS empty: no outputs, side or depth/stencil effects, no kill */
+     NM_AIR_REFL_CS_WRITES_3D_IMAGE     = 1u << 27, /* CS stores to a 3D or array image (Mesa ir3_cs_z_column_order) */
++    /* W4 G24: Mesa's A7XX+ workgroup launch order rule (ir3_cs_z_column_order / ir3_cs_wg_tile_height) was applied
++     * to this fixed-local-size CS; CS_Z_FIRST is its SP_CS_WGE_CNTL.WORKGROUPRASTORDERZFIRSTEN answer (num_groups not
++     * known at compile time). The tile height follows from local_size[1] and CS_Z_FIRST. */
++    NM_AIR_REFL_CS_WG_RULE             = 1u << 28,
++    NM_AIR_REFL_CS_Z_FIRST             = 1u << 29,
+ };
+ 
+ typedef enum NmAirBindingKind {
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index 0a4bd512b834..a541bb59be07 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -584,6 +584,11 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
+         const char *e = std::getenv("NATIVE_METAL_DISABLE_AIR_WAVE");
+         if (e && e[0] == '1') put_lstr(buf, "w4-air-wave-off");
+     }
++    // W4 G24: the cached reflection carries the launch-order bits; nm-cs-tpg=0 entries are their own kind.
++    {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_CS_TPG");
++        if (e && e[0] == '1') put_lstr(buf, "w4-cs-tpg-off");
++    }
+     put_u32(buf, req->flags & kSemanticCompileFlagsMask);
+     for (int i = 0; i < 3; ++i) put_u32(buf, req->local_size_override[i]);
+     put_u8(buf, is_standalone_stitch ? 1u : 0u);
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index 897b6cea5cc5..5c25109ce023 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -769,6 +769,15 @@ bool air_wave_enabled() {
+     return on;
+ }
+ 
++// W4 G24: compute workgroup launch order (Z-first / tile height). Off: NATIVE_METAL_DISABLE_CS_TPG=1 (nm-cs-tpg=0).
++bool air_cs_tpg_enabled() {
++    static const bool on = []() {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_CS_TPG");
++        return !(e && e[0] == '1');
++    }();
++    return on;
++}
++
+ bool nm_cf_list_has_loop(struct exec_list *list) {
+     foreach_list_typed (nir_cf_node, node, node, list) {
+         if (node->type == nir_cf_node_loop) return true;
+@@ -1373,6 +1382,17 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     // The ir3 fields are the ones Mesa 1b7dfc3d sets (ir3_shader.h has_no_side_effects / empty /
+     // has_no_ds_effects / no_earlyz). Chip-neutral; nothing reads the bits yet.
+     if (entry.stage == AirStage::Compute && nir_cs_writes_3d_image) refl.flags |= NM_AIR_REFL_CS_WRITES_3D_IMAGE;
++    // W4 G24: Mesa's workgroup launch order for A7XX and later (38c71656 "Speed up 3D image writes in CS by
++    // disabling Z-first", be1c9063 "Align compute workgroup tiles to UBWC macrotiles", both at our pin and both
++    // applied to CHIP >= A7XX, so to the A840): ir3_cs_z_column_order() with num_groups unknown is
++    // "!writes_3d_image || local_size[2] <= 1". Only a CS whose workgroup size is fixed at compile time
++    // (local-size override, i.e. threadgroup specialisation, or reqd_workgroup_size) gets it; the tile height
++    // needs local_size[1]. Off: NATIVE_METAL_DISABLE_CS_TPG=1 (nm-cs-tpg=0).
++    if (entry.stage == AirStage::Compute && air_cs_tpg_enabled() && refl.local_size[0] && refl.local_size[1] &&
++        refl.local_size[2]) {
++        refl.flags |= NM_AIR_REFL_CS_WG_RULE;
++        if (!nir_cs_writes_3d_image || refl.local_size[2] <= 1u) refl.flags |= NM_AIR_REFL_CS_Z_FIRST;
++    }
+     if (entry.stage == AirStage::Fragment && v->has_no_side_effects) {
+         refl.flags |= NM_AIR_REFL_FS_NO_SIDE_EFFECTS;
+         if (v->empty && v->has_no_ds_effects && !has_kill && !v->no_earlyz) {
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index c71ab3326fe4..9d3ecd6f6ea5 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -80,6 +80,10 @@ constexpr uint32_t NM_CS_REFLECT_WG_Z_FIRST     = 1u << 5;
+ constexpr uint32_t NM_CS_REFLECT_WI_TILED       = 1u << 6;
+ constexpr uint32_t NM_CS_REFLECT_PVT_PER_WAVE   = 1u << 7;
+ constexpr uint32_t NM_CS_REFLECT_ROUND_ROBIN    = 1u << 8;
++// W4 G24: SP_CS_WGE_CNTL.WGTILEHEIGHT chosen by Mesa's ir3_cs_wg_tile_height() for a fixed-local-size CS
++// (0 = not given, keep wg_tile_height). Values are 1..17.
++constexpr uint32_t NM_CS_REFLECT_WG_TILE_H_SHIFT = 9u;
++constexpr uint32_t NM_CS_REFLECT_WG_TILE_H_MASK  = 0x1Fu;
+ 
+ // Largest SP_xS_CNTL_0.BRANCHSTACK a shader can carry. The field is 7 bits (a6xx.xml bits 13..19), and ir3
+ // programs align(MIN2(branchstack, max_branchstack), 2) with max_branchstack = 64 on every gen >= 5 (Mesa
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index af925cd44990..600e2e4c5c42 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -5834,6 +5834,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     cs.wgoffset_constid = refl.wgoffset_constid;
+                     if (refl.wg_tile_width > 0) cs.wg_tile_width = refl.wg_tile_width;
+                     if (refl.wg_tile_height > 0) cs.wg_tile_height = refl.wg_tile_height;
++                    // W4 G24: a tile height from Mesa's launch-order rule wins over the payload default.
++                    if (const uint32_t th = (refl.flags >> NM_CS_REFLECT_WG_TILE_H_SHIFT) & NM_CS_REFLECT_WG_TILE_H_MASK) {
++                        cs.wg_tile_height = th;
++                    }
+                     cs.ntex = refl.ntex_nsamp_nuav & 0xFFu;
+                     cs.nsamp = (refl.ntex_nsamp_nuav >> 8) & 0xFFu;
+                     cs.nuav = (refl.ntex_nsamp_nuav >> 16) & 0xFFu;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index eb5ee5cdd122..685bdc135c12 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3552,6 +3552,12 @@ __attribute__((constructor)) static void nm_v2_air_wave_bridge(void) {
+     if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_AIR_WAVE", "nm-air-wave=0"))
+         setenv("NATIVE_METAL_DISABLE_AIR_WAVE", "1", 0);
+ }
++// W4 G24 compute workgroup launch order, Mesa's A7XX+ Z-first / tile-height rule (UniXNU/NativeMetal PR #74
++// cd6ba94c, BSD-2-Clause-Patent; Mesa 38c71656 / be1c9063, MIT): nm-cs-tpg=0 -> NATIVE_METAL_DISABLE_CS_TPG=1.
++__attribute__((constructor)) static void nm_v2_cs_tpg_bridge(void) {
++    if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_CS_TPG", "nm-cs-tpg=0"))
++        setenv("NATIVE_METAL_DISABLE_CS_TPG", "1", 0);
++}
+ // FPSPROG-2 (12 Dec 2026): device spellings for the two emitter switches of this lane, same bridge
+ // shape as above (the gesture lines fit the short boot words, not the exec_env spellings):
+ // nm-compositor-vsc=0 -> NM_A840_COMPOSITOR_VSC=0 (compositor VSC exception off, DESKFPS#2;
+@@ -8516,9 +8522,10 @@ nmv2_ios_root_unlocked:
+                                    nm_v2_ubo_stage_on() ? 1u : 0u,
+                                    nmxOn("NATIVE_METAL_DISABLE_CCU_GUARD"));
+                             // W4 (patches 0157-): the state of each W4 word as this process sees it (log only).
+-                            os_log(nm_v2_os_log(), "nmv2-w4 licm=%u wave=%u",
++                            os_log(nm_v2_os_log(), "nmv2-w4 licm=%u wave=%u cs_tpg=%u",
+                                    nmxOn("NATIVE_METAL_DISABLE_AIR_LICM"),
+-                                   nmxOn("NATIVE_METAL_DISABLE_AIR_WAVE"));
++                                   nmxOn("NATIVE_METAL_DISABLE_AIR_WAVE"),
++                                   nmxOn("NATIVE_METAL_DISABLE_CS_TPG"));
+                         }
+                     }
+                 }
+@@ -18413,6 +18420,15 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         if (r.flags & NM_AIR_REFL_EARLY_PREAMBLE) fn->_shaderFlags |= 1u << 0;
+         if (r.flags & NM_AIR_REFL_DOUBLE_THREADSIZE) fn->_shaderFlags |= 1u << 1;
+         if (r.flags & NM_AIR_REFL_CS_ROUND_ROBIN) fn->_shaderFlags |= 1u << 3;
++        // W4 G24 (nm-cs-tpg): Mesa's A7XX+ launch order for a fixed-local-size CS. Bit 4 = rule applied,
++        // bit 5 = Z column order, bits 8..12 = WGTILEHEIGHT from Mesa ir3_cs_wg_tile_height(local_size_y, z).
++        if ((r.flags & NM_AIR_REFL_CS_WG_RULE) && r.local_size[1] > 0u) {
++            const bool z = (r.flags & NM_AIR_REFL_CS_Z_FIRST) != 0u;
++            const uint32_t ly = r.local_size[1];
++            const uint32_t h = z ? ((ly % 8u == 0u) ? 3u : (ly % 4u == 0u) ? 5u : (ly % 2u == 0u) ? 9u : 17u)
++                                 : (16u >> MIN((uint32_t)__builtin_ctz(ly), 4u));
++            fn->_shaderFlags |= (1u << 4) | (z ? (1u << 5) : 0u) | ((h & 0x1Fu) << 8);
++        }
+         // Per @verifier-lead (#201) & tu_shader.cc:2570-2572, fs_mrt_regid[0] encodes HALF_REG_ID in bit 0x100.
+         if ((r.fs_mrt_half_mask & 1u) ||
+             (r.fs_mrt_regid[0] != NM_AIR_INVALID_REGID && (r.fs_mrt_regid[0] & 0x100u))) {
+@@ -38364,7 +38380,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+     // Match NM_CS_REFLECT_* bits in ib_writer.hpp: EARLY_PREAMBLE(0), BINDLESS_{TEX,SAMP,UAV,UBO}(1..4), ROUND_ROBIN(8).
+     pso->_reflectFlags = ((fn->_shaderFlags & 1u) ? (1u << 0) : 0u) |
+                          (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) |
+-                         ((fn->_shaderFlags & (1u << 3)) ? (1u << 8) : 0u);
++                         ((fn->_shaderFlags & (1u << 3)) ? (1u << 8) : 0u) |
++                         // W4 G24: WG_Z_FIRST(5) and the tile height in bits 9..13 (ib_writer.hpp NM_CS_REFLECT_WG_TILE_H_*).
++                         ((fn->_shaderFlags & (1u << 4))
++                              ? (((fn->_shaderFlags & (1u << 5)) ? (1u << 5) : 0u) | (((fn->_shaderFlags >> 8) & 0x1Fu) << 9))
++                              : 0u);
+     pso->_localIdRegid = fn->_csLocalIdRegid;
+     pso->_wgidConstid = fn->_csWgidConstid;
+     pso->_wgsizeConstid = fn->_csWgsizeConstid;
+-- 
+2.43.0
+

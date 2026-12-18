@@ -1,0 +1,281 @@
+From 8783908cc85eb2f825f1712bfa69e704d152b9f5 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 22:32:20 +0200
+Subject: [PATCH 158/160] W4 G23: AIR W64 compute occupancy retry and 1x1x1
+ compute compiler (nm-air-wave=0 off)
+
+Two register-pressure items from the AIR compiler:
+- 1x1x1 compute: a compute entry whose workgroup size is fixed (local-size
+  override or reqd_workgroup_size) at one thread compiles with an ir3
+  compiler whose fd_dev_info has has_scalar_alu cleared. A single-thread
+  workgroup has no sibling lanes to share scalar-ALU registers with; with
+  the scalar file in play ir3 can place loop accumulators there, where
+  there is no cat3 mad and moves/swaps are added. The pair (normal + safe
+  delay slots) gets the same delay-slot and predication settings as ours.
+- W64 compute occupancy retry: a spill-free single-threadsize compute
+  shader below half of the SP's wave slots, whose register footprint is
+  within 2x of the footprint that would reach that target, is recompiled
+  with the lighter LICM modes of G22 (EFU-chain-only, dominating-only,
+  none). A candidate is kept when it adds at least one wave step with no
+  private memory and at most +10% (+32 dwords) instructions.
+
+Source/Credit: UniXNU/NativeMetal PR #74 cd6ba94c (air_to_nir_cabi.cpp
+nosalu compiler pair; ir3_pipeline.cpp W8-OCC-RETRY w64 cs boost;
+BSD-2-Clause-Patent), method only.
+
+Adaptation for the A840 / Mesa 1b7dfc3d:
+- Every threshold comes from Mesa's a8xx_gen2 props for our chip at our
+  pin, read at runtime from the compiler (fd_dev_info / reg_size_vec4):
+  A840 = [a7xx_base, a7xx_gen3, a8xx_base, a8xx_gen2, ...], reg_size_vec4
+  128, wave_granularity 2, max_waves 32. Target 16 waves = 8 register-file
+  steps = 16 regs; eligible footprints 17..32 regs; one step = 2 waves.
+  Upstream's A750 numbers (max_reg 12..23, W128 6 -> 8 waves,
+  NM_AIR_W128_MAX_REG 20 / MIN_WAVES 6 / W4_MIN_INSNS 2750) are not used.
+- Not taken: the W128 zero-spill retry and every W128 threshold. At our pin
+  a8xx_base has supports_double_threadsize=False, so the A840 never runs
+  THREAD128 and those paths cannot trigger.
+- Not taken: the tight-(sy) scheduling retry; it needs
+  ir3_sched_set_tight_sy_cap, a Mesa change that is not at our pin.
+- has_scalar_alu=True on the A840 at our pin (a7xx_base); the nosalu pair
+  is only built when our fd_dev_info has it.
+- The disk shader-cache key gets a tag when the word is off, so the two
+  kinds never share an entry.
+
+Built in (1). Off: boot word nm-air-wave=0 (bridged at dylib load) or
+NATIVE_METAL_DISABLE_AIR_WAVE=1. Startup log: nmv2-w4 ... wave=%u.
+---
+ cpp/air-to-nir/src/air_cache.cpp              |  5 ++
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp        | 58 ++++++++++++++++++-
+ cpp/air-to-nir/src/ir3_pipeline.cpp           | 39 ++++++++++++-
+ .../NativeAdrenoMetalV2.mm                    | 11 +++-
+ 4 files changed, 107 insertions(+), 6 deletions(-)
+
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index a0c9a04ea8b6..0a4bd512b834 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -579,6 +579,11 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
+         const char *e = std::getenv("NATIVE_METAL_DISABLE_AIR_LICM");
+         if (e && e[0] == '1') put_lstr(buf, "w4-air-licm-off");
+     }
++    // W4 G23: likewise for the occupancy retry and the 1x1x1 compute compiler (nm-air-wave=0).
++    {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_AIR_WAVE");
++        if (e && e[0] == '1') put_lstr(buf, "w4-air-wave-off");
++    }
+     put_u32(buf, req->flags & kSemanticCompileFlagsMask);
+     for (int i = 0; i < 3; ++i) put_u32(buf, req->local_size_override[i]);
+     put_u8(buf, is_standalone_stitch ? 1u : 0u);
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index e4e40f11e2e0..95194a134e84 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -218,6 +218,10 @@ struct NmAirCompiler {
+     struct ir3_compiler *ir3_safe = nullptr;
+     struct ir3_compiler *ir3_gfx = nullptr;
+     struct ir3_compiler *ir3_gfx_safe = nullptr;
++    // W4 G23: has_scalar_alu=false compilers for 1x1x1 compute workgroups (null when nm-air-wave=0).
++    struct fd_dev_info dev_info_nosalu{};
++    struct ir3_compiler *ir3_nosalu = nullptr;
++    struct ir3_compiler *ir3_nosalu_safe = nullptr;
+ #endif
+ };
+ 
+@@ -309,6 +313,26 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
+             return NM_AIR_ERR_IR3_COMPILE_FAILED;
+         }
+     }
++    // W4 G23 (UniXNU/NativeMetal PR #74 cd6ba94c, BSD-2-Clause-Patent, method only): a single-thread
++    // (1x1x1) compute workgroup has no sibling lanes to share scalar-ALU registers with; with
++    // has_scalar_alu=true ir3 can place loop accumulators in the small shared (scalar) register file,
++    // which has no cat3 mad and costs mov/xor swaps. The A840 inherits has_scalar_alu=True (a7xx_base at
++    // our pin), so 1x1x1 compute shaders get a compiler built from our own fd_dev_info with only that
++    // property cleared. Off: NATIVE_METAL_DISABLE_AIR_WAVE=1 (nm-air-wave=0); then nothing is created.
++    const char *wave_off = std::getenv("NATIVE_METAL_DISABLE_AIR_WAVE");
++    if (!(wave_off && wave_off[0] == '1') && ctx->dev_info.props.has_scalar_alu) {
++        ctx->dev_info_nosalu = ctx->dev_info;
++        ctx->dev_info_nosalu.props.has_scalar_alu = false;
++        ctx->ir3_nosalu = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_nosalu, &opts);
++        ctx->ir3_nosalu_safe = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_nosalu, &opts);
++        if (!ctx->ir3_nosalu || !ctx->ir3_nosalu_safe) {
++            // Optional: without it 1x1x1 compute uses the normal compiler.
++            if (ctx->ir3_nosalu_safe) ir3_compiler_destroy(ctx->ir3_nosalu_safe);
++            if (ctx->ir3_nosalu) ir3_compiler_destroy(ctx->ir3_nosalu);
++            ctx->ir3_nosalu = nullptr;
++            ctx->ir3_nosalu_safe = nullptr;
++        }
++    }
+     if (ctx->ir3->gen >= 7) {
+         // Adreno 750 (0x43051401) selective hardware hazard workaround:
+         // Mesa's native Gen7 delay_slots (non_alu=5, cat3_src2_read=1) only corrupts
+@@ -322,6 +346,10 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
+             ctx->ir3_gfx_safe->delay_slots.non_alu = 6;
+             ctx->ir3_gfx_safe->delay_slots.cat3_src2_read = 0;
+         }
++        if (ctx->ir3_nosalu_safe) {
++            ctx->ir3_nosalu_safe->delay_slots.non_alu = 6;
++            ctx->ir3_nosalu_safe->delay_slots.cat3_src2_read = 0;
++        }
+         const char *force_safe = std::getenv("NM_AIR_FORCE_SAFE_DELAY");
+         if (force_safe && force_safe[0] != '\0' && force_safe[0] != '0') {
+             ctx->ir3->delay_slots.non_alu = 6;
+@@ -330,6 +358,10 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
+                 ctx->ir3_gfx->delay_slots.non_alu = 6;
+                 ctx->ir3_gfx->delay_slots.cat3_src2_read = 0;
+             }
++            if (ctx->ir3_nosalu) {
++                ctx->ir3_nosalu->delay_slots.non_alu = 6;
++                ctx->ir3_nosalu->delay_slots.cat3_src2_read = 0;
++            }
+         }
+         // Mesa ir3 emit_predicated_branch() hardcodes REG_P0_X across predt/predf pairs, which
+         // fails ir3_ra_validate ("more than one reaching definition" on loop-invariant predicates,
+@@ -339,6 +371,8 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
+         ctx->ir3_safe->has_predication = false;
+         if (ctx->ir3_gfx) ctx->ir3_gfx->has_predication = false;
+         if (ctx->ir3_gfx_safe) ctx->ir3_gfx_safe->has_predication = false;
++        if (ctx->ir3_nosalu) ctx->ir3_nosalu->has_predication = false;
++        if (ctx->ir3_nosalu_safe) ctx->ir3_nosalu_safe->has_predication = false;
+     }
+     glsl_type_singleton_init_or_ref();
+ #endif
+@@ -351,6 +385,8 @@ void nm_air_compiler_destroy(NmAirCompiler *compiler) {
+     if (!compiler) return;
+ #ifdef NM_AIR_HAS_MESA
+     glsl_type_singleton_decref();
++    if (compiler->ir3_nosalu_safe) ir3_compiler_destroy(compiler->ir3_nosalu_safe);
++    if (compiler->ir3_nosalu) ir3_compiler_destroy(compiler->ir3_nosalu);
+     if (compiler->ir3_gfx_safe) ir3_compiler_destroy(compiler->ir3_gfx_safe);
+     if (compiler->ir3_gfx) ir3_compiler_destroy(compiler->ir3_gfx);
+     if (compiler->ir3_safe) ir3_compiler_destroy(compiler->ir3_safe);
+@@ -2284,8 +2320,26 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+     const bool use_gfx_preamble =
+         compiler->ir3_gfx != nullptr &&
+         (entry->stage == nm::air::AirStage::Vertex || entry->stage == nm::air::AirStage::Fragment);
+-    void *ir3_handle = use_gfx_preamble ? compiler->ir3_gfx : compiler->ir3;
+-    void *ir3_safe_handle = use_gfx_preamble ? compiler->ir3_gfx_safe : compiler->ir3_safe;
++    // W4 G23: a compute entry whose workgroup size is fixed (local-size override or
++    // reqd_workgroup_size) at 1x1x1 compiles with the has_scalar_alu=false pair.
++    bool use_cs_nosalu = false;
++    if (entry->stage == nm::air::AirStage::Compute && compiler->ir3_nosalu != nullptr) {
++        const bool has_override =
++            lopts.local_size_override[0] || lopts.local_size_override[1] || lopts.local_size_override[2];
++        const bool has_reqd =
++            entry->reqd_workgroup_size[0] || entry->reqd_workgroup_size[1] || entry->reqd_workgroup_size[2];
++        if (has_override || has_reqd) {
++            uint32_t ls[3];
++            for (int i = 0; i < 3; ++i) {
++                uint32_t s = has_override ? lopts.local_size_override[i] : entry->reqd_workgroup_size[i];
++                ls[i] = s ? s : 1u;
++            }
++            use_cs_nosalu = (ls[0] * ls[1] * ls[2] == 1u);
++        }
++    }
++    void *ir3_handle = use_gfx_preamble ? compiler->ir3_gfx : (use_cs_nosalu ? compiler->ir3_nosalu : compiler->ir3);
++    void *ir3_safe_handle =
++        use_gfx_preamble ? compiler->ir3_gfx_safe : (use_cs_nosalu ? compiler->ir3_nosalu_safe : compiler->ir3_safe);
+ #else
+     void *ir3_handle = nullptr;
+     void *ir3_safe_handle = nullptr;
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index 5e10b11fbffa..897b6cea5cc5 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -760,6 +760,15 @@ bool air_licm_enabled() {
+     return on;
+ }
+ 
++// W4 G23: register-pressure / occupancy tuning. Off: NATIVE_METAL_DISABLE_AIR_WAVE=1 (nm-air-wave=0).
++bool air_wave_enabled() {
++    static const bool on = []() {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_AIR_WAVE");
++        return !(e && e[0] == '1');
++    }();
++    return on;
++}
++
+ bool nm_cf_list_has_loop(struct exec_list *list) {
+     foreach_list_typed (nir_cf_node, node, node, list) {
+         if (node->type == nir_cf_node_loop) return true;
+@@ -1204,14 +1213,15 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     auto nm_waves = [](const struct ir3_shader_variant *x) -> unsigned {
+         return x->info.max_waves > 0 ? static_cast<unsigned>(x->info.max_waves) : 0u;
+     };
+-    auto adopt_candidate = [&](nir_shader *cand_nir, const char *label, unsigned min_wave_gain) -> bool {
++    auto adopt_candidate = [&](nir_shader *cand_nir, const char *label, unsigned min_wave_gain,
++                               uint32_t max_dwords = UINT32_MAX) -> bool {
+         nir_shader *cand_safe = (safe_delay_nir != nullptr) ? nir_shader_clone(nullptr, cand_nir) : nullptr;
+         struct ir3_shader *s_c = ir3_shader_from_nir(compiler, cand_nir, &final_sh_opts);
+         struct ir3_shader_variant *v_c =
+             s_c ? ir3_shader_get_variant(s_c, &key, false, opts.capture_disasm, nullptr, nullptr) : nullptr;
+         const bool better =
+             s_c && v_c && v_c->bin && v_c->info.size > 0 && v_c->info.sizedwords > 0 &&
+-            v_c->info.double_threadsize == v->info.double_threadsize &&
++            v_c->info.double_threadsize == v->info.double_threadsize && v_c->info.sizedwords <= max_dwords &&
+             ((v_c->pvtmem_size < v->pvtmem_size) ||
+              (v_c->pvtmem_size == 0u && v->pvtmem_size == 0u &&
+               nm_waves(v_c) >= nm_waves(v) + min_wave_gain));
+@@ -1247,6 +1257,31 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+         if (needs_licm_fb()) adopt_candidate(licm_variant(NmLicmMode::None), "LICM-FALLBACK(no-licm)", wave_step);
+     }
+ 
++    // W4 G23: W64 compute occupancy retry (upstream W8-OCC-RETRY "w64 cs boost" method). A spill-free
++    // single-threadsize compute shader below half of the SP's wave slots, whose register footprint is
++    // within 2x of the footprint that would reach that target, is recompiled with the lighter LICM
++    // modes (EFU-chain-only, dominating-only, none). A candidate is kept when it adds at least one wave
++    // step with no private memory and at most +10% (+32 dwords) instructions. Every bound comes from
++    // the compiler's fd_dev_info / reg_size_vec4 at runtime; on the A840 (a8xx_gen2 at our pin:
++    // reg_size_vec4 128, wave_granularity 2, max_waves 32) that is target 16 waves, footprint 16 regs,
++    // eligible footprints 17..32. Upstream's A750 numbers (max_reg 12..23, W128 6 -> 8 waves) are not used.
++    if (pre_licm_nir && air_wave_enabled() && entry.stage == AirStage::Compute && v->pvtmem_size == 0u &&
++        !v->info.double_threadsize && v->info.max_reg >= 0) {
++        const unsigned target = compiler->info->max_waves / 2u;
++        const unsigned pairs_at_target = target / wave_step;
++        const unsigned regs_at_target = pairs_at_target ? compiler->reg_size_vec4 / pairs_at_target : 0u;
++        const unsigned cur_regs = static_cast<unsigned>(v->info.max_reg + 1);
++        if (regs_at_target && nm_waves(v) < target && cur_regs > regs_at_target &&
++            cur_regs <= 2u * regs_at_target) {
++            const uint32_t max_dwords = v->info.sizedwords + v->info.sizedwords / 10u + 32u;
++            const NmLicmMode modes[3] = {NmLicmMode::EfuSpec, NmLicmMode::DomOnly, NmLicmMode::None};
++            for (NmLicmMode m : modes) {
++                if (nm_waves(v) >= target) break;
++                adopt_candidate(licm_variant(m), "W64-OCC-RETRY", wave_step, max_dwords);
++            }
++        }
++    }
++
+     if (safe_delay_nir) {
+         if ((v->info.max_half_reg >= 0 || nir_uses_fp16) &&
+             ir3_bin_uses_relgpr_a0(v->bin, v->info.sizedwords)) {
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 6ce23bca75bc..eb5ee5cdd122 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3546,6 +3546,12 @@ __attribute__((constructor)) static void nm_v2_air_licm_bridge(void) {
+     if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_AIR_LICM", "nm-air-licm=0"))
+         setenv("NATIVE_METAL_DISABLE_AIR_LICM", "1", 0);
+ }
++// W4 G23 AIR occupancy retry + 1x1x1 compute compiler (UniXNU/NativeMetal PR #74 cd6ba94c,
++// BSD-2-Clause-Patent): nm-air-wave=0 -> NATIVE_METAL_DISABLE_AIR_WAVE=1 at dylib load.
++__attribute__((constructor)) static void nm_v2_air_wave_bridge(void) {
++    if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_AIR_WAVE", "nm-air-wave=0"))
++        setenv("NATIVE_METAL_DISABLE_AIR_WAVE", "1", 0);
++}
+ // FPSPROG-2 (12 Dec 2026): device spellings for the two emitter switches of this lane, same bridge
+ // shape as above (the gesture lines fit the short boot words, not the exec_env spellings):
+ // nm-compositor-vsc=0 -> NM_A840_COMPOSITOR_VSC=0 (compositor VSC exception off, DESKFPS#2;
+@@ -8510,8 +8516,9 @@ nmv2_ios_root_unlocked:
+                                    nm_v2_ubo_stage_on() ? 1u : 0u,
+                                    nmxOn("NATIVE_METAL_DISABLE_CCU_GUARD"));
+                             // W4 (patches 0157-): the state of each W4 word as this process sees it (log only).
+-                            os_log(nm_v2_os_log(), "nmv2-w4 licm=%u",
+-                                   nmxOn("NATIVE_METAL_DISABLE_AIR_LICM"));
++                            os_log(nm_v2_os_log(), "nmv2-w4 licm=%u wave=%u",
++                                   nmxOn("NATIVE_METAL_DISABLE_AIR_LICM"),
++                                   nmxOn("NATIVE_METAL_DISABLE_AIR_WAVE"));
+                         }
+                     }
+                 }
+-- 
+2.43.0
+

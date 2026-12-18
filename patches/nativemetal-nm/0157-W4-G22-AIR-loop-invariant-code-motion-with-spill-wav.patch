@@ -1,0 +1,349 @@
+From e9f1bed01ecd67245d359e3bee1c885d570a116e Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 22:30:26 +0200
+Subject: [PATCH 157/160] W4 G22: AIR loop-invariant code motion with
+ spill/wave fallback (nm-air-licm=0 off)
+
+After ir3_finalize_nir (fdiv already split into fmul + frcp) and before
+ir3_shader_from_nir, Mesa's nir_opt_licm runs with a filter that moves only
+pure ALU instructions. Loads, texture fetches and other intrinsics never
+leave a loop. An instruction whose block does not dominate the loop exit is
+hoisted (speculated) only when it is a scalar ALU op that cannot trap or
+change its result on extra iterations (no integer divide/modulo, no vector
+builds). A copy of the shader before LICM is kept; if the hoisted variant
+spills to private memory or is left with two register-file steps of waves
+or fewer, it is recompiled with EFU-chain-only speculation, then
+dominating-only hoisting, then no LICM, and a candidate is kept only when it
+is strictly better (less private memory, or no private memory and at least
+one more wave step).
+
+Source/Credit: UniXNU/NativeMetal PR #74 cd6ba94c (ir3_pipeline.cpp
+NmLicmMode, LICM filters and the v302/v307 fallback; BSD-2-Clause-Patent),
+method only; Mesa nir_opt_licm (MIT), used as shipped at our pin.
+
+Adaptation for the A840 / Mesa 1b7dfc3d:
+- NIR names checked at our pin 1b7dfc3d: nir_opt_licm(shader, filter_cb)
+  with filter(instr, loop, instr_block_dominates_exit), nir_def_instr,
+  nir_src_use_instr, nir_loop_predecessor_block, nir_loop_last_block.
+- Upstream's fallback trigger includes a W128 -> W64 drop for fragment
+  shaders on the A750. The A840 has no double threadsize at our pin
+  (a8xx_base supports_double_threadsize=False), so that trigger is dropped.
+- The low-wave bound and the "one more wave" step are read at runtime from
+  the compiler's fd_dev_info (A840: wave_granularity 2, so <= 4 waves and
+  +2 waves), not fixed numbers from another GPU.
+- Our pipeline has none of upstream's later NIR passes (global base-offset
+  lowering, uniform-if hoisting); the fallback replays only what follows
+  this point in ours (mark_nonuniform_bindless_accesses).
+- Not taken: upstream's algebraic folds and toggle-phi loop
+  canonicalisation (pattern rewrites tuned to specific titles' shaders);
+  they need a corpus census on our GPU first.
+
+Built in (1). Off: boot word nm-air-licm=0 (bridged at dylib load) or
+NATIVE_METAL_DISABLE_AIR_LICM=1. Startup log: nmv2-w4 licm=%u.
+The shader-cache key moves with the build tag (scripts/nm-build-tag.py).
+---
+ cpp/air-to-nir/src/air_cache.cpp              |   5 +
+ cpp/air-to-nir/src/ir3_pipeline.cpp           | 229 ++++++++++++++++++
+ .../NativeAdrenoMetalV2.mm                    |   9 +
+ 3 files changed, 243 insertions(+)
+
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index 0c2393d6a98a..a0c9a04ea8b6 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -574,6 +574,11 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
+     if (chip_id == NM_AIR_CHIP_ADRENO_840 && nm_air_a840_imm_preamble_enabled()) {
+         put_lstr(buf, "iceland-imm-preamble");
+     }
++    // W4 G22: a shader compiled with LICM off (nm-air-licm=0) never shares an entry with the default kind.
++    {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_AIR_LICM");
++        if (e && e[0] == '1') put_lstr(buf, "w4-air-licm-off");
++    }
+     put_u32(buf, req->flags & kSemanticCompileFlagsMask);
+     for (int i = 0; i < 3; ++i) put_u32(buf, req->local_size_override[i]);
+     put_u8(buf, is_standalone_stitch ? 1u : 0u);
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index 2a8b0469089a..5e10b11fbffa 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -746,6 +746,164 @@ bool ir3_bin_uses_relgpr_a0(const uint32_t *bin, uint32_t sizedwords) {
+     return false;
+ }
+ 
++// W4 G22 (UniXNU/NativeMetal PR #74 cd6ba94c, BSD-2-Clause-Patent, method only): loop-invariant
++// code motion with Mesa's nir_opt_licm (MIT) restricted to pure ALU instructions. Loads, texture
++// fetches and intrinsics are never moved across a loop header. An instruction whose block does not
++// dominate the loop exit is only hoisted (speculated) when it is a scalar ALU op that cannot trap
++// or change result when executed on extra iterations (no integer divide/modulo, no vector builds).
++// Off: NATIVE_METAL_DISABLE_AIR_LICM=1 (boot word nm-air-licm=0).
++bool air_licm_enabled() {
++    static const bool on = []() {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_AIR_LICM");
++        return !(e && e[0] == '1');
++    }();
++    return on;
++}
++
++bool nm_cf_list_has_loop(struct exec_list *list) {
++    foreach_list_typed (nir_cf_node, node, node, list) {
++        if (node->type == nir_cf_node_loop) return true;
++        if (node->type == nir_cf_node_if) {
++            nir_if *nif = nir_cf_node_as_if(node);
++            if (nm_cf_list_has_loop(&nif->then_list) || nm_cf_list_has_loop(&nif->else_list)) return true;
++        }
++    }
++    return false;
++}
++
++bool nm_shader_has_loop(nir_shader *nir) {
++    nir_foreach_function_impl (impl, nir) {
++        if (nm_cf_list_has_loop(&impl->body)) return true;
++    }
++    return false;
++}
++
++enum class NmLicmMode : uint8_t {
++    None = 0,
++    DomOnly = 1,  // hoist only instructions whose block dominates the loop exit
++    EfuSpec = 2,  // + speculate scalar ALU chains that feed an invariant EFU op (rcp/rsq/sqrt/log2/exp2/...)
++    FullSpec = 3, // + speculate any safe scalar ALU op
++};
++
++bool nm_licm_safe_spec_scalar_alu(const nir_alu_instr *alu) {
++    if (!alu || alu->def.num_components != 1u) return false;
++    switch (alu->op) {
++        case nir_op_idiv:
++        case nir_op_udiv:
++        case nir_op_imod:
++        case nir_op_umod:
++        case nir_op_irem:
++        case nir_op_vec2:
++        case nir_op_vec3:
++        case nir_op_vec4:
++        case nir_op_vec5:
++        case nir_op_vec8:
++        case nir_op_vec16:
++            return false;
++        default:
++            return true;
++    }
++}
++
++bool nm_licm_efu_op(nir_op op) {
++    switch (op) {
++        case nir_op_frcp:
++        case nir_op_frsq:
++        case nir_op_fsqrt:
++        case nir_op_flog2:
++        case nir_op_fexp2:
++        case nir_op_fpow:
++        case nir_op_fdiv:
++        case nir_op_fsin:
++        case nir_op_fcos:
++            return true;
++        default:
++            return false;
++    }
++}
++
++bool nm_licm_def_is_loop_inv_tree(nir_def *def, uint32_t pred_idx, uint32_t depth) {
++    if (!def) return false;
++    nir_instr *ins = nir_def_instr(def);
++    if (!ins || !ins->block) return false;
++    if (ins->block->index <= pred_idx) return true;
++    if (ins->type == nir_instr_type_load_const || ins->type == nir_instr_type_undef) return true;
++    if (depth >= 6u || ins->type != nir_instr_type_alu) return false;
++    nir_alu_instr *alu = nir_instr_as_alu(ins);
++    if (!nm_licm_safe_spec_scalar_alu(alu)) return false;
++    const unsigned n = nir_op_infos[alu->op].num_inputs;
++    for (unsigned i = 0u; i < n; ++i) {
++        if (!nm_licm_def_is_loop_inv_tree(alu->src[i].src.ssa, pred_idx, depth + 1u)) return false;
++    }
++    return true;
++}
++
++bool nm_licm_feeds_inv_efu(nir_def *def, uint32_t pred_idx, uint32_t last_idx, uint32_t depth) {
++    if (!def) return false;
++    nir_instr *ins = nir_def_instr(def);
++    if (ins && ins->type == nir_instr_type_alu && nm_licm_efu_op(nir_instr_as_alu(ins)->op)) return true;
++    if (depth >= 6u) return false;
++    nir_foreach_use (use_src, def) {
++        nir_instr *u_ins = nir_src_use_instr(use_src);
++        if (!u_ins || !u_ins->block) continue;
++        if (u_ins->block->index <= pred_idx || u_ins->block->index > last_idx) continue;
++        if (u_ins->type != nir_instr_type_alu) continue;
++        nir_alu_instr *u_alu = nir_instr_as_alu(u_ins);
++        if (!nm_licm_safe_spec_scalar_alu(u_alu)) continue;
++        const unsigned n = nir_op_infos[u_alu->op].num_inputs;
++        bool all_inv = true;
++        for (unsigned i = 0u; i < n; ++i) {
++            if (!nm_licm_def_is_loop_inv_tree(u_alu->src[i].src.ssa, pred_idx, 0u)) {
++                all_inv = false;
++                break;
++            }
++        }
++        if (!all_inv) continue;
++        if (nm_licm_efu_op(u_alu->op) || nm_licm_feeds_inv_efu(&u_alu->def, pred_idx, last_idx, depth + 1u)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++bool nm_licm_filter_common(nir_instr *instr, nir_loop *loop, bool dominates_exit, NmLicmMode mode) {
++    if (instr->type != nir_instr_type_alu) return false;
++    if (dominates_exit) return mode != NmLicmMode::None;
++    if (mode == NmLicmMode::DomOnly || mode == NmLicmMode::None) return false;
++    nir_alu_instr *alu = nir_instr_as_alu(instr);
++    if (!nm_licm_safe_spec_scalar_alu(alu)) return false;
++    if (mode == NmLicmMode::EfuSpec) {
++        nir_block *pred_blk = nir_loop_predecessor_block(loop);
++        nir_block *last_blk = nir_loop_last_block(loop);
++        if (!pred_blk || !last_blk) return false;
++        return nm_licm_feeds_inv_efu(&alu->def, pred_blk->index, last_blk->index, 0u);
++    }
++    return true;
++}
++
++bool nm_licm_filter_full(nir_instr *instr, nir_loop *loop, bool dominates_exit) {
++    return nm_licm_filter_common(instr, loop, dominates_exit, NmLicmMode::FullSpec);
++}
++bool nm_licm_filter_efu(nir_instr *instr, nir_loop *loop, bool dominates_exit) {
++    return nm_licm_filter_common(instr, loop, dominates_exit, NmLicmMode::EfuSpec);
++}
++bool nm_licm_filter_dom(nir_instr *instr, nir_loop *loop, bool dominates_exit) {
++    return nm_licm_filter_common(instr, loop, dominates_exit, NmLicmMode::DomOnly);
++}
++
++bool run_nm_licm(nir_shader *nir, NmLicmMode mode) {
++    if (!nir || mode == NmLicmMode::None || !nm_shader_has_loop(nir)) return false;
++    nir_opt_licm_filter_cb cb = nm_licm_filter_dom;
++    if (mode == NmLicmMode::FullSpec) cb = nm_licm_filter_full;
++    else if (mode == NmLicmMode::EfuSpec) cb = nm_licm_filter_efu;
++    const bool progress = nir_opt_licm(nir, cb);
++    if (progress) {
++        nir_opt_cse(nir);
++        nir_opt_dce(nir);
++    }
++    return progress;
++}
++
+ } // namespace
+ #endif
+ 
+@@ -806,6 +964,24 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     ir3_finalize_nir(compiler, &ir3_nir_opts, nir);
+     mark_nonuniform_bindless_accesses(nir);
+ 
++    // W4 G22: LICM after ir3_finalize_nir (fdiv is already split into fmul + frcp, so an invariant
++    // frcp leaves the loop) and before ir3_shader_from_nir (ir3's preamble pass then sees the hoisted
++    // uniform values). pre_licm_nir keeps the un-hoisted shader for the spill/occupancy fallback below.
++    nir_shader *pre_licm_nir = nullptr;
++    struct PreLicmGuard {
++        nir_shader *&p;
++        ~PreLicmGuard() {
++            if (p) ralloc_free(p);
++        }
++    } pre_licm_guard{pre_licm_nir};
++    if (air_licm_enabled() && nm_shader_has_loop(nir)) {
++        pre_licm_nir = nir_shader_clone(nullptr, nir);
++        if (!run_nm_licm(nir, NmLicmMode::FullSpec)) {
++            ralloc_free(pre_licm_nir);
++            pre_licm_nir = nullptr;
++        }
++    }
++
+     // Hard compile-time safety invariant (v9): ensure no 8-bit or align-1 SSBO intrinsic reaches
+     // ir3_shader_from_nir / ir3_mem_access_size_align (which would emit ldib/stib.b.typed.1d.u16
+     // expecting a dedicated FMT6_8_UINT descriptor that NativeMetal does not pack).
+@@ -1018,6 +1194,59 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+         }
+     }
+ 
++    // W4 G22: zero-spill / wave-budget fallback for LICM (upstream v302/v307 method). If the hoisted
++    // shader spills to private memory or is left at two register-file steps of waves or fewer, try
++    // EFU-chain-only speculation, then dominating-only hoisting, then no LICM, and keep a candidate
++    // only when it is strictly better: less private memory, or equal (zero) private memory and at
++    // least one more wave step. A840: "one wave step" is wave_granularity (2) and the low-wave bound
++    // is 2 * wave_granularity, both read from the ir3 compiler's fd_dev_info at runtime.
++    const unsigned wave_step = compiler->info->wave_granularity ? compiler->info->wave_granularity : 1u;
++    auto nm_waves = [](const struct ir3_shader_variant *x) -> unsigned {
++        return x->info.max_waves > 0 ? static_cast<unsigned>(x->info.max_waves) : 0u;
++    };
++    auto adopt_candidate = [&](nir_shader *cand_nir, const char *label, unsigned min_wave_gain) -> bool {
++        nir_shader *cand_safe = (safe_delay_nir != nullptr) ? nir_shader_clone(nullptr, cand_nir) : nullptr;
++        struct ir3_shader *s_c = ir3_shader_from_nir(compiler, cand_nir, &final_sh_opts);
++        struct ir3_shader_variant *v_c =
++            s_c ? ir3_shader_get_variant(s_c, &key, false, opts.capture_disasm, nullptr, nullptr) : nullptr;
++        const bool better =
++            s_c && v_c && v_c->bin && v_c->info.size > 0 && v_c->info.sizedwords > 0 &&
++            v_c->info.double_threadsize == v->info.double_threadsize &&
++            ((v_c->pvtmem_size < v->pvtmem_size) ||
++             (v_c->pvtmem_size == 0u && v->pvtmem_size == 0u &&
++              nm_waves(v_c) >= nm_waves(v) + min_wave_gain));
++        if (better) {
++            if (s_log_fs_spill) {
++                std::fprintf(stderr, "[NM-AIR] %s fn=%s pvt=%u->%u regs=%d->%d waves=%u->%u\n", label,
++                             entry.func_name.c_str(), v->pvtmem_size, v_c->pvtmem_size, v->info.max_reg + 1,
++                             v_c->info.max_reg + 1, v->info.max_waves, v_c->info.max_waves);
++            }
++            ir3_shader_destroy(shader);
++            shader = s_c;
++            v = v_c;
++            if (safe_delay_nir) ralloc_free(safe_delay_nir);
++            safe_delay_nir = cand_safe;
++            return true;
++        }
++        if (s_c) ir3_shader_destroy(s_c);
++        if (cand_safe) ralloc_free(cand_safe);
++        return false;
++    };
++    auto licm_variant = [&](NmLicmMode mode) -> nir_shader * {
++        nir_shader *c = nir_shader_clone(nullptr, pre_licm_nir);
++        if (mode != NmLicmMode::None) run_nm_licm(c, mode);
++        mark_nonuniform_bindless_accesses(c);
++        return c;
++    };
++    if (pre_licm_nir) {
++        auto needs_licm_fb = [&]() -> bool {
++            return v->pvtmem_size > 0u || nm_waves(v) <= 2u * wave_step;
++        };
++        if (needs_licm_fb()) adopt_candidate(licm_variant(NmLicmMode::EfuSpec), "LICM-FALLBACK(efu-spec)", wave_step);
++        if (needs_licm_fb()) adopt_candidate(licm_variant(NmLicmMode::DomOnly), "LICM-FALLBACK(dom-only)", wave_step);
++        if (needs_licm_fb()) adopt_candidate(licm_variant(NmLicmMode::None), "LICM-FALLBACK(no-licm)", wave_step);
++    }
++
+     if (safe_delay_nir) {
+         if ((v->info.max_half_reg >= 0 || nir_uses_fp16) &&
+             ir3_bin_uses_relgpr_a0(v->bin, v->info.sizedwords)) {
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 156ab5ab3562..6ce23bca75bc 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3540,6 +3540,12 @@ __attribute__((constructor)) static void nm_v2_ccu_guard_bridge(void) {
+     if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_CCU_GUARD", "nm-ccu-guard=0"))
+         setenv("NATIVE_METAL_DISABLE_CCU_GUARD", "1", 0);
+ }
++// W4 G22 AIR loop-invariant code motion (UniXNU/NativeMetal PR #74 cd6ba94c, BSD-2-Clause-Patent):
++// nm-air-licm=0 -> NATIVE_METAL_DISABLE_AIR_LICM=1 at dylib load (read by the AIR compiler).
++__attribute__((constructor)) static void nm_v2_air_licm_bridge(void) {
++    if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_AIR_LICM", "nm-air-licm=0"))
++        setenv("NATIVE_METAL_DISABLE_AIR_LICM", "1", 0);
++}
+ // FPSPROG-2 (12 Dec 2026): device spellings for the two emitter switches of this lane, same bridge
+ // shape as above (the gesture lines fit the short boot words, not the exec_env spellings):
+ // nm-compositor-vsc=0 -> NM_A840_COMPOSITOR_VSC=0 (compositor VSC exception off, DESKFPS#2;
+@@ -8503,6 +8509,9 @@ nmv2_ios_root_unlocked:
+                                    nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_HEAP_SMALL_TILE", "nm-heap-small-tile=0") ? 1u : 0u,
+                                    nm_v2_ubo_stage_on() ? 1u : 0u,
+                                    nmxOn("NATIVE_METAL_DISABLE_CCU_GUARD"));
++                            // W4 (patches 0157-): the state of each W4 word as this process sees it (log only).
++                            os_log(nm_v2_os_log(), "nmv2-w4 licm=%u",
++                                   nmxOn("NATIVE_METAL_DISABLE_AIR_LICM"));
+                         }
+                     }
+                 }
+-- 
+2.43.0
+

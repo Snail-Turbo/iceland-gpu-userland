@@ -1,0 +1,277 @@
+From 4216f7d459eadefe6c8f5a09c9c36262aa239971 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 22:39:54 +0200
+Subject: [PATCH 160/160] W4 G17: WindowServer commit offload to the rt-submit
+ executor (nm-ws-offload=1 on, default off)
+
+Inside CAWindowServerDisplay -beginExternalUpdate:usingSoftwareRenderer:
+.. -finishExternalUpdate:withFlags:debugInfo:, a WindowServer main-thread
+command buffer is committed through the queue's real-time submit executor
+(preferInline:NO) instead of inline, so batch prepare, PM4 emit and the
+kernel submit run beside the main thread while it encodes the next pass.
+The finish hook waits until every registered WindowServer queue has
+nothing ready or running on its submit path before CoreAnimation finishes
+the update, so the frame's work is submitted when the update ends.
+Excluded: capture writes, CBs that present, CBs with event waits, any
+commit off the main thread, and an update older than 150 ms.
+
+Source/Credit: UniXNU/NativeMetal PR #75 3706d81e (gNmWsInExternalUpdate,
+finishExternalUpdate drain, _waitForPendingSubmissions, WS queue registry;
+BSD-2-Clause-Patent), method only.
+
+Adaptation for the A840 / Oryon / 26C5035r:
+- Second core: no "PRI 79R on core X". User space does not pin; our kernel
+  (icesched_ws, built in) wakes WindowServer real-time threads on an idle
+  prime core of Oryon cluster 1 (cpu6/cpu7), and icesched_wsbind keeps the
+  WindowServer main thread on cpu6, so the rt-submit thread runs on the
+  other prime core (cpu7) beside it.
+- Hook selector NOT verified in our 26C5035r QuartzCore: the system cryptex
+  in the 26C5035r IPSW is AEA-encrypted, and the decrypted cryptex image we
+  hold stores the dyld shared cache with an APFS compression method that
+  neither 7-Zip 23.01 nor 26.06 decodes (no apfs-fuse on the PC). So the
+  item is default off, and at runtime the hook installs only when both
+  selectors exist with the expected shape (4 and 5 arguments, BOOL return,
+  scalar arguments); otherwise it logs "nmv2-ws-offload skipped" and
+  nothing changes. The check must be logged from a tablet boot with
+  nm-ws-offload=1 before the default can move to on.
+- The finish drain is bounded (100 ms per update, first overrun logged)
+  instead of an unbounded wait, so a stuck submit can never hang
+  WindowServer.
+- Offload is limited to commits inside the external update, where the
+  finish drain covers IOSurface writes; upstream's outside-update offload
+  needs per-CB external-IOSurface tracking that ours does not have.
+- Our CA pacing hooks (S18 F177, ca-free-wakeup=1) also wrap
+  beginExternalUpdate:usingSoftwareRenderer:; each hook keeps the IMP it
+  found, so both chain in either install order.
+
+Default off (0). On: boot word nm-ws-offload=1 (bridged at dylib load) or
+NATIVE_METAL_WS_OFFLOAD=1; WindowServer only. Startup log:
+nmv2-w4 ... ws_offload=%u.
+---
+ .../NativeAdrenoMetalV2.mm                    | 159 +++++++++++++++++-
+ 1 file changed, 156 insertions(+), 3 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 685bdc135c12..a98a31101a22 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -461,6 +461,7 @@ static bool nm_v2_nmx_switch_on(const char *env, const char *offWord);  // defin
+ static bool nm_v2_event_fix_on(void);  // W12 G02, defined before @implementation NMV2Event
+ static bool nm_v2_cb_scratch_on(void);  // W12 G19, defined after kNMV2MaxViewports
+ static bool nm_v2_ubo_stage_on(void);  // W3 G13, defined before nm_v2_pack_ubo_or_stage
++static bool nm_v2_ws_offload_on(void);  // W4 G17, defined before @implementation NMV2CommandBuffer
+ 
+ // iceland S12-010 (lane G-HM), method from yzddmr6 6979a232 (SharedShaderCache.h, MIT): inside a Seatbelt-sandboxed
+ // process ask sandbox_check (SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, so a "no" is silent and writes no sandbox
+@@ -3558,6 +3559,13 @@ __attribute__((constructor)) static void nm_v2_cs_tpg_bridge(void) {
+     if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_CS_TPG", "nm-cs-tpg=0"))
+         setenv("NATIVE_METAL_DISABLE_CS_TPG", "1", 0);
+ }
++// W4 G17 WindowServer commit offload to the rt-submit executor (UniXNU/NativeMetal PR #75 3706d81e,
++// BSD-2-Clause-Patent). Default off (hook selector not verified in 26C5035r): on with the boot word
++// nm-ws-offload=1 -> NATIVE_METAL_WS_OFFLOAD=1 at dylib load, or that env var for one process.
++__attribute__((constructor)) static void nm_v2_ws_offload_bridge(void) {
++    if (getenv("NATIVE_METAL_WS_OFFLOAD") == nullptr && nm_v2_boot_word_present("nm-ws-offload=1"))
++        setenv("NATIVE_METAL_WS_OFFLOAD", "1", 0);
++}
+ // FPSPROG-2 (12 Dec 2026): device spellings for the two emitter switches of this lane, same bridge
+ // shape as above (the gesture lines fit the short boot words, not the exec_env spellings):
+ // nm-compositor-vsc=0 -> NM_A840_COMPOSITOR_VSC=0 (compositor VSC exception off, DESKFPS#2;
+@@ -8522,10 +8530,11 @@ nmv2_ios_root_unlocked:
+                                    nm_v2_ubo_stage_on() ? 1u : 0u,
+                                    nmxOn("NATIVE_METAL_DISABLE_CCU_GUARD"));
+                             // W4 (patches 0157-): the state of each W4 word as this process sees it (log only).
+-                            os_log(nm_v2_os_log(), "nmv2-w4 licm=%u wave=%u cs_tpg=%u",
++                            os_log(nm_v2_os_log(), "nmv2-w4 licm=%u wave=%u cs_tpg=%u ws_offload=%u",
+                                    nmxOn("NATIVE_METAL_DISABLE_AIR_LICM"),
+                                    nmxOn("NATIVE_METAL_DISABLE_AIR_WAVE"),
+-                                   nmxOn("NATIVE_METAL_DISABLE_CS_TPG"));
++                                   nmxOn("NATIVE_METAL_DISABLE_CS_TPG"),
++                                   nm_v2_ws_offload_on() ? 1u : 0u);
+                         }
+                     }
+                 }
+@@ -11630,6 +11639,7 @@ struct NMV2ThreadPtrScope {
+ - (void)setSubmissionQueue:(dispatch_queue_t)queue;
+ - (dispatch_queue_t)commitQueue;
+ - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline;
++- (BOOL)_nmWsWaitForPendingSubmitsUntilNs:(uint64_t)deadlineNs;  // W4 G17
+ - (BOOL)_isOnSubmitQueue;
+ - (void)_takeOverReadyOnSubmitQueueUpTo:(NMV2CommandBuffer *)targetCb;
+ - (void)_drainSubmitWorker;
+@@ -21158,6 +21168,25 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
+     if (dispatch_get_specific(&kNMV2SubmitQueueKey) == (__bridge void *)self) return YES;
+     return (_rtSubmitExecutor && _rtSubmitExecutor->isCurrentThread()) ? YES : NO;
+ }
++// W4 G17: wait until nothing of this queue is ready or running on the submit path (bounded by deadlineNs on
++// CLOCK_UPTIME_RAW). NO when the deadline passed first; YES at once on the submit thread itself.
++- (BOOL)_nmWsWaitForPendingSubmitsUntilNs:(uint64_t)deadlineNs {
++    if ([self _isOnSubmitQueue]) return YES;
++    BOOL drained = YES;
++    [_queueCond lock];
++    while (_submitExecuting || _readyToSubmit.count > 0) {
++        const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        if (nowNs >= deadlineNs) {
++            drained = NO;
++            break;
++        }
++        _queueCondWaiters += 1u;
++        [_queueCond waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:(double)(deadlineNs - nowNs) * 1e-9]];
++        _queueCondWaiters -= 1u;
++    }
++    [_queueCond unlock];
++    return drained;
++}
+ // Caller holds `_queueCond`.
+ - (void)_scheduleSubmitDrainLocked {
+     _submitWorkerDispatched = YES;
+@@ -21730,6 +21759,119 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
+     }
+ }
+ 
++// W4 G17 WindowServer commit offload (UniXNU/NativeMetal PR #75 3706d81e, BSD-2-Clause-Patent, method only).
++// Inside CAWindowServerDisplay -beginExternalUpdate:usingSoftwareRenderer: .. -finishExternalUpdate:withFlags:
++// debugInfo:, a WindowServer main-thread command buffer is handed to the queue's real-time submit executor instead
++// of being prepared + submitted inline, so batch prepare, PM4 emit and the kernel submit run beside the main thread
++// while it encodes the next pass. The finish hook waits for every registered WindowServer queue's submit path to be
++// empty before CoreAnimation finishes the update, so the frame's work is submitted when the update ends.
++// Second core: no user-space pinning. The kernel's icesched_ws already wakes WindowServer real-time threads on an
++// idle prime core of our Oryon cluster 1 (cpu6/cpu7; the main thread is bound to cpu6 by icesched_wsbind), so the
++// rt-submit thread lands on the other prime core.
++// Default off: the hooked selector could not be checked in our 26C5035r QuartzCore, so the hook is installed only
++// with nm-ws-offload=1 (or NATIVE_METAL_WS_OFFLOAD=1) and only when the runtime finds both selectors with the
++// expected shape (argument counts, BOOL return, scalar arguments); otherwise it logs and nothing changes.
++static std::atomic<bool> gNmWsFinishHooked{false};
++static std::atomic<bool> gNmWsInExternalUpdate{false};
++static std::atomic<uint64_t> gNmWsExternalUpdateStartNs{0};
++static std::atomic<uint32_t> gNmWsDrainTimeouts{0};
++static os_unfair_lock gNmWsQueuesLock = OS_UNFAIR_LOCK_INIT;
++static NSHashTable<NMV2CommandQueue *> *gNmWsQueues = nil;
++static int gNmWsInstallState = 0;  // 0 = not tried / class not loaded yet, 1 = done (hooked or refused); gNmWsQueuesLock
++static constexpr uint64_t kNmWsUpdateWindowNs = 150000000ULL;  // a frame update older than this is not trusted
++static constexpr uint64_t kNmWsDrainBoundNs = 100000000ULL;    // longest finish-hook wait per update
++
++static bool nm_v2_ws_offload_on(void) {
++    static const bool on = []() -> bool {
++        if (!nm_v2_is_window_server_proc()) return false;
++        const char *e = getenv("NATIVE_METAL_WS_OFFLOAD");
++        return e && e[0] == '1';
++    }();
++    return on;
++}
++
++static void nm_v2_ws_drain_pending_submits(void) {
++    NSArray<NMV2CommandQueue *> *queues = nil;
++    os_unfair_lock_lock(&gNmWsQueuesLock);
++    if (gNmWsQueues.count > 0) queues = [gNmWsQueues allObjects];
++    os_unfair_lock_unlock(&gNmWsQueuesLock);
++    const uint64_t deadlineNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + kNmWsDrainBoundNs;
++    for (NMV2CommandQueue *q in queues) {
++        if (![q _nmWsWaitForPendingSubmitsUntilNs:deadlineNs]) {
++            if (gNmWsDrainTimeouts.fetch_add(1u, std::memory_order_relaxed) == 0u) {
++                os_log(nm_v2_os_log(), "nmv2-ws-offload finish drain hit its %llu ms bound (first time)",
++                       (unsigned long long)(kNmWsDrainBoundNs / 1000000ULL));
++            }
++            break;
++        }
++    }
++}
++
++static bool nm_v2_ws_arg_scalar(Method m, unsigned idx) {
++    char t[16] = {0};
++    method_getArgumentType(m, idx, t, sizeof(t));
++    return t[0] != '\0' && strchr("fd{([", t[0]) == nullptr;
++}
++
++// Caller holds gNmWsQueuesLock.
++static void nm_v2_ws_offload_install_locked(void) {
++    if (gNmWsInstallState != 0) return;
++    Class display = objc_getClass("CAWindowServerDisplay");
++    if (!display) return;  // QuartzCore not loaded yet: the next WindowServer queue retries
++    gNmWsInstallState = 1;
++    static SEL beginSel = sel_registerName("beginExternalUpdate:usingSoftwareRenderer:");
++    static SEL finishSel = sel_registerName("finishExternalUpdate:withFlags:debugInfo:");
++    Method begin = class_getInstanceMethod(display, beginSel);
++    Method finish = class_getInstanceMethod(display, finishSel);
++    char ret[16] = {0};
++    if (finish) method_getReturnType(finish, ret, sizeof(ret));
++    if (!begin || !finish || method_getNumberOfArguments(begin) != 4 || method_getNumberOfArguments(finish) != 5 ||
++        !(ret[0] == 'B' || ret[0] == 'c') || !nm_v2_ws_arg_scalar(finish, 2) || !nm_v2_ws_arg_scalar(finish, 3) ||
++        !nm_v2_ws_arg_scalar(finish, 4)) {
++        os_log(nm_v2_os_log(), "nmv2-ws-offload skipped: CAWindowServerDisplay finishExternalUpdate:withFlags:debugInfo: "
++                               "absent or its ABI differs (begin=%d finish=%d ret=%s)",
++               begin ? 1 : 0, finish ? 1 : 0, ret);
++        return;
++    }
++    static auto beginOriginal =
++        reinterpret_cast<uint64_t (*)(id, SEL, void *, uint64_t)>(method_getImplementation(begin));
++    static auto finishOriginal =
++        reinterpret_cast<BOOL (*)(id, SEL, void *, uint64_t, uint64_t)>(method_getImplementation(finish));
++    method_setImplementation(begin, imp_implementationWithBlock(^uint64_t(id selfObj, void *update, uint64_t software) {
++        gNmWsExternalUpdateStartNs.store(clock_gettime_nsec_np(CLOCK_UPTIME_RAW), std::memory_order_relaxed);
++        gNmWsInExternalUpdate.store(true, std::memory_order_release);
++        return beginOriginal(selfObj, beginSel, update, software);
++    }));
++    method_setImplementation(finish, imp_implementationWithBlock(^BOOL(id selfObj, void *update, uint64_t flags,
++                                                                       uint64_t debugInfo) {
++        nm_v2_ws_drain_pending_submits();
++        gNmWsInExternalUpdate.store(false, std::memory_order_release);
++        return finishOriginal(selfObj, finishSel, update, flags, debugInfo);
++    }));
++    gNmWsFinishHooked.store(true, std::memory_order_release);
++    os_log(nm_v2_os_log(), "nmv2-ws-offload on: CAWindowServerDisplay begin/finishExternalUpdate hooked");
++}
++
++static void nm_v2_ws_register_queue(NMV2CommandQueue *q) {
++    if (!q || !nm_v2_ws_offload_on()) return;
++    os_unfair_lock_lock(&gNmWsQueuesLock);
++    nm_v2_ws_offload_install_locked();
++    if (!gNmWsQueues) gNmWsQueues = [NSHashTable weakObjectsHashTable];
++    [gNmWsQueues addObject:q];
++    os_unfair_lock_unlock(&gNmWsQueuesLock);
++}
++
++// YES when this WindowServer commit may go to the real-time submit executor (see above).
++static BOOL nm_v2_ws_commit_offload_ok(BOOL hasRtSubmitExecutor) {
++    if (!hasRtSubmitExecutor || !nm_v2_ws_offload_on() || pthread_main_np() == 0) return NO;
++    if (!gNmWsFinishHooked.load(std::memory_order_acquire) || !gNmWsInExternalUpdate.load(std::memory_order_acquire)) {
++        return NO;
++    }
++    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    const uint64_t startNs = gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed);
++    return (nowNs >= startNs && (nowNs - startNs) < kNmWsUpdateWindowNs) ? YES : NO;
++}
++
+ @implementation NMV2CommandBuffer
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalCommandBuffer"; }
+ - (id<MTLDevice>)device { return _device; }
+@@ -24324,7 +24466,17 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+             _hasGpuCommands && !nm_v2_is_window_server_proc() && !hasCapWrite &&
+             ((isGlQueue && sGlAsyncCommit) ||
+              (!isGlQueue && (_diagDispatchCount + _diagDrawCount) >= sInlineMaxOps));
+-        const BOOL preferInline = inlineCommitEnabled && !shouldOffloadAsync;
++        // W4 G17 (nm-ws-offload): a WindowServer main-thread CB inside an external update goes to the rt-submit
++        // executor; the finish hook drains it. Never a capture write, a present, or a CB with event waits.
++        BOOL wsOffload = NO;
++        if (__builtin_expect(_hasGpuCommands && !hasCapWrite && !_hasEventWaits &&
++                                 nm_v2_ws_commit_offload_ok(_queue->_rtSubmitExecutor != nullptr),
++                             0)) {
++            NMV2_LOCK(self) {
++                wsOffload = (_presentedDrawables.count == 0) ? YES : NO;
++            }
++        }
++        const BOOL preferInline = inlineCommitEnabled && !shouldOffloadAsync && !wsOffload;
+         [_queue _commitBuffer:self preferInline:preferInline];
+         if (__builtin_expect(hasCapWrite && !hasPresentAtCommit && !_hasShadowAtCommit, 0)) {
+             [self waitUntilScheduled];   // S18 F160: scheduled implies retired for capture CBs (see _executeCommitOnSubmitQueue)
+@@ -35968,6 +36120,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+     if (st && st->_useRealtimeExecutors) {
+         q->_rtSubmitExecutor = nm_v2_rt_sync::RealtimeExecutor::create("org.blu-sharky.NativeAdrenoMetalV2.rt-submit");
+         q->_rtCallbackExecutor = nm_v2_rt_sync::RealtimeExecutor::create("org.blu-sharky.NativeAdrenoMetalV2.rt-callback");
++        nm_v2_ws_register_queue(q);  // W4 G17 (no-op unless nm-ws-offload=1 in WindowServer)
+     } else {
+         // W12 G16 (UniXNU/NativeMetal PR #74 ade6b0b, BSD-2-Clause-Patent): app queues submit on a
+         // dedicated fixed-priority thread (base 31 + 17 = 48), not on the timeshare GCD submit queue,
+-- 
+2.43.0
+
