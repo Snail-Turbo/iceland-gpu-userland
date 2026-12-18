@@ -1,0 +1,260 @@
+From 1282fe9f74c486df011dc91c28fa38149ca22572 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 03:45:51 +0200
+Subject: [PATCH 152/152] W12 G26: pass profiler entries for blits and indirect
+ dispatches (nm-prof-ext=1, default off)
+
+With the pass profiler armed (NATIVE_METAL_PROFILE_PASSES=1) and the new
+diagnostic switch on, every blit command (fill, copy buffer/texture,
+buffer<->texture, clear texture, mipmap generation) and every indirect
+dispatch gets its own CP_ALWAYS_ON_COUNTER timestamp pair (the existing
+emit_prof_ts, gen8 counter 0x08e7). It also gets an entry of kind 4 (BLIT)
+or 5 (CS_IND), with the NM_CMD opcode in c0_fmt. The FFI report names the
+two kinds. Without the switch, nothing changes, armed or not.
+
+Diagnostics, so default off and for RAM boots only (plan O6). Upstream's
+per-slot A7XX perf counter block (NATIVE_METAL_PROFILE_CTRS) and its kinds
+6/7 are not taken here. The counter selectors would have to come from our
+gen8 catalogue (patch 0066).
+
+Host cases: a8xx_perf_rules_test profext-on / profext-off (one armed fill
+buffer: 1 blit entry and 4 slots with the switch, 0 and 2 without). The
+existing prof-on case passes with and without the switch.
+
+Source/Credit: UniXNU/NativeMetal PR #74 f4e09e78 (BSD-2-Clause-Patent),
+profiler kinds 4/5 and their report names.
+Off by default. On: boot word nm-prof-ext=1 or NATIVE_METAL_PROFILE_PASSES_EXT=1.
+---
+ cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h |  4 +-
+ cpp/pm4-a740/src/emitter.cpp                  | 50 +++++++++++++++
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   | 63 ++++++++++++++++++-
+ .../NativeAdrenoMetalV2.mm                    |  7 +++
+ rust/native-metal-v2-ffi/src/lib.rs           |  3 +
+ 5 files changed, 124 insertions(+), 3 deletions(-)
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+index d361c51..957d689 100644
+--- a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
++++ b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+@@ -200,7 +200,9 @@ void nm_pm4_a740_reset_pass_emit_stats(void);
+  * instance on gen8 when NATIVE_METAL_PROFILE_PASSES is set (default off); the A7XX instance
+  * symbols exist but are never armed by the FFI, so A7XX streams are unchanged. */
+ typedef struct NmPm4PassProfileEntry {
+-    uint32_t kind;        /* 1=RP_GMEM, 2=RP_SYSMEM, 3=COMPUTE */
++    uint32_t kind;        /* 1=RP_GMEM, 2=RP_SYSMEM, 3=COMPUTE; W12 G26 (UniXNU/NativeMetal PR #74 f4e09e78, BSD-2-Clause-Patent),
++                           * only with NATIVE_METAL_PROFILE_PASSES_EXT=1 (boot word nm-prof-ext=1, default off): 4=BLIT,
++                           * 5=COMPUTE_INDIRECT; for those c0_fmt holds the NM_CMD opcode and width/height/draws are 0 */
+     uint32_t width;
+     uint32_t height;
+     uint16_t draws;
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 55b4dbf..af925cd 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -50,6 +50,34 @@ struct PassProfileState {
+ 
+ thread_local PassProfileState t_prof;
+ 
++// W12 G26 (UniXNU/NativeMetal PR #74 f4e09e78 profiler kinds 4/5, BSD-2-Clause-Patent): with the profiler armed
++// AND NATIVE_METAL_PROFILE_PASSES_EXT=1 (boot word nm-prof-ext=1; diagnostics, default off, RAM boots only), each
++// blit command and each indirect dispatch also gets a timestamp pair and an entry (kind 4 / 5). Off: no extra
++// packet, the armed stream is the one before W12.
++static bool prof_ext_enabled() {
++    static const bool sOn = []() {
++        const char *e = std::getenv("NATIVE_METAL_PROFILE_PASSES_EXT");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    return sOn;
++}
++static uint32_t prof_ext_kind(uint32_t opcode) {
++    switch (opcode) {
++        case NM_CMD_BLIT_FILL_BUFFER:
++        case NM_CMD_BLIT_COPY_BUFFER:
++        case NM_CMD_BLIT_CLEAR_TEXTURE:
++        case NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE:
++        case NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER:
++        case NM_CMD_BLIT_COPY_TEXTURE:
++        case NM_CMD_BLIT_GENERATE_MIPMAPS:
++            return 4u;
++        case NM_CMD_DISPATCH_COMPUTE_INDIRECT:
++            return 5u;
++        default:
++            return 0u;
++    }
++}
++
+ inline NmEmitStatus emit_prof_ts(IbWriter &writer, uint32_t &slot_out) {
+     slot_out = UINT32_MAX;
+     if (!t_prof.armed || t_prof.ts_bo_va == 0ULL || t_prof.next_slot >= t_prof.max_slots) {
+@@ -2504,6 +2532,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             return attach_refs_for(ci);
+         };
+ 
++        // W12 G26: blit / indirect-dispatch entries (see prof_ext_enabled); closed after the switch.
++        uint32_t prof_ext_start = UINT32_MAX;
++        const uint32_t prof_ext_k =
++            (t_prof.armed && t_prof.entries.size() < 512u && prof_ext_enabled()) ? prof_ext_kind(cmd.opcode) : 0u;
++        if (prof_ext_k != 0u) {
++            st = emit_prof_ts(writer, prof_ext_start);
++            if (st != NM_EMIT_OK) return st;
++        }
++
+         switch (cmd.opcode) {
+             case NM_CMD_NOP: {
+                 st = writer.ensure_budget(2, 0, 0, 0);
+@@ -8121,6 +8158,19 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             default:
+                 return NM_EMIT_ERR_INVALID_COMMAND_OPCODE;
+         }
++        if (prof_ext_start != UINT32_MAX) {  // W12 G26: close the blit / indirect-dispatch entry
++            uint32_t prof_ext_end = UINT32_MAX;
++            st = emit_prof_ts(writer, prof_ext_end);
++            if (st != NM_EMIT_OK) return st;
++            NmPm4PassProfileEntry pe{};
++            pe.kind = prof_ext_k;
++            pe.c0_fmt = static_cast<uint16_t>(cmd.opcode);
++            pe.ts_start_slot = prof_ext_start;
++            pe.ts_end_slot = prof_ext_end;
++            pe.barriers_before = t_prof.cur_barriers;
++            t_prof.cur_barriers = 0u;
++            t_prof.entries.push_back(pe);
++        }
+     }
+ 
+     st = ensure_sysmem_ccu_mode();
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index 07d1dda..b92a550 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -103,6 +103,8 @@
+ //        (flagged emits keep the full final close, byte-identical to the unflagged stream)
+ //   present-on  only the W12 G10 present-only batch cases run, with no switch set (A840 short IB1)
+ //   present-off only those cases run, with only NATIVE_METAL_DISABLE_PRESENT_SHORT=1 set (full preamble)
++//   profext-on  only the W12 G26 profiler blit-entry case, with NATIVE_METAL_PROFILE_PASSES_EXT=1 set
++//   profext-off only that case, with no switch set (default off: no extra entry or timestamp)
+ // The switches are read once per process, so the states are separate runs.
+ //
+ // Framebuffer-fetch drain (iceland 0038; lenzhang/UniXNU-xiaomipad8pro Turnip patch 0007, MIT): in an A840 sysmem
+@@ -3310,6 +3312,48 @@ void test_profiler(bool prof_on) {
+ 
+ } // namespace
+ 
++// W12 G26 profiler kinds 4/5 (UniXNU/NativeMetal PR #74 f4e09e78). Armed A840 emit of one small FILL_BUFFER:
++// profext-on (NATIVE_METAL_PROFILE_PASSES_EXT=1 set by the caller) adds a BLIT entry (kind 4, c0_fmt = opcode)
++// with its own timestamp pair; profext-off (no switch) has no kind-4 entry and only the batch timestamps.
++void test_profiler_ext(bool ext_on) {
++    constexpr uint32_t kA840 = 0x44050a31u;
++    constexpr uint64_t kTsVa = 0x0000000112000000ULL, kDstVa = 0x0000000113000000ULL;
++    std::vector<NmResourceDescriptor> ress = {make_res(7, NM_RES_BUFFER, kDstVa, 4096)};
++    NmCommandRecord fill{};
++    fill.opcode = NM_CMD_BLIT_FILL_BUFFER;
++    fill.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
++    fill.resource_start = 0;
++    fill.resource_count = 1;
++    fill.inline_args[0] = kDstVa;
++    fill.inline_args[1] = 256;
++    fill.inline_args[2] = 0x5a5a5a5au;
++    const std::vector<uint8_t> batch = build_batch({fill}, ress, {NmRelocEntry{0, 0, 0, kDstVa, 2, 0}}, {});
++    nm_pm4_a8xx_profile_arm(kTsVa, 2048);
++    std::vector<uint32_t> words;
++    const NmEmitStatus st = emit(kA840, true, batch, &words);
++    CHECK(st == NM_EMIT_OK, "profext %s: emit rc=%d [%s]", ext_on ? "on" : "off", (int)st,
++          nm_pm4_a8xx_last_error_detail());
++    NmPm4PassProfileEntry entries[16]{};
++    uint32_t total = 0u, b_start = 0u, b_end = 0u;
++    const uint32_t n = nm_pm4_a8xx_profile_take(entries, 16, &total, &b_start, &b_end);
++    uint32_t blits = 0u;
++    for (uint32_t i = 0; i < n; ++i) {
++        if (entries[i].kind != 4u) continue;
++        ++blits;
++        CHECK(entries[i].c0_fmt == NM_CMD_BLIT_FILL_BUFFER && entries[i].ts_start_slot < entries[i].ts_end_slot &&
++                  entries[i].ts_end_slot < total,
++              "profext on: blit entry opcode=%u slots %u..%u of %u", entries[i].c0_fmt, entries[i].ts_start_slot,
++              entries[i].ts_end_slot, total);
++    }
++    if (ext_on) {
++        CHECK(blits == 1u && total == 4u, "profext on: %u blit entries, %u slots (want 1, 4)", blits, total);
++    } else {
++        CHECK(blits == 0u && total == 2u, "profext off: %u blit entries, %u slots (want 0, 2)", blits, total);
++    }
++    std::printf("%-30s entries=%u blit=%u slots=%u\n", ext_on ? "A840 profext on fill" : "A840 profext off fill", n,
++                blits, total);
++}
++
+ // W12 G10 short present-only IB (UniXNU/NativeMetal PR #74 f4e09e78, A840 only). A batch whose only command
+ // is NM_CMD_PRESENT_SCANOUT: on the A840 (no switch set) the IB1 keeps the CCU/LRZ/UCHE invalidations, the
+ // WFI and the final CP_THREAD_CONTROL BR, and drops the static init (no SP_UPDATE_CNTL, no
+@@ -3380,14 +3424,14 @@ int main(int argc, char **argv) {
+                                          "gmemlrz-off", "fewdraw-on", "fewdraw-off", "compvsc-on", "compvsc-off", "learn-on", "learn-off",
+                                          "hazard-on", "hazard-off", "scoped-on", "scoped-off",
+                                          "cleanonly-on", "cleanonly-off", "fastsub-on", "fastsub-off",
+-                                         "present-on", "present-off"};
++                                         "present-on", "present-off", "profext-on", "profext-off"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+         std::fprintf(stderr,
+                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+                      "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
+-                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off [batch-dir]\n",
++                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off [batch-dir]\n",
+                      argv[0]);
+         return 2;
+     }
+@@ -3677,6 +3721,21 @@ int main(int argc, char **argv) {
+                                : "NATIVE_METAL_DISABLE_PRESENT_SHORT=1: full preamble everywhere");
+         return 0;
+     }
++    // W12 G26: profext-on / profext-off run only the profiler blit-entry case (the caller sets
++    // NATIVE_METAL_PROFILE_PASSES_EXT=1 for profext-on; read once per process).
++    const bool profext_on = std::strcmp(argv[1], "profext-on") == 0;
++    const bool profext_off = std::strcmp(argv[1], "profext-off") == 0;
++    if (profext_on || profext_off) {
++        test_profiler_ext(profext_on);
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: pass profiler ext %s: %s\n", argv[1],
++                    profext_on ? "armed A840 blit gets its own kind-4 entry and timestamp pair"
++                               : "no switch: no blit entry, only the batch timestamps (stream before W12)");
++        return 0;
++    }
+     const bool comp_off = std::strcmp(argv[1], "comp-off") == 0;
+     const bool lrz_off = std::strcmp(argv[1], "lrz-off") == 0;
+     const bool clear_off = std::strcmp(argv[1], "clear-off") == 0;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 6963926..c09600d 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3569,6 +3569,13 @@ __attribute__((constructor)) static void nm_v2_fbf_gmem_bridge(void) {
+     if (getenv("NM_A840_FBF_GMEM") == nullptr && nm_v2_boot_word_present("nm-fbf-gmem=1"))
+         setenv("NM_A840_FBF_GMEM", "1", 0);
+ }
++// W12 G26 pass-profiler blit / indirect-dispatch entries (UniXNU/NativeMetal PR #74 f4e09e78, BSD-2-Clause-Patent):
++// diagnostics, default off (RAM boots only); boot word nm-prof-ext=1 -> NATIVE_METAL_PROFILE_PASSES_EXT=1. Has an
++// effect only while the pass profiler itself is armed (NATIVE_METAL_PROFILE_PASSES=1).
++__attribute__((constructor)) static void nm_v2_prof_ext_bridge(void) {
++    if (getenv("NATIVE_METAL_PROFILE_PASSES_EXT") == nullptr && nm_v2_boot_word_present("nm-prof-ext=1"))
++        setenv("NATIVE_METAL_PROFILE_PASSES_EXT", "1", 0);
++}
+ static bool nm_v2_fbf_gmem_on(void) {
+     static const bool on = []() {
+         const char *e = getenv("NM_A840_FBF_GMEM");
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index a33870e..b6165e0 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -10125,6 +10125,9 @@ fn batch_commit_impl(
+                                     },
+                                     2 => if (e.flags & 2) != 0 { "SYS+LRZ" } else { "SYSMEM" },
+                                     3 => "COMPUTE",
++                                    // W12 G26 (NATIVE_METAL_PROFILE_PASSES_EXT=1): c0 column = NM_CMD opcode
++                                    4 => "BLIT",
++                                    5 => "CS_IND",
+                                     _ => "OTHER",
+                                 };
+                                 let _ = writeln!(
+-- 
+2.43.0
+

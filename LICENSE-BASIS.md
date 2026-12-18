@@ -152,6 +152,22 @@ The new patches and the Mesa / Turnip facts they follow (named in comments, no t
 The number 0012 of the old series was first used on 5 Dec 2026 for a patch that built the bundle without the real-time
 executors. That patch was withdrawn the same day (see ChangeWord below).
 
+## W12 patches 0145-0152 (18 Dec 2026, from UniXNU/NativeMetal pull request 74 and later)
+
+All are taken from upstream commits after `63cde7a`, from files whose SPDX line is `BSD-2-Clause-Patent`, so they are
+used under BSD-2-Clause-Patent (`NOTICE` item 26). Our base files keep their MIT headers. No GPL code is used.
+
+| Patch | Files | Basis |
+|---|---|---|
+| 0145 G02 | `objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` | method of ade6b0b (`_signalFromGpuOrCpu`), BSD-2-Clause-Patent |
+| 0146 G08 | `schema/command_batch.schema`, `schema/include/.../command_batch.h`, `schema/rust/src/command_batch.rs`, `schema/tests/schema_layout_test.cpp` | ABI layout of f4e09e78 (binning-VS payload, pass and link flags), BSD-2-Clause-Patent |
+| 0147 G21 | `cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h`, `cpp/air-to-nir/src/ir3_pipeline.cpp` | reflection bits of f4e09e78 (renumbered to 25-27), BSD-2-Clause-Patent; the 3D-image rule is Mesa's `ir3_cs_z_column_order` (MIT) |
+| 0148 G11 | `cpp/pm4-a740/include/pm4_a740/ib_writer.hpp`, `cpp/pm4-a740/src/ib_writer.cpp`, `cpp/pm4-a740/src/sysmem_3d.cpp`, `.mm` | WFI dedup of c546e5d6, BSD-2-Clause-Patent |
+| 0149 G16 | `.mm` | fixed-priority submit thread of ade6b0b, BSD-2-Clause-Patent |
+| 0150 G19 | `.mm` | reused reference lists, pass scratch and profiler buckets of 3706d81e, BSD-2-Clause-Patent |
+| 0151 G10 | `ib_writer.hpp`, `ib_writer.cpp`, `cpp/pm4-a740/src/emitter.cpp`, `cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp`, `.mm` | present-only short IB of f4e09e78, BSD-2-Clause-Patent; A840 (gen8) only |
+| 0152 G26 | `emitter.cpp`, `cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h`, `rust/native-metal-v2-ffi/src/lib.rs`, `a8xx_perf_rules_test.cpp`, `.mm` | pass-profiler entry kinds of f4e09e78, BSD-2-Clause-Patent; default off |
+
 ## UniXNU/NativeMetal at f884d7ea60
 
 - No `LICENSE` file in the repository.

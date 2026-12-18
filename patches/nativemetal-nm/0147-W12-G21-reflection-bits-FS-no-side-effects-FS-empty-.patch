@@ -1,0 +1,101 @@
+From 386e933800562217babc3b9e409282407807307d Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 03:34:26 +0200
+Subject: [PATCH 147/152] W12 G21: reflection bits FS no-side-effects, FS
+ empty, CS 3D image writes
+
+air-to-nir now reports three facts the compiler already knows:
+- NM_AIR_REFL_FS_NO_SIDE_EFFECTS (bit 25): ir3 v->has_no_side_effects;
+- NM_AIR_REFL_FS_EMPTY (bit 26): also v->empty, v->has_no_ds_effects,
+  no kill and no no_earlyz;
+- NM_AIR_REFL_CS_WRITES_3D_IMAGE (bit 27): the CS stores to, or does image
+  atomics on, a 3D or array image (scanned before ir3 takes the NIR).
+Upstream uses bits 23..25; our 23 and 24 are PREAMBLE_CONSTS and
+QCTDD10982019_PVTMEM2X, so the new bits move to 25..27. The ir3 fields are
+the ones Mesa 1b7dfc3d sets. Nothing reads the bits yet, so batches and the
+PM4 stream do not change.
+
+Source/Credit: UniXNU/NativeMetal PR #74 (BSD-2-Clause-Patent), producer
+code taken with credit; bit numbers remapped. Reflection only, no switch.
+---
+ .../include/air_to_nir/air_to_nir_cabi.h      |  5 +++
+ cpp/air-to-nir/src/ir3_pipeline.cpp           | 40 +++++++++++++++++++
+ 2 files changed, 45 insertions(+)
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index c3e4adf..dd9a0fe 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -97,6 +97,11 @@ enum NmAirReflectionFlags {
+     NM_AIR_REFL_CS_HAS_BARRIER         = 1u << 22, /* v->has_barrier: all WG waves must be concurrent */
+     NM_AIR_REFL_PREAMBLE_CONSTS        = 1u << 23, /* load_shader_consts_via_preamble (immediates embedded in IR3 bin) */
+     NM_AIR_REFL_QCTDD10982019_PVTMEM2X = 1u << 24, /* A830 erratum: double per-SP pvtmem size in per-wave layout */
++    /* W12 G21 (UniXNU/NativeMetal PR #74, BSD-2-Clause-Patent). Upstream uses bits 23..25; ours 23/24 are taken
++     * (PREAMBLE_CONSTS, PVTMEM2X), so they sit at 25..27 here. Reflection only: no consumer yet. */
++    NM_AIR_REFL_FS_NO_SIDE_EFFECTS     = 1u << 25, /* FS writes no memory (ir3 v->has_no_side_effects) */
++    NM_AIR_REFL_FS_EMPTY               = 1u << 26, /* FS empty: no outputs, side or depth/stencil effects, no kill */
++    NM_AIR_REFL_CS_WRITES_3D_IMAGE     = 1u << 27, /* CS stores to a 3D or array image (Mesa ir3_cs_z_column_order) */
+ };
+ 
+ typedef enum NmAirBindingKind {
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index c338b66..2a8b046 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -890,6 +890,36 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     }
+ 
+     const bool nir_uses_fp16 = (nir->info.bit_sizes_float & 16u) != 0;
++    // W12 G21 (UniXNU/NativeMetal PR #74, BSD-2-Clause-Patent): a CS that stores to (or does atomics
++    // on) a 3D or array image; scanned here, before ir3_shader_from_nir takes `nir`.
++    bool nir_cs_writes_3d_image = false;
++    if (entry.stage == AirStage::Compute) {
++        nir_foreach_function_impl (impl, nir) {
++            nir_foreach_block (block, impl) {
++                nir_foreach_instr (instr, block) {
++                    if (instr->type != nir_instr_type_intrinsic) continue;
++                    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++                    switch (intr->intrinsic) {
++                    case nir_intrinsic_image_store:
++                    case nir_intrinsic_bindless_image_store:
++                    case nir_intrinsic_image_atomic:
++                    case nir_intrinsic_bindless_image_atomic:
++                    case nir_intrinsic_image_atomic_swap:
++                    case nir_intrinsic_bindless_image_atomic_swap:
++                        if (nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_3D || nir_intrinsic_image_array(intr)) {
++                            nir_cs_writes_3d_image = true;
++                        }
++                        break;
++                    default:
++                        break;
++                    }
++                    if (nir_cs_writes_3d_image) break;
++                }
++                if (nir_cs_writes_3d_image) break;
++            }
++            if (nir_cs_writes_3d_image) break;
++        }
++    }
+ 
+     if (opts.capture_nir) {
+         res.nir_text = nir_to_string(nir);
+@@ -1075,6 +1105,16 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     const bool double_pvtmem_erratum =
+         (chip_id == NM_AIR_CHIP_ADRENO_830 || chip_id == NM_AIR_CHIP_ADRENO_830_KGSL);
+     if (double_pvtmem_erratum) refl.flags |= NM_AIR_REFL_QCTDD10982019_PVTMEM2X;
++    // W12 G21 (UniXNU/NativeMetal PR #74, BSD-2-Clause-Patent): reflection bits later items read.
++    // The ir3 fields are the ones Mesa 1b7dfc3d sets (ir3_shader.h has_no_side_effects / empty /
++    // has_no_ds_effects / no_earlyz). Chip-neutral; nothing reads the bits yet.
++    if (entry.stage == AirStage::Compute && nir_cs_writes_3d_image) refl.flags |= NM_AIR_REFL_CS_WRITES_3D_IMAGE;
++    if (entry.stage == AirStage::Fragment && v->has_no_side_effects) {
++        refl.flags |= NM_AIR_REFL_FS_NO_SIDE_EFFECTS;
++        if (v->empty && v->has_no_ds_effects && !has_kill && !v->no_earlyz) {
++            refl.flags |= NM_AIR_REFL_FS_EMPTY;
++        }
++    }
+ 
+     sha256_bytes(res.ir3_bytes.data(), res.ir3_bytes.size(), refl.binary_sha256);
+ 
+-- 
+2.43.0
+

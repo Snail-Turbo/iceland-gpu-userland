@@ -1,0 +1,89 @@
+From 523ca88a75eeb67fba4680ebb2a40a519b8ee77f Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 03:32:30 +0200
+Subject: [PATCH 145/152] W12 G02: event backing word stays GPU-written
+ (nm-event-fix=0 off)
+
+NMV2Event and NMV2SharedEvent _signalFromGpuOrCpu copied the new value into
+the event's backing word from the CPU after the GPU had already written it
+with CP_MEM_WRITE. A late completion for an older value could put that older
+value over a newer GPU write, and a GPU poll of the word would then stall.
+With the switch on, the CPU no longer writes the backing word; host waiters
+keep using _signaledValue and the condition. The encodeWaitForEvent half of
+the same upstream change is already in patch 0140.
+
+Source/Credit: UniXNU/NativeMetal PR #74 ade6b0b (BSD-2-Clause-Patent),
+method only, no code copied as-is. Chip-neutral.
+Built in (1). Off: boot word nm-event-fix=0 or
+NATIVE_METAL_DISABLE_EVENT_FIX=1. The "nmv2-w12" log line shows the state.
+---
+ .../NativeAdrenoMetalV2.mm                    | 25 +++++++++++++++++--
+ 1 file changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 01ee117..f8a1c4b 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -443,6 +443,7 @@ static BOOL nm_v2_log_cache_enabled(void) {
+ }
+ 
+ static bool nm_v2_nmx_switch_on(const char *env, const char *offWord);  // defined with the NMX switches below
++static bool nm_v2_event_fix_on(void);  // W12 G02, defined before @implementation NMV2Event
+ 
+ // iceland S12-010 (lane G-HM), method from yzddmr6 6979a232 (SharedShaderCache.h, MIT): inside a Seatbelt-sandboxed
+ // process ask sandbox_check (SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, so a "no" is silent and writes no sandbox
+@@ -8444,6 +8445,9 @@ nmv2_ios_root_unlocked:
+                                    // S12-010 / S12-025 (lane G-HM): the state the compiler and the cache probe read
+                                    nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_RO_PRUNE", "nm-ro-prune=0") ? 1u : 0u,
+                                    nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_SHCACHE_GUARD", "nm-shcache-guard=0") ? 1u : 0u);
++                            // W12 (patches 0145-): the state of each W12 word as this process sees it (log only).
++                            os_log(nm_v2_os_log(), "nmv2-w12 event_fix=%u",
++                                   nm_v2_event_fix_on() ? 1u : 0u);
+                         }
+                     }
+                 }
+@@ -20434,6 +20438,21 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice>
+ - (uint64_t)uniqueIdentifier { return _globalTraceObjectID; }
+ @end
+ 
++// W12 G02 (UniXNU/NativeMetal PR #74 ade6b0b, NMV2Event / NMV2SharedEvent _signalFromGpuOrCpu, BSD-2-Clause-Patent;
++// method only): the event's backing word (_eventRes) is written by the GPU (encodeSignalEvent: emits CP_MEM_WRITE of
++// the value) through a write-combined mapping. The completion path then called _signalFromGpuOrCpu, which also copied
++// the value into that word from the CPU and marked the token CPU-written. A completion that runs late for an older value
++// could so put an older value over a newer one the GPU had just written, and any CP_WAIT_REG_MEM poll of the word then
++// waits for a value that never comes back (upstream's v402 PADBTGPU fence=61131 stall). With this switch on, the CPU
++// never writes the backing word after creation: host and cross-queue waiters already wait on _signaledValue + _cond,
++// and every GPU wait we emit either polls nothing (gpuPoll 0, patch 0140) or polls a value its own command buffer's
++// earlier CP_MEM_WRITE put there. Chip-neutral; the A840 single ring keeps signal and wait in order.
++// Built in (1); off (the old CPU copy): boot word nm-event-fix=0 or NATIVE_METAL_DISABLE_EVENT_FIX=1.
++static bool nm_v2_event_fix_on(void) {
++    static const bool on = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_EVENT_FIX", "nm-event-fix=0");
++    return on;
++}
++
+ @implementation NMV2Event
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalEvent"; }
+ - (instancetype)init {
+@@ -20479,7 +20498,8 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice>
+     [_cond lock];
+     if (newValue > _signaledValue) {
+         _signaledValue = newValue;
+-        if (_eventRes.cpu_ptr) {
++        // W12 G02: keep the backing word GPU-written only (see nm_v2_event_fix_on); nm-event-fix=0 restores the copy.
++        if (_eventRes.cpu_ptr && !nm_v2_event_fix_on()) {
+             memcpy(_eventRes.cpu_ptr, &newValue, sizeof(newValue));
+             NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+             if (dev && _eventRes.token_id != 0) {
+@@ -20644,7 +20664,8 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
+     [_cond lock];
+     if (newValue > _signaledValue) {
+         _signaledValue = newValue;
+-        if (_eventRes.cpu_ptr) {
++        // W12 G02: as in NMV2Event, the CPU no longer writes the GPU-written backing word (nm-event-fix=0: old copy).
++        if (_eventRes.cpu_ptr && !nm_v2_event_fix_on()) {
+             memcpy(_eventRes.cpu_ptr, &newValue, sizeof(newValue));
+             NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+             if (dev && _eventRes.token_id != 0) {
+-- 
+2.43.0
+

@@ -1,0 +1,260 @@
+From faec48dcb41a7e36932fc59bc7e416b719aad817 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 03:39:01 +0200
+Subject: [PATCH 150/152] W12 G19: reused bindless reference lists and
+ pass-access scratch, profiler buckets (nm-cb-scratch=0 off)
+
+- The per-draw bindless reference lists (2 x NMV2BindlessRefStorage, about
+  1.3 KiB each plus five vectors) move out of -_flushDrawStateAndCommitDraw:.
+  The encoder that owns the command buffer's slot table (only one at a time)
+  uses the command buffer's pair. An encoder with its own table keeps its own
+  pair. Each list is reset() before use, so the vectors keep their capacity
+  across draws instead of reallocating past 64 references. The FFI copies the
+  list during the call, as before.
+- The render-pass-begin access list reuses a command buffer vector. It is
+  cleared right after _recordCommandAccesses: so no strong references
+  outlive the call.
+- CPU profiler (patch 0135) gains the setBuf / setState / heapTex buckets on
+  set{Vertex,Fragment}Buffer, setViewport / setScissorRect /
+  setFragmentSamplerState and heap texture creation. Upstream's WindowServer
+  submit counters belong to the commit offload (G17) and are not taken.
+
+Not taken from 3706d81e: the small heap RT TILE6_3 route (G18, W3, threshold
+to be measured on the A840) and the WindowServer commit offload (G17, W4).
+
+Source/Credit: UniXNU/NativeMetal 3706d81e (BSD-2-Clause-Patent).
+Chip-neutral.
+Built in (1). Off: boot word nm-cb-scratch=0 or NATIVE_METAL_DISABLE_CB_SCRATCH=1
+(per-draw / per-pass locals as before; the profiler buckets stay, as they
+cost nothing until the profiler trigger).
+---
+ .../NativeAdrenoMetalV2.mm                    | 94 +++++++++++++++----
+ 1 file changed, 74 insertions(+), 20 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 0763138..9f9fba5 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -44,6 +44,7 @@
+ #include <sys/sysctl.h>
+ #include <time.h>
+ #include <unistd.h>
++#include <optional>
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <utility>
+@@ -458,6 +459,7 @@ static BOOL nm_v2_log_cache_enabled(void) {
+ 
+ static bool nm_v2_nmx_switch_on(const char *env, const char *offWord);  // defined with the NMX switches below
+ static bool nm_v2_event_fix_on(void);  // W12 G02, defined before @implementation NMV2Event
++static bool nm_v2_cb_scratch_on(void);  // W12 G19, defined after kNMV2MaxViewports
+ 
+ // iceland S12-010 (lane G-HM), method from yzddmr6 6979a232 (SharedShaderCache.h, MIT): inside a Seatbelt-sandboxed
+ // process ask sandbox_check (SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, so a "no" is silent and writes no sandbox
+@@ -3057,13 +3059,16 @@ static bool nm_v2_cpuprof_enabled(void) {
+ enum NmProfBucket : uint32_t {
+     kNmProfNewTex = 0, kNmProfNewTexIOS, kNmProfNewTexView, kNmProfNewBuf, kNmProfNewPSO,
+     kNmProfRenderEnc, kNmProfBlitEnc, kNmProfCompEnc, kNmProfSetPSO, kNmProfSetBytes,
+-    kNmProfSetTex, kNmProfDraw, kNmProfEndEnc, kNmProfCommit, kNmProfWaitSched, kNmProfWaitComp,
++    kNmProfSetTex,
++    kNmProfSetBuf, kNmProfSetState, kNmProfHeapTex,  // W12 G19 (UniXNU/NativeMetal 3706d81e buckets)
++    kNmProfDraw, kNmProfEndEnc, kNmProfCommit, kNmProfWaitSched, kNmProfWaitComp,
+     kNmProfBucketCount
+ };
+ static const char *const kNmProfBucketNames[kNmProfBucketCount] = {
+     "newTex", "newTexIOS", "newTexView", "newBuf", "newPSO",
+     "renderEnc", "blitEnc", "compEnc", "setPSO", "setBytes",
+-    "setTex", "draw", "endEnc", "commit", "waitSched", "waitComp"
++    "setTex", "setBuf", "setState", "heapTex",
++    "draw", "endEnc", "commit", "waitSched", "waitComp"
+ };
+ struct NMV2CpuProfState {
+     std::atomic<bool> active{false};
+@@ -8466,10 +8471,11 @@ nmv2_ios_root_unlocked:
+                                    nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_RO_PRUNE", "nm-ro-prune=0") ? 1u : 0u,
+                                    nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_SHCACHE_GUARD", "nm-shcache-guard=0") ? 1u : 0u);
+                             // W12 (patches 0145-): the state of each W12 word as this process sees it (log only).
+-                            os_log(nm_v2_os_log(), "nmv2-w12 event_fix=%u wfi_dedup=%u rt_submit=%u",
++                            os_log(nm_v2_os_log(), "nmv2-w12 event_fix=%u wfi_dedup=%u rt_submit=%u cb_scratch=%u",
+                                    nm_v2_event_fix_on() ? 1u : 0u,
+                                    nmxOn("NATIVE_METAL_DISABLE_WFI_DEDUP"),
+-                                   nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_RT_SUBMIT", "nm-rt-submit=0") ? 1u : 0u);
++                                   nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_RT_SUBMIT", "nm-rt-submit=0") ? 1u : 0u,
++                                   nm_v2_cb_scratch_on() ? 1u : 0u);
+                         }
+                     }
+                 }
+@@ -11656,6 +11662,38 @@ static constexpr uint32_t kNMV2MaxTextureSlots = 128;
+ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
+ static constexpr uint32_t kNMV2MaxViewports = 16;
+ 
++// W12 G19 (UniXNU/NativeMetal 3706d81e, BSD-2-Clause-Patent): the per-draw bindless reference list of
++// -_flushDrawStateAndCommitDraw:, moved out of the function so a command buffer (or a parallel render
++// encoder) can keep two of them and reuse the vectors' capacity across draws; reset() before each use.
++struct NMV2BindlessRefStorage {
++    uint64_t stackIds[64];
++    uint32_t stackGens[64];
++    uint16_t stackKinds[64];
++    uint16_t stackFlags[64];
++    uint8_t stackWrites[64];
++    uint32_t stackCount = 0u;
++    std::vector<uint64_t> heapIds;
++    std::vector<uint32_t> heapGens;
++    std::vector<uint16_t> heapKinds;
++    std::vector<uint16_t> heapFlags;
++    std::vector<uint8_t> heapWrites;
++    inline void reset() noexcept {
++        stackCount = 0u;
++        if (__builtin_expect(!heapIds.empty(), 0)) {
++            heapIds.clear();
++            heapGens.clear();
++            heapKinds.clear();
++            heapFlags.clear();
++            heapWrites.clear();
++        }
++    }
++};
++// nm-cb-scratch=0 / NATIVE_METAL_DISABLE_CB_SCRATCH=1: per-draw / per-pass locals as before W12.
++static bool nm_v2_cb_scratch_on(void) {
++    static const bool on = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_CB_SCRATCH", "nm-cb-scratch=0");
++    return on;
++}
++
+ // Reusable CB-owned render-encoder binding table (~5.2 KiB), shrinking per-pass
+ // `NMV2RenderCommandEncoder` allocations to ~256 bytes and avoiding per-pass full-table bzero
+ // (O(popcount) dirty-slot reset on endEncoding, inspired by ios-on-switch-lmao RenderEncoder slimming).
+@@ -11730,6 +11768,8 @@ struct NMV2RenderSlotTable {
+     uint64_t _cbDescLocalEnd;
+     uint32_t _cbDescLocalRefills;
+     std::vector<NmV2ResourceInfo> _sharedArenaDirtyBos;
++    std::vector<NMV2CmdPhysAccess> _scratchPassAccesses;  // W12 G19: render-pass begin accesses, reused
++    NMV2BindlessRefStorage _cbBlRefs[2];                   // W12 G19: used by the encoder owning _renderSlotTable
+     NSCondition *_waitCond;
+     dispatch_queue_t _resolvedCallbackQueue;
+     const void *_resolvedCallbackQueuePtr;
+@@ -11980,6 +12020,7 @@ struct NMV2SingleSampleResolveCopy {
+     __unsafe_unretained NMV2RenderPipelineState *_lastVsBindlessPso;
+     __unsafe_unretained NMV2RenderPipelineState *_lastFsBindlessPso;
+     std::vector<NMV2CmdPhysAccess> _scratchPhysAcc;
++    std::unique_ptr<NMV2BindlessRefStorage[]> _parallelBlRefs;  // W12 G19: encoders with their own slot table
+     uint32_t _vsBufMask;
+     uint32_t _vsDirtyBufMask;
+     uint32_t _vsStrideMask;
+@@ -16097,6 +16138,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
+ - (id<MTLTexture>)_newHeapTextureWithDescriptor:(MTLTextureDescriptor *)desc
+                                  explicitOffset:(NSUInteger)explicitOff
+                               hasExplicitOffset:(BOOL)hasExplicit {
++    NM_CPUPROF_SCOPE(kNmProfHeapTex);  // W12 G19
+     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+     if (!dev || !desc || desc.width == 0 || desc.height == 0 || _res.token_id == 0) return nil;
+     const NSUInteger reqSampleCount = desc.sampleCount ? desc.sampleCount : 1;
+@@ -25442,7 +25484,10 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+     // Direct render target attachments ALWAYS record `isWrite = YES` (even with `storeAction=DontCare`)
+     // because SYSMEM clear/draws still physically write the attachment BO!
+     {
+-        std::vector<NMV2CmdPhysAccess> passAccesses;
++        // W12 G19: reuse the CB's vector (capacity kept across passes); nm-cb-scratch=0 -> a local, as before.
++        std::vector<NMV2CmdPhysAccess> passAccessesLocal;
++        std::vector<NMV2CmdPhysAccess> &passAccesses = nm_v2_cb_scratch_on() ? _scratchPassAccesses : passAccessesLocal;
++        passAccesses.clear();
+         for (int i = 0; i < 8; ++i) {
+             if (colorTextures[i]) {
+                 const BOOL writesColor = (!colorTextures[i]->_iosurfaceShadowRoot) ||
+@@ -25467,7 +25512,9 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+         if (visBuf) {
+             nm_v2_append_buffer_subrange_access(passAccesses, visBuf, 0ULL, (uint64_t)visBuf->_length, YES);
+         }
+-        if (![self _recordCommandAccesses:passAccesses allowSplit:YES outDidSplit:nullptr]) {
++        const BOOL recorded = [self _recordCommandAccesses:passAccesses allowSplit:YES outDidSplit:nullptr];
++        passAccesses.clear();  // W12 G19: drop the strong refs now, keep the capacity
++        if (!recorded) {
+             return nil;
+         }
+     }
+@@ -29972,6 +30019,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+ }
+ 
+ - (void)setViewport:(MTLViewport)viewport {
++    NM_CPUPROF_SCOPE(kNmProfSetState);  // W12 G19
+     if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return;
+     if (_viewportCount == 1u &&
+         memcmp(&_slots->viewports[0], &viewport, sizeof(MTLViewport)) == 0) {
+@@ -29998,6 +30046,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+ }
+ 
+ - (void)setScissorRect:(MTLScissorRect)rect {
++    NM_CPUPROF_SCOPE(kNmProfSetState);  // W12 G19
+     if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return;
+     if (_scissorCount == 1u &&
+         memcmp(&_slots->scissors[0], &rect, sizeof(MTLScissorRect)) == 0) {
+@@ -30127,6 +30176,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+ }
+ 
+ - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
++    NM_CPUPROF_SCOPE(kNmProfSetBuf);  // W12 G19
+     if (_ended || !_slots || index >= kNMV2MaxComputeBufferSlots) return;
+     const uint32_t bit = 1u << (uint32_t)index;
+     if (!buffer) {
+@@ -30299,6 +30349,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+ }
+ 
+ - (void)setFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
++    NM_CPUPROF_SCOPE(kNmProfSetBuf);  // W12 G19
+     if (_ended || !_slots || index >= kNMV2MaxComputeBufferSlots) return;
+     const uint32_t bit = 1u << (uint32_t)index;
+     if (!buffer) {
+@@ -30418,6 +30469,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+ }
+ 
+ - (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
++    NM_CPUPROF_SCOPE(kNmProfSetState);  // W12 G19
+     if (_ended || !_slots || index >= kNMV2MaxSamplerSlots) return;
+     const uint16_t bit = (uint16_t)(1u << (uint32_t)index);
+     if (!sampler) {
+@@ -30495,20 +30547,21 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+     NmV2ViewportScissorEntry vpEntries[kNMV2MaxViewports]{};
+     NmV2VertexBindingDesc vbBindings[kNMV2MaxVertexBindings]{};
+     uint64_t vbSizes[kNMV2MaxVertexBindings]{};
+-    struct NMV2BindlessRefStorage {
+-        uint64_t stackIds[64];
+-        uint32_t stackGens[64];
+-        uint16_t stackKinds[64];
+-        uint16_t stackFlags[64];
+-        uint8_t stackWrites[64];
+-        uint32_t stackCount = 0u;
+-        std::vector<uint64_t> heapIds;
+-        std::vector<uint32_t> heapGens;
+-        std::vector<uint16_t> heapKinds;
+-        std::vector<uint16_t> heapFlags;
+-        std::vector<uint8_t> heapWrites;
+-    };
+-    NMV2BindlessRefStorage blRefs[2];
++    // W12 G19: the encoder that owns the command buffer's slot table (one at a time) uses the CB's two
++    // reference lists; an encoder with its own table (parallel encoding) keeps its own pair. Off
++    // (nm-cb-scratch=0): a fresh local pair per draw, as before.
++    struct NMV2BindlessRefPair { NMV2BindlessRefStorage r[2]; };
++    std::optional<NMV2BindlessRefPair> blLocal;
++    NMV2BindlessRefStorage *blRefs = nullptr;
++    if (!nm_v2_cb_scratch_on()) {
++        blLocal.emplace();
++        blRefs = blLocal->r;
++    } else if (__builtin_expect(!_ownsSlots, 1)) {
++        blRefs = _cmdBuf->_cbBlRefs;
++    } else {
++        if (!_parallelBlRefs) _parallelBlRefs = std::make_unique<NMV2BindlessRefStorage[]>(2);
++        blRefs = _parallelBlRefs.get();
++    }
+     uint32_t blCount = 0u;
+ 
+     const BOOL pipelineJustChanged = _pipelineStateDirty;
+@@ -30692,6 +30745,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+                                         uint32_t fbFetchMask) -> BOOL {
+             if (blCount >= 2u) return NO;
+             NMV2BindlessRefStorage &rs = blRefs[blCount];
++            rs.reset();  // W12 G19: reused storage holds the previous draw's list
+             // SP_*_BINDLESS_BASE has no bounds register: a shader read of a slot past the slice lands in
+             // whatever the arena packed next (usually the next draw's descriptors). Cover every slot the
+             // shader's reflection names, bound or not, so an unbound one reads the zeroed slice instead.
+-- 
+2.43.0
+

@@ -257,6 +257,19 @@ LICENSE-BASIS.md.
     first is used, with this repository's own counters.
     Copyright (c) their authors (yzddmr6, Droid-VM / HuJK and the NativeMetal contributors).
 
+26. Patches 0145-0152 (W12) take methods and small code from UniXNU/NativeMetal pull request 74 (commits ade6b0b,
+    cd6ba94c, f4e09e78) and the later upstream commits c546e5d6 and 3706d81e. All are past 63cde7a, and the files
+    carry "SPDX-License-Identifier: BSD-2-Clause-Patent", so the material is used under BSD-2-Clause-Patent (text
+    below). These patches are: the GPU-written event word (0145, nm-event-fix=0); the binning-VS, UAV-write and FS-link
+    schema ABI (0146); the FS no-side-effects, FS-empty and CS 3D-image reflection bits (0147, with our own bit numbers
+    25-27); the back-to-back CP_WAIT_FOR_IDLE dedup (0148, nm-wfi-dedup=0); the fixed-priority app submit thread
+    (0149, nm-rt-submit=0); the reused per-draw reference lists, pass-access scratch and profiler buckets (0150,
+    nm-cb-scratch=0); the short present-only IB1 on the A840 (0151, nm-present-short=0); and the blit /
+    indirect-dispatch pass-profiler entries (0152, default off, nm-prof-ext=1). A740 / A750 values are not used for
+    the A840: chip-specific parts have their own gen8 branch, and the device facts come from Mesa Turnip's
+    freedreno_devices.py (MIT) at the pinned Mesa commit.
+    Copyright (c) 2026, UniXNU contributors (Jelly10086 and the NativeMetal contributors).
+
 Changes in patches/nativemetal-nm/0001-0059 (no 0013 and 0023 since 8 Dec 2026) are by the iceland project,
 except patch 0036, which is the commit of item 14 by its own author (patch 0001 imports item 2; patch 0025
 ports item 6; patches 0048-0050 restore item 20's code of item 1), and are offered

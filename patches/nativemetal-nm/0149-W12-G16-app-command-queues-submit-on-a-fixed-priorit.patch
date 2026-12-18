@@ -1,0 +1,129 @@
+From b2eeb3d764af7f904ddb73de073f6a6aed802b8f Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 03:36:23 +0200
+Subject: [PATCH 149/152] W12 G16: app command queues submit on a
+ fixed-priority thread (nm-rt-submit=0 off)
+
+Outside WindowServer, each command queue sent its submit work to a GCD
+serial queue at user-interactive QoS. That is a timeshare thread, so under
+load its priority decays below busy app workers and it can land on an
+efficiency core. Now each app queue gets its own executor thread with a
+fixed (non-timeshare) priority of base 31 + importance 17 = 48. It never
+adopts a caller's RT policy, so the 0084 policy cache is not used here.
+The importance is clamped to at most 32 (priority 63), always below the
+WindowServer compositor (79) and CoreAudio (97). WindowServer's own
+executors are unchanged. The existing _isOnSubmitQueue /
+_scheduleSubmitDrainLocked / dealloc paths already handle an executor.
+
+Not taken: upstream's A750 client-ring default and its NM_V2_GCD_SUBMIT
+spelling. Our clients already default to priority 2, and the off-word
+below replaces NM_V2_GCD_SUBMIT. NM_V2_SUBMIT_FIXED_IMP=<n> (0..32) stays
+available for A/B runs.
+
+Source/Credit: UniXNU/NativeMetal PR #74 ade6b0b (BSD-2-Clause-Patent),
+RealtimeExecutor fixed-importance start and the client submit executor.
+Chip-neutral.
+Built in (1). Off: boot word nm-rt-submit=0 or NATIVE_METAL_DISABLE_RT_SUBMIT=1.
+---
+ .../NativeAdrenoMetalV2.mm                    | 47 ++++++++++++++++---
+ 1 file changed, 41 insertions(+), 6 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 03006ab..0763138 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -232,8 +232,9 @@ public:
+     static std::shared_ptr<RealtimeExecutor> create(
+         const char *name,
+         bool adoptRtPolicy = true,
+-        qos_class_t qos = QOS_CLASS_USER_INTERACTIVE) {
+-        std::shared_ptr<RealtimeExecutor> e(new RealtimeExecutor(name, adoptRtPolicy, qos));
++        qos_class_t qos = QOS_CLASS_USER_INTERACTIVE,
++        int32_t fixedImportance = -1) {
++        std::shared_ptr<RealtimeExecutor> e(new RealtimeExecutor(name, adoptRtPolicy, qos, fixedImportance));
+         if (!e->start()) return nullptr;
+         return e;
+     }
+@@ -295,10 +296,11 @@ public:
+     }
+ 
+ private:
+-    explicit RealtimeExecutor(const char *name, bool adoptRtPolicy, qos_class_t qos)
++    explicit RealtimeExecutor(const char *name, bool adoptRtPolicy, qos_class_t qos, int32_t fixedImportance)
+         : name_(name ? name : "nmv2-realtime-executor"),
+           adoptRtPolicy_(adoptRtPolicy),
+-          qos_(qos) {}
++          qos_(qos),
++          fixedImportance_(fixedImportance) {}
+ 
+     bool start() {
+         pthread_attr_t attr;
+@@ -320,6 +322,17 @@ private:
+         std::shared_ptr<RealtimeExecutor> self = std::move(*static_cast<std::shared_ptr<RealtimeExecutor> *>(arg));
+         delete static_cast<std::shared_ptr<RealtimeExecutor> *>(arg);
+         pthread_setname_np(self->name_.c_str());
++        // W12 G16 (UniXNU/NativeMetal PR #74 ade6b0b, BSD-2-Clause-Patent): a fixed-priority
++        // (non-timeshare) thread at base 31 + importance. Clamped to importance 32 (PRI 63), so it
++        // always stays below WindowServer's compositor (79) and CoreAudio (97).
++        if (self->fixedImportance_ >= 0) {
++            ThreadRtPolicy fp{};
++            fp.kind = ThreadRtPolicy::kFixed;
++            fp.precedence.importance = self->fixedImportance_ > 32 ? 32 : self->fixedImportance_;
++            if (applyToCurrentThread(fp)) {
++                self->adoptedKind_.store(ThreadRtPolicy::kFixed, std::memory_order_release);
++            }
++        }
+         self->run();
+         return nullptr;
+     }
+@@ -360,6 +373,7 @@ private:
+     std::string name_;
+     bool adoptRtPolicy_{true};
+     qos_class_t qos_{QOS_CLASS_USER_INTERACTIVE};
++    int32_t fixedImportance_{-1};  // W12 G16: >= 0 -> fixed priority base 31 + this (max 32)
+     pthread_t thread_{};
+     NMV2Lock lock_{};
+     std::deque<dispatch_block_t> tasks_;
+@@ -8452,9 +8466,10 @@ nmv2_ios_root_unlocked:
+                                    nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_RO_PRUNE", "nm-ro-prune=0") ? 1u : 0u,
+                                    nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_SHCACHE_GUARD", "nm-shcache-guard=0") ? 1u : 0u);
+                             // W12 (patches 0145-): the state of each W12 word as this process sees it (log only).
+-                            os_log(nm_v2_os_log(), "nmv2-w12 event_fix=%u wfi_dedup=%u",
++                            os_log(nm_v2_os_log(), "nmv2-w12 event_fix=%u wfi_dedup=%u rt_submit=%u",
+                                    nm_v2_event_fix_on() ? 1u : 0u,
+-                                   nmxOn("NATIVE_METAL_DISABLE_WFI_DEDUP"));
++                                   nmxOn("NATIVE_METAL_DISABLE_WFI_DEDUP"),
++                                   nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_RT_SUBMIT", "nm-rt-submit=0") ? 1u : 0u);
+                         }
+                     }
+                 }
+@@ -35692,6 +35707,26 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+     if (st && st->_useRealtimeExecutors) {
+         q->_rtSubmitExecutor = nm_v2_rt_sync::RealtimeExecutor::create("org.blu-sharky.NativeAdrenoMetalV2.rt-submit");
+         q->_rtCallbackExecutor = nm_v2_rt_sync::RealtimeExecutor::create("org.blu-sharky.NativeAdrenoMetalV2.rt-callback");
++    } else {
++        // W12 G16 (UniXNU/NativeMetal PR #74 ade6b0b, BSD-2-Clause-Patent): app queues submit on a
++        // dedicated fixed-priority thread (base 31 + 17 = 48), not on the timeshare GCD submit queue,
++        // so priority decay under load never pushes the one serial submit thread below busy app
++        // workers or onto the efficiency cores. Fixed importance, no RT-policy adoption (so the
++        // 0084 per-thread policy cache is not involved); WindowServer keeps its executors above.
++        // nm-rt-submit=0 / NATIVE_METAL_DISABLE_RT_SUBMIT=1: back to the GCD submit queue.
++        // NM_V2_SUBMIT_FIXED_IMP=<n> sets the importance (clamped to 0..32) for A/B runs.
++        static const int32_t sSubmitFixedImp = []() -> int32_t {
++            if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_RT_SUBMIT", "nm-rt-submit=0")) return -1;
++            if (const char *e = getenv("NM_V2_SUBMIT_FIXED_IMP"); e && e[0] != '\0') {
++                const long v = strtol(e, nullptr, 10);
++                return (int32_t)(v < 0 ? 0 : (v > 32 ? 32 : v));
++            }
++            return 17;
++        }();
++        if (sSubmitFixedImp >= 0) {
++            q->_rtSubmitExecutor = nm_v2_rt_sync::RealtimeExecutor::create(
++                "org.blu-sharky.NativeAdrenoMetalV2.submit", false, QOS_CLASS_USER_INTERACTIVE, sSubmitFixedImp);
++        }
+     }
+     q->_maxCommandBufferCount = 64;
+     if (st && st->_useRealtimeExecutors) {
+-- 
+2.43.0
+

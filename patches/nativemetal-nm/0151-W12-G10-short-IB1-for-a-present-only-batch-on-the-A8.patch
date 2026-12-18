@@ -1,0 +1,265 @@
+From 928971a4df7b06e1c9d9fbd06a13ff8afeb1a77b Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 03:42:02 +0200
+Subject: [PATCH 151/152] W12 G10: short IB1 for a present-only batch on the
+ A840 (nm-present-short=0 off)
+
+A detached drawable is often presented from a command buffer of its own.
+That batch holds just NM_CMD_PRESENT_SCANOUT, yet it paid the full IB1
+preamble (about 450 dwords of static register init). On the A840 PM4
+instance such a batch now keeps the CCU/LRZ/UCHE invalidations, the WFI and
+the final CP_THREAD_CONTROL BR | CONCURRENT_BIN_DISABLE. It skips
+SP_UPDATE_CNTL, the a8xx static registers, the draw-state / IB2-skip /
+visibility resets and the sysmem CCU/VPC setup. Nothing in the batch reads
+raster state, and every later IB1 runs the full init itself. The present
+barrier, fences, profiler timestamps and the final close are unchanged.
+
+Upstream gates this to the A750; here only the A8XX instance can set it (set_present_only
+is a no-op on A7XX), so A740/A750 streams are untouched. The sample
+batches hold no present-only batch, so their .rd files stay byte-identical.
+New host cases (a8xx_perf_rules_test present-on / present-off) check the
+short shape on the A840, the full preamble on the A740, the full preamble
+when a second command shares the batch, and the full preamble with the
+switch off.
+
+Source/Credit: UniXNU/NativeMetal PR #74 f4e09e78 (BSD-2-Clause-Patent),
+present_only IbWriter path, reworked as a setter on our gen8 static init.
+Built in (1). Off: boot word nm-present-short=0 or
+NATIVE_METAL_DISABLE_PRESENT_SHORT=1.
+---
+ cpp/pm4-a740/include/pm4_a740/ib_writer.hpp   | 11 +++
+ cpp/pm4-a740/src/emitter.cpp                  | 11 +++
+ cpp/pm4-a740/src/ib_writer.cpp                | 13 +++
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   | 84 ++++++++++++++++++-
+ .../NativeAdrenoMetalV2.mm                    |  9 +-
+ 5 files changed, 125 insertions(+), 3 deletions(-)
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index 6cc18f0..c71ab33 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -297,6 +297,16 @@ public:
+     // other emit clears it. Lets a site skip a second WFI straight after one. Both chips.
+     // Off: NATIVE_METAL_DISABLE_WFI_DEDUP=1 (boot word nm-wfi-dedup=0) always answers false.
+     [[nodiscard]] bool last_pkt_was_wfi() const;
++    // W12 G10 (UniXNU/NativeMetal PR #74 f4e09e78 "short present-only IB", BSD-2-Clause-Patent; upstream
++    // gates it to the A750, here to the A840 instance only): a batch whose only command is
++    // NM_CMD_PRESENT_SCANOUT keeps the IB1 cache invalidations + WFI and the final BR thread selection
++    // but skips the static register init (nothing in the batch reads raster state; every later IB1 runs
++    // its own full init). Set before the first emit; ignored on A7XX.
++    void set_present_only(bool on) {
++        if constexpr (nm::kPm4Gen8) present_only_ = on;
++        else (void)on;
++    }
++    [[nodiscard]] bool present_only() const { return present_only_; }
+     // NM-P3 item 1: true only on the A840 instance when both the built-in FastSync and the
+     // NM_A840_FASTSYNC per-domain refinement (default on) are active. Gates the sysmem clear syncs
+     // in sysmem_3d.cpp; A7XX and NM_A840_FASTSYNC=0 keep the pre-P3 streams byte-identical.
+@@ -462,6 +472,7 @@ private:
+     bool barrier_cche_invalidated_ = false;
+     bool barrier_wfi_done_ = false;
+     bool last_pkt_was_wfi_ = false;  // W12 G11, see last_pkt_was_wfi()
++    bool present_only_ = false;      // W12 G10, see set_present_only()
+     // FAST_SUBMIT_END segment drains (upstream 8a563a8 tracking, adapted to the gen8 model):
+     // a CP_REG_TO_MEM / CP_COND_WRITE5 since the last CP_WAIT_MEM_WRITES, and an
+     // LRZ_FLUSH_INVALIDATE / ZPASS_DONE since the last CP_WAIT_FOR_IDLE. Reset per segment.
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 178ce3c..55b4dbf 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1174,6 +1174,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+     } relocs_by_cmd{reloc_base, reloc_offsets_ptr};
+ 
+     IbWriter writer(limits, std::move(out));
++    if constexpr (nm::kPm4Gen8) {
++        // W12 G10 (UniXNU/NativeMetal PR #74 f4e09e78, BSD-2-Clause-Patent; A840 only): a batch that only
++        // presents (a detached drawable presented in its own command buffer) gets the short IB1 preamble.
++        // nm-present-short=0 / NATIVE_METAL_DISABLE_PRESENT_SHORT=1: the full preamble, as before.
++        static const bool sPresentShortOff = []() {
++            const char *e = std::getenv("NATIVE_METAL_DISABLE_PRESENT_SHORT");
++            return e && e[0] != '\0' && e[0] != '0';
++        }();
++        writer.set_present_only(!sPresentShortOff && limits.emit_ib1_preamble && hdr.command_count == 1u &&
++                                commands[0].opcode == NM_CMD_PRESENT_SCANOUT);
++    }
+     writer.reserve_words(std::min<size_t>(
+         std::max<size_t>(4096u, static_cast<size_t>(hdr.command_count) * 24u), 65536u));
+     for (uint32_t fi = 0; fi < hdr.fence_count; ++fi) {
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index 3f49173..b118c4b 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -2030,6 +2030,19 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
+     dirty_domains_ = 0u;  // gen8 (patch 0025): the A840 domains stay as the packets above left them
+ #endif
+ 
++    if (present_only_) {
++        // W12 G10 (A840 only, see set_present_only): same invalidations + WFI and the same final
++        // BR | CONCURRENT_BIN_DISABLE selection as the full init below; the static registers are
++        // left to the next IB1, which always programs them itself.
++        const uint32_t br_only =
++            CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
++            CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE;
++        st = emit_pkt7(CP_THREAD_CONTROL, &br_only, 1);
++        if (st != NM_EMIT_OK) return st;
++        hw_3d_init_emitted_ = true;
++        return NM_EMIT_OK;
++    }
++
+     st = emit_reg32(SP_UPDATE_CNTL(
+         NM_PM4_CHIP,
+         .vs_state = true,
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index 2c77b57..07d1dda 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -101,6 +101,8 @@
+ //        conditional on the kernel-full-epilogue emit flag, which the cases set per emit)
+ //   fastsub-off only those cases run, with only NATIVE_METAL_DISABLE_FAST_SUBMIT_END=1 set
+ //        (flagged emits keep the full final close, byte-identical to the unflagged stream)
++//   present-on  only the W12 G10 present-only batch cases run, with no switch set (A840 short IB1)
++//   present-off only those cases run, with only NATIVE_METAL_DISABLE_PRESENT_SHORT=1 set (full preamble)
+ // The switches are read once per process, so the states are separate runs.
+ //
+ // Framebuffer-fetch drain (iceland 0038; lenzhang/UniXNU-xiaomipad8pro Turnip patch 0007, MIT): in an A840 sysmem
+@@ -3308,6 +3310,67 @@ void test_profiler(bool prof_on) {
+ 
+ } // namespace
+ 
++// W12 G10 short present-only IB (UniXNU/NativeMetal PR #74 f4e09e78, A840 only). A batch whose only command
++// is NM_CMD_PRESENT_SCANOUT: on the A840 (no switch set) the IB1 keeps the CCU/LRZ/UCHE invalidations, the
++// WFI and the final CP_THREAD_CONTROL BR, and drops the static init (no SP_UPDATE_CNTL, no
++// CP_SET_DRAW_STATE / CP_SET_VISIBILITY_OVERRIDE). The A740 and, with NATIVE_METAL_DISABLE_PRESENT_SHORT=1
++// (mode present-off), the A840 keep the full preamble. A present batch with a second command is never short.
++void test_present_short(bool on) {
++    constexpr uint32_t kA840 = 0x44050a31u, kA740 = 0x43050a01u;
++    NmCommandRecord pres{};
++    pres.opcode = NM_CMD_PRESENT_SCANOUT;
++    pres.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
++    NmCommandRecord bar{};
++    bar.opcode = NM_CMD_BARRIER;
++    bar.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT | NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
++    const std::vector<uint8_t> only = build_batch({pres}, {}, {}, {});
++    const std::vector<uint8_t> pair = build_batch({bar, pres}, {}, {}, {});
++    struct Shape {
++        size_t words = 0;
++        int thread_br = 0, set_draw_state = 0, vis_override = 0, wfi = 0, ccu_inv = 0;
++    };
++    auto shape = [](const std::vector<uint32_t> &w) {
++        Shape s{};
++        s.words = w.size();
++        for (const Op &op : decode_pkt7(w)) {
++            if (op.opcode == CP_THREAD_CONTROL) ++s.thread_br;
++            if (op.opcode == CP_SET_DRAW_STATE) ++s.set_draw_state;
++            if (op.opcode == CP_SET_VISIBILITY_OVERRIDE) ++s.vis_override;
++            if (op.opcode == CP_WAIT_FOR_IDLE) ++s.wfi;
++            if (op.opcode == CP_EVENT_WRITE7 && (op.event == CCU_INVALIDATE_COLOR || op.event == CCU_INVALIDATE_DEPTH))
++                ++s.ccu_inv;
++        }
++        return s;
++    };
++    for (uint32_t chip : {kA840, kA740}) {
++        const bool gen8 = chip == kA840;
++        std::vector<uint32_t> w1, w2;
++        const NmEmitStatus st1 = emit(chip, gen8, only, &w1);
++        const NmEmitStatus st2 = emit(chip, gen8, pair, &w2);
++        CHECK(st1 == NM_EMIT_OK && st2 == NM_EMIT_OK, "present %s: emit rc=%d/%d [%s]", gen8 ? "A840" : "A740",
++              static_cast<int>(st1), static_cast<int>(st2),
++              gen8 ? nm_pm4_a8xx_last_error_detail() : nm_pm4_a740_last_error_detail());
++        const Shape a = shape(w1), b = shape(w2);
++        const bool want_short = on && gen8;
++        // Both batches keep the invalidations, a WFI and the BOTH -> BR thread selection.
++        CHECK(a.ccu_inv >= 2 && a.wfi >= 1 && a.thread_br >= 2, "present %s: ccu_inv=%d wfi=%d thread_ctl=%d",
++              gen8 ? "A840" : "A740", a.ccu_inv, a.wfi, a.thread_br);
++        CHECK(b.set_draw_state >= 1 && b.vis_override >= 1, "present+barrier %s: full init expected (sds=%d vis=%d)",
++              gen8 ? "A840" : "A740", b.set_draw_state, b.vis_override);
++        if (want_short) {
++            CHECK(a.set_draw_state == 0 && a.vis_override == 0 && a.words + 100u < b.words,
++                  "present A840: short IB1 expected (sds=%d vis=%d words=%zu vs %zu with a barrier)", a.set_draw_state,
++                  a.vis_override, a.words, b.words);
++        } else {
++            CHECK(a.set_draw_state >= 1 && a.vis_override >= 1, "present %s: full init expected (sds=%d vis=%d)",
++                  gen8 ? "A840" : "A740", a.set_draw_state, a.vis_override);
++        }
++        std::printf("%-30s words=%zu (with barrier %zu) sds=%d vis=%d thread_ctl=%d\n",
++                    gen8 ? "A840 present-only batch" : "A740 present-only batch", a.words, b.words, a.set_draw_state,
++                    a.vis_override, a.thread_br);
++    }
++}
++
+ int main(int argc, char **argv) {
+     static const char *const kModes[] = {"on",        "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
+                                          "fsync-on",  "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm",
+@@ -3316,14 +3379,15 @@ int main(int argc, char **argv) {
+                                          "ubwc-mip-on", "ubwc-mip-off", "prof-on", "prof-off", "gmemlrz-on",
+                                          "gmemlrz-off", "fewdraw-on", "fewdraw-off", "compvsc-on", "compvsc-off", "learn-on", "learn-off",
+                                          "hazard-on", "hazard-off", "scoped-on", "scoped-off",
+-                                         "cleanonly-on", "cleanonly-off", "fastsub-on", "fastsub-off"};
++                                         "cleanonly-on", "cleanonly-off", "fastsub-on", "fastsub-off",
++                                         "present-on", "present-off"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+         std::fprintf(stderr,
+                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+                      "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
+-                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off [batch-dir]\n",
++                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off [batch-dir]\n",
+                      argv[0]);
+         return 2;
+     }
+@@ -3597,6 +3661,22 @@ int main(int argc, char **argv) {
+                                  "to unflagged, full final close kept");
+         return 0;
+     }
++    // W12 G10: present-on / present-off run only the present-only batch cases (the caller sets
++    // NATIVE_METAL_DISABLE_PRESENT_SHORT=1 for present-off; read once per process).
++    const bool present_on = std::strcmp(argv[1], "present-on") == 0;
++    const bool present_off = std::strcmp(argv[1], "present-off") == 0;
++    if (present_on || present_off) {
++        test_present_short(present_on);
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: short present-only IB %s: %s\n", argv[1],
++                    present_on ? "A840 present-only batch keeps invalidations + WFI + BR, drops the static init; "
++                                 "A740 and present+barrier keep the full preamble"
++                               : "NATIVE_METAL_DISABLE_PRESENT_SHORT=1: full preamble everywhere");
++        return 0;
++    }
+     const bool comp_off = std::strcmp(argv[1], "comp-off") == 0;
+     const bool lrz_off = std::strcmp(argv[1], "lrz-off") == 0;
+     const bool clear_off = std::strcmp(argv[1], "clear-off") == 0;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 9f9fba5..6963926 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3526,6 +3526,12 @@ __attribute__((constructor)) static void nm_v2_wfi_dedup_bridge(void) {
+     if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_WFI_DEDUP", "nm-wfi-dedup=0"))
+         setenv("NATIVE_METAL_DISABLE_WFI_DEDUP", "1", 0);
+ }
++// W12 G10 short present-only IB (UniXNU/NativeMetal PR #74 f4e09e78, BSD-2-Clause-Patent; A840 PM4
++// instance only): nm-present-short=0 -> NATIVE_METAL_DISABLE_PRESENT_SHORT=1 at dylib load.
++__attribute__((constructor)) static void nm_v2_present_short_bridge(void) {
++    if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_PRESENT_SHORT", "nm-present-short=0"))
++        setenv("NATIVE_METAL_DISABLE_PRESENT_SHORT", "1", 0);
++}
+ // FPSPROG-2 (12 Dec 2026): device spellings for the two emitter switches of this lane, same bridge
+ // shape as above (the gesture lines fit the short boot words, not the exec_env spellings):
+ // nm-compositor-vsc=0 -> NM_A840_COMPOSITOR_VSC=0 (compositor VSC exception off, DESKFPS#2;
+@@ -8471,9 +8477,10 @@ nmv2_ios_root_unlocked:
+                                    nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_RO_PRUNE", "nm-ro-prune=0") ? 1u : 0u,
+                                    nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_SHCACHE_GUARD", "nm-shcache-guard=0") ? 1u : 0u);
+                             // W12 (patches 0145-): the state of each W12 word as this process sees it (log only).
+-                            os_log(nm_v2_os_log(), "nmv2-w12 event_fix=%u wfi_dedup=%u rt_submit=%u cb_scratch=%u",
++                            os_log(nm_v2_os_log(), "nmv2-w12 event_fix=%u wfi_dedup=%u present_short=%u rt_submit=%u cb_scratch=%u",
+                                    nm_v2_event_fix_on() ? 1u : 0u,
+                                    nmxOn("NATIVE_METAL_DISABLE_WFI_DEDUP"),
++                                   nmxOn("NATIVE_METAL_DISABLE_PRESENT_SHORT"),
+                                    nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_RT_SUBMIT", "nm-rt-submit=0") ? 1u : 0u,
+                                    nm_v2_cb_scratch_on() ? 1u : 0u);
+                         }
+-- 
+2.43.0
+

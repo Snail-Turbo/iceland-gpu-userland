@@ -1,0 +1,201 @@
+From b07204d93e9a3bd06f879059216e584521629b5a Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 03:33:39 +0200
+Subject: [PATCH 146/152] W12 G08: schema ABI for binning VS, UAV-write pass
+ flag, FS link flags
+
+Adds the ABI pieces later W12 items read, with no producer or consumer yet,
+so batches and the PM4 stream do not change:
+- NmRenderPipelineBinningExtPayload (56 bytes, align 8) in the JSON schema,
+  the C header, the Rust crate and the layout tests;
+- NM_BEGIN_PASS_FLAG_HAS_UAV_WRITES (inline_args[2] bit 2);
+- NM_LINK_FLAG_FS_NO_SIDE_EFFECTS (bit 10) and NM_LINK_FLAG_FS_EMPTY (bit 11),
+  in C and in Rust linkage_flags.
+
+Not taken here: upstream's attachment-flag UBWC slice / explicit UBWC fields.
+Upstream puts HAS_UBWC_SLICE at bit 7, which our NM_ATT_FLAG_HAS_DS_RESOLVE_TARGET
+already uses; that part waits for the attachment work (G25) with a remap.
+
+Source/Credit: UniXNU/NativeMetal PR #74 (BSD-2-Clause-Patent), schema
+definitions taken with credit. ABI only, so no switch.
+---
+ schema/command_batch.schema                 | 12 ++++++
+ schema/include/native_metal/command_batch.h | 23 +++++++++++
+ schema/rust/src/command_batch.rs            | 42 +++++++++++++++++++++
+ schema/tests/schema_layout_test.cpp         |  8 ++++
+ 4 files changed, 85 insertions(+)
+
+diff --git a/schema/command_batch.schema b/schema/command_batch.schema
+index 6080bc5..423017f 100644
+--- a/schema/command_batch.schema
++++ b/schema/command_batch.schema
+@@ -455,6 +455,18 @@
+         {"name": "reserved1", "type": "u32", "offset": 60}
+       ]
+     },
++    "NmRenderPipelineBinningExtPayload": {
++      "size": 56,
++      "align": 8,
++      "fields": [
++        {"name": "binning_sds_va", "type": "u64", "offset": 0},
++        {"name": "binning_sds_dwords", "type": "u32", "offset": 8},
++        {"name": "binning_vs_dp_offset", "type": "u32", "offset": 12},
++        {"name": "binning_vs_dp_dwords", "type": "u32", "offset": 16},
++        {"name": "binning_vfd_attr_count", "type": "u32", "offset": 20},
++        {"name": "binning_vfd_dst_regid", "type": "[u16; 16]", "offset": 24}
++      ]
++    },
+     "NmMipmapGenPayload": {
+       "size": 48,
+       "align": 8,
+diff --git a/schema/include/native_metal/command_batch.h b/schema/include/native_metal/command_batch.h
+index b01d045..0d743c9 100644
+--- a/schema/include/native_metal/command_batch.h
++++ b/schema/include/native_metal/command_batch.h
+@@ -76,6 +76,8 @@ enum NmVisibilityResultType {
+ /* Inline flag bits for NM_CMD_BEGIN_PASS (`inline_args[2]`). */
+ #define NM_BEGIN_PASS_FLAG_RASTER_ORDER_FEEDBACK (UINT64_C(1) << 0)
+ #define NM_BEGIN_PASS_FLAG_VISIBILITY_ACCUMULATE (UINT64_C(1) << 1)
++/* W12 G08 (UniXNU/NativeMetal PR #74, BSD-2-Clause-Patent): the pass has UAV / storage writes. ABI only. */
++#define NM_BEGIN_PASS_FLAG_HAS_UAV_WRITES        (UINT64_C(1) << 2)
+ 
+ /* Phase 3 3D Graphics enums (ABI v1.1) */
+ enum NmLoadAction {
+@@ -515,6 +517,9 @@ typedef struct NmRenderPipelineMrtState {
+ #define NM_LINK_FLAG_FORCE_LATE_Z        (1u << 7)
+ #define NM_LINK_FLAG_PREFETCH_END_OF_QUAD (1u << 8)
+ #define NM_LINK_FLAG_FS_HAS_KILL         (1u << 9)
++/* W12 G08 (UniXNU/NativeMetal PR #74, BSD-2-Clause-Patent): FS writes no memory / FS is empty. ABI only. */
++#define NM_LINK_FLAG_FS_NO_SIDE_EFFECTS  (1u << 10)
++#define NM_LINK_FLAG_FS_EMPTY            (1u << 11)
+ 
+ /* NmRenderPipelineExt2Payload.ext2_flags bits (VS/FS private scratch, clip/cull, VS driver params). */
+ #define NM_EXT2_FLAG_VS_PVT_PER_WAVE     (1u << 0)
+@@ -585,6 +590,17 @@ typedef struct NmRenderPipelineExt2Payload {
+     uint32_t reserved1;
+ } NmRenderPipelineExt2Payload;
+ 
++/* W12 G08 (UniXNU/NativeMetal PR #74, BSD-2-Clause-Patent): optional position-only VSC binning VS
++ * override appended after NmRenderPipelineExt2Payload. ABI only: no producer or consumer yet. */
++typedef struct NmRenderPipelineBinningExtPayload {
++    uint64_t binning_sds_va;
++    uint32_t binning_sds_dwords;
++    uint32_t binning_vs_dp_offset;
++    uint32_t binning_vs_dp_dwords;
++    uint32_t binning_vfd_attr_count;
++    uint16_t binning_vfd_dst_regid[16];
++} NmRenderPipelineBinningExtPayload;
++
+ /* Phase 3 Layer 6: Hardware A2D linear mipmap generation payload for NM_CMD_BLIT_GENERATE_MIPMAPS. */
+ typedef struct NmMipmapGenPayload {
+     uint64_t base_va;
+@@ -644,6 +660,13 @@ NM_STATIC_ASSERT(offsetof(NmRenderPipelineExt2Payload, vs_pvtmem_size_per_item)
+ NM_STATIC_ASSERT(offsetof(NmRenderPipelineExt2Payload, vs_driver_param_offset_vec4) == 32, "ext2.vs_driver_param_offset_vec4");
+ NM_STATIC_ASSERT(offsetof(NmRenderPipelineExt2Payload, clip_mask) == 40, "ext2.clip_mask");
+ NM_STATIC_ASSERT(offsetof(NmRenderPipelineExt2Payload, ext2_flags) == 52, "ext2.ext2_flags");
++NM_STATIC_ASSERT(sizeof(NmRenderPipelineBinningExtPayload) == 56, "NmRenderPipelineBinningExtPayload must be 56 bytes");
++NM_STATIC_ASSERT(offsetof(NmRenderPipelineBinningExtPayload, binning_sds_va) == 0, "binning.binning_sds_va");
++NM_STATIC_ASSERT(offsetof(NmRenderPipelineBinningExtPayload, binning_sds_dwords) == 8, "binning.binning_sds_dwords");
++NM_STATIC_ASSERT(offsetof(NmRenderPipelineBinningExtPayload, binning_vs_dp_offset) == 12, "binning.binning_vs_dp_offset");
++NM_STATIC_ASSERT(offsetof(NmRenderPipelineBinningExtPayload, binning_vs_dp_dwords) == 16, "binning.binning_vs_dp_dwords");
++NM_STATIC_ASSERT(offsetof(NmRenderPipelineBinningExtPayload, binning_vfd_attr_count) == 20, "binning.binning_vfd_attr_count");
++NM_STATIC_ASSERT(offsetof(NmRenderPipelineBinningExtPayload, binning_vfd_dst_regid) == 24, "binning.binning_vfd_dst_regid");
+ NM_STATIC_ASSERT(sizeof(NmMipmapGenPayload) == 48, "NmMipmapGenPayload must be 48 bytes");
+ NM_STATIC_ASSERT(sizeof(NmBufferTextureCopyPayload) == 64, "NmBufferTextureCopyPayload must be 64 bytes");
+ 
+diff --git a/schema/rust/src/command_batch.rs b/schema/rust/src/command_batch.rs
+index a298275..2b80fdd 100644
+--- a/schema/rust/src/command_batch.rs
++++ b/schema/rust/src/command_batch.rs
+@@ -273,6 +273,8 @@ pub mod viewport_flags {
+ pub mod begin_pass_flags {
+     pub const RASTER_ORDER_FEEDBACK: u64 = 1 << 0;
+     pub const VISIBILITY_ACCUMULATE: u64 = 1 << 1;
++    /// W12 G08 (UniXNU/NativeMetal PR #74, BSD-2-Clause-Patent): the pass has UAV writes. ABI only.
++    pub const HAS_UAV_WRITES: u64 = 1 << 2;
+ }
+ 
+ /// Flag bits for `NmRenderPipelineLinkageExtPayload.flags` (P0-1 full 3D linkage & FS sysvals).
+@@ -287,6 +289,9 @@ pub mod linkage_flags {
+     pub const FORCE_LATE_Z: u32 = 1 << 7;
+     pub const PREFETCH_END_OF_QUAD: u32 = 1 << 8;
+     pub const FS_HAS_KILL: u32 = 1 << 9;
++    /// W12 G08 (UniXNU/NativeMetal PR #74, BSD-2-Clause-Patent): FS writes no memory / FS is empty. ABI only.
++    pub const FS_NO_SIDE_EFFECTS: u32 = 1 << 10;
++    pub const FS_EMPTY: u32 = 1 << 11;
+ }
+ 
+ /// Flag bits for `NmRenderPipelineExt2Payload.ext2_flags` (PVT_MEM, clip/cull, VS driver params, MSAA alpha).
+@@ -665,6 +670,33 @@ pub struct NmRenderPipelineExt2Payload {
+     pub reserved1: u32,
+ }
+ 
++/// W12 G08 (UniXNU/NativeMetal PR #74, BSD-2-Clause-Patent): optional position-only VSC binning VS
++/// override appended after `NmRenderPipelineExt2Payload`. ABI only: no producer or consumer yet.
++#[repr(C)]
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct NmRenderPipelineBinningExtPayload {
++    pub binning_sds_va: u64,
++    pub binning_sds_dwords: u32,
++    pub binning_vs_dp_offset: u32,
++    pub binning_vs_dp_dwords: u32,
++    pub binning_vfd_attr_count: u32,
++    pub binning_vfd_dst_regid: [u16; 16],
++}
++
++impl Default for NmRenderPipelineBinningExtPayload {
++    fn default() -> Self {
++        Self {
++            binning_sds_va: 0,
++            binning_sds_dwords: 0,
++            binning_vs_dp_offset: 0,
++            binning_vs_dp_dwords: 0,
++            binning_vfd_attr_count: 0,
++            // regid 0xFC = r63.x, the "unused" register id.
++            binning_vfd_dst_regid: [0x00FC; 16],
++        }
++    }
++}
++
+ impl Default for NmRenderPipelineExt2Payload {
+     fn default() -> Self {
+         Self {
+@@ -810,6 +842,16 @@ const _: () = {
+     assert!(offset_of!(NmRenderPipelineExt2Payload, vs_driver_param_offset_vec4) == 32);
+     assert!(offset_of!(NmRenderPipelineExt2Payload, clip_mask) == 40);
+     assert!(offset_of!(NmRenderPipelineExt2Payload, ext2_flags) == 52);
++    assert!(
++        size_of::<NmRenderPipelineBinningExtPayload>() == 56
++            && align_of::<NmRenderPipelineBinningExtPayload>() == 8
++    );
++    assert!(offset_of!(NmRenderPipelineBinningExtPayload, binning_sds_va) == 0);
++    assert!(offset_of!(NmRenderPipelineBinningExtPayload, binning_sds_dwords) == 8);
++    assert!(offset_of!(NmRenderPipelineBinningExtPayload, binning_vs_dp_offset) == 12);
++    assert!(offset_of!(NmRenderPipelineBinningExtPayload, binning_vs_dp_dwords) == 16);
++    assert!(offset_of!(NmRenderPipelineBinningExtPayload, binning_vfd_attr_count) == 20);
++    assert!(offset_of!(NmRenderPipelineBinningExtPayload, binning_vfd_dst_regid) == 24);
+     assert!(size_of::<NmMipmapGenPayload>() == 48 && align_of::<NmMipmapGenPayload>() == 8);
+     assert!(size_of::<NmBufferTextureCopyPayload>() == 64 && align_of::<NmBufferTextureCopyPayload>() == 8);
+ };
+diff --git a/schema/tests/schema_layout_test.cpp b/schema/tests/schema_layout_test.cpp
+index 9583e8a..fd0d4e0 100644
+--- a/schema/tests/schema_layout_test.cpp
++++ b/schema/tests/schema_layout_test.cpp
+@@ -244,6 +244,14 @@ static void test_abi_v1_1_3d_layouts() {
+     static_assert(sizeof(NmFsPrefetchPayload) == 80, "NmFsPrefetchPayload == 80B");
+     static_assert(sizeof(NmRenderPipelineMrtState) == 16, "NmRenderPipelineMrtState == 16B");
+     static_assert(sizeof(NmRenderPipelineMrtExtPayload) == 144, "NmRenderPipelineMrtExtPayload == 144B");
++    static_assert(sizeof(NmRenderPipelineBinningExtPayload) == 56, "NmRenderPipelineBinningExtPayload == 56B");
++    static_assert(alignof(NmRenderPipelineBinningExtPayload) == 8, "NmRenderPipelineBinningExtPayload align == 8");
++    static_assert(offsetof(NmRenderPipelineBinningExtPayload, binning_sds_va) == 0, "binning.binning_sds_va == 0");
++    static_assert(offsetof(NmRenderPipelineBinningExtPayload, binning_sds_dwords) == 8, "binning.binning_sds_dwords == 8");
++    static_assert(offsetof(NmRenderPipelineBinningExtPayload, binning_vs_dp_offset) == 12, "binning.binning_vs_dp_offset == 12");
++    static_assert(offsetof(NmRenderPipelineBinningExtPayload, binning_vs_dp_dwords) == 16, "binning.binning_vs_dp_dwords == 16");
++    static_assert(offsetof(NmRenderPipelineBinningExtPayload, binning_vfd_attr_count) == 20, "binning.binning_vfd_attr_count == 20");
++    static_assert(offsetof(NmRenderPipelineBinningExtPayload, binning_vfd_dst_regid) == 24, "binning.binning_vfd_dst_regid == 24");
+     static_assert(sizeof(NmMipmapGenPayload) == 48, "NmMipmapGenPayload == 48B");
+     static_assert(sizeof(NmBufferTextureCopyPayload) == 64, "NmBufferTextureCopyPayload == 64B");
+     static_assert(NM_FMT_R8_UNORM_SRGB == 11, "NM_FMT_R8_UNORM_SRGB == 11");
+-- 
+2.43.0
+

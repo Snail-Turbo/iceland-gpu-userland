@@ -1,0 +1,170 @@
+From 31167814adcd23885f6e84b497a8dd6934892764 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 03:35:36 +0200
+Subject: [PATCH 148/152] W12 G11: drop a CP_WAIT_FOR_IDLE that directly
+ follows another (nm-wfi-dedup=0 off)
+
+IbWriter now remembers whether the last packet in the current segment is a
+bare CP_WAIT_FOR_IDLE (pkt7, no payload). Every other emit path clears the
+mark: claim_ib1_words (pkt4, reg32/64, pkt7, raw words), the direct-write
+CP_CONTEXT_REG_BUNCH path, reset_barrier_state and a new segment. The sysmem
+render-pass begin then skips its WFI before the RB_CCU_CNTL point when the
+previous packet already was one. Two back-to-back WFIs wait for the same
+idle, so the second one does nothing. Both chips use the same rule. On the
+A840, the existing FastSync skip (barrier_wfi_done, patches 0046/0118) still
+applies first. The new check only adds the case where a WFI came from
+outside a barrier.
+
+.rd check of the gate's example batches:
+- A840 (0x44050a31): all byte-identical (FastSync already removed the pair);
+- A740 (0x43050a01): emit_sysmem_3d, emit_ubwc4 and emit_layer8a change in
+  exactly one place each. A doubled 0x70268000 (CP_WAIT_FOR_IDLE) right
+  before the RB_CCU_CNTL write becomes a single one (IB one dword shorter).
+  Nothing else changes.
+With NATIVE_METAL_DISABLE_WFI_DEDUP=1, all .rd files are byte-identical to
+the stream before this patch (gate run).
+
+Source/Credit: UniXNU/NativeMetal c546e5d6 (BSD-2-Clause-Patent), WFI dedup
+hunks of ib_writer.hpp / sysmem_3d.cpp, reworked for our out-of-line
+emit_pkt7 and context-bunch paths.
+Built in (1). Off: boot word nm-wfi-dedup=0 or NATIVE_METAL_DISABLE_WFI_DEDUP=1.
+---
+ cpp/pm4-a740/include/pm4_a740/ib_writer.hpp    |  7 +++++++
+ cpp/pm4-a740/src/ib_writer.cpp                 | 18 ++++++++++++++++++
+ cpp/pm4-a740/src/sysmem_3d.cpp                 |  4 +++-
+ .../NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm | 11 +++++++++--
+ 4 files changed, 37 insertions(+), 3 deletions(-)
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index 697bdfb..6cc18f0 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -292,6 +292,11 @@ public:
+     }
+     [[nodiscard]] uint32_t dirty_domains() const { return dirty_domains_; }
+     [[nodiscard]] bool barrier_wfi_done() const { return barrier_wfi_done_; }
++    // W12 G11 (UniXNU/NativeMetal c546e5d6 "WFI dedup", BSD-2-Clause-Patent): true when the last
++    // dword run written into the current segment is a bare CP_WAIT_FOR_IDLE (pkt7, 0 payload); every
++    // other emit clears it. Lets a site skip a second WFI straight after one. Both chips.
++    // Off: NATIVE_METAL_DISABLE_WFI_DEDUP=1 (boot word nm-wfi-dedup=0) always answers false.
++    [[nodiscard]] bool last_pkt_was_wfi() const;
+     // NM-P3 item 1: true only on the A840 instance when both the built-in FastSync and the
+     // NM_A840_FASTSYNC per-domain refinement (default on) are active. Gates the sysmem clear syncs
+     // in sysmem_3d.cpp; A7XX and NM_A840_FASTSYNC=0 keep the pre-P3 streams byte-identical.
+@@ -438,6 +443,7 @@ private:
+         barrier_ccu_invalidated_ = false;
+         barrier_cche_invalidated_ = false;
+         barrier_wfi_done_ = false;
++        last_pkt_was_wfi_ = false;  // W12 G11
+     }
+     uint32_t current_segment_dwords() const;
+     uint32_t current_segment_ib2_dwords() const;
+@@ -455,6 +461,7 @@ private:
+     bool barrier_ccu_invalidated_ = false;
+     bool barrier_cche_invalidated_ = false;
+     bool barrier_wfi_done_ = false;
++    bool last_pkt_was_wfi_ = false;  // W12 G11, see last_pkt_was_wfi()
+     // FAST_SUBMIT_END segment drains (upstream 8a563a8 tracking, adapted to the gen8 model):
+     // a CP_REG_TO_MEM / CP_COND_WRITE5 since the last CP_WAIT_MEM_WRITES, and an
+     // LRZ_FLUSH_INVALIDATE / ZPASS_DONE since the last CP_WAIT_FOR_IDLE. Reset per segment.
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index a8df38a..3f49173 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -35,6 +35,17 @@ bool fast_sync_disabled() {
+     return sDisabled;
+ }
+ 
++// W12 G11 WFI dedup off-word (UniXNU/NativeMetal c546e5d6, BSD-2-Clause-Patent):
++// NATIVE_METAL_DISABLE_WFI_DEDUP=1 (boot word nm-wfi-dedup=0, bridged in the .mm) keeps every
++// CP_WAIT_FOR_IDLE, byte-identical to the stream before W12.
++bool wfi_dedup_disabled() {
++    static const bool sDisabled = []() {
++        const char *e = std::getenv("NATIVE_METAL_DISABLE_WFI_DEDUP");
++        return e && e[0] != '\0' && e[0] != '0';
++    }();
++    return sDisabled;
++}
++
+ bool log_fast_sync_enabled() {
+     static const bool sLog = []() {
+         const char *e = std::getenv("NATIVE_METAL_LOG_FAST_SYNC");
+@@ -214,9 +225,14 @@ NmEmitStatus IbWriter::claim_ib1_words(uint32_t count) {
+         return NM_EMIT_ERR_OUT_OF_CAPACITY;
+     }
+     seg.word_count += count;
++    last_pkt_was_wfi_ = false;  // W12 G11: any claimed run; emit_pkt7 sets it again for a bare WFI
+     return NM_EMIT_OK;
+ }
+ 
++bool IbWriter::last_pkt_was_wfi() const {
++    return last_pkt_was_wfi_ && !wfi_dedup_disabled();
++}
++
+ void IbWriter::append_claimed_words(const uint32_t *words, uint32_t count) {
+     if (count <= 8u) {
+         for (uint32_t i = 0; i < count; ++i) batch_.words.push_back(words[i]);
+@@ -825,6 +841,7 @@ NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
+     if (st != NM_EMIT_OK) return st;
+     batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(opcode), static_cast<uint16_t>(count)));
+     if (count > 0u) append_claimed_words(payload, count);
++    last_pkt_was_wfi_ = (opcode == CP_WAIT_FOR_IDLE && count == 0u);  // W12 G11
+     return NM_EMIT_OK;
+ }
+ 
+@@ -874,6 +891,7 @@ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::pair<uint32_t, uint32_t
+         *dst++ = reg_vals[i].second;
+     }
+     seg.word_count += total_dwords;
++    last_pkt_was_wfi_ = false;  // W12 G11: this path writes words without claim_ib1_words
+     return NM_EMIT_OK;
+ }
+ 
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index 850926b..fd622c1 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -1361,8 +1361,10 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+     // A7XX RB_CCU_CNTL (0x8e07) is a non-context static reg requiring WFI + PKT4, NEVER CRB
+     // (Mesa tu_cmd_buffer.cc:2169-2189, golden sub1.txt:500, #214.1).
+     // NM-P3 item 1: with the gen8 FastSync clear syncs the WFI is already satisfied.
++    // W12 G11 (UniXNU/NativeMetal c546e5d6, BSD-2-Clause-Patent): nor when the packet just before is
++    // itself a bare CP_WAIT_FOR_IDLE (both chips; nm-wfi-dedup=0 keeps it).
+     NmEmitStatus st = NM_EMIT_OK;
+-    if (!(fastsync_new && writer.barrier_wfi_done())) {
++    if (!(fastsync_new && writer.barrier_wfi_done()) && !writer.last_pkt_was_wfi()) {
+         st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+         if (st != NM_EMIT_OK) return st;
+     }
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index f8a1c4b..03006ab 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3501,6 +3501,12 @@ __attribute__((constructor)) static void nm_v2_fast_submit_end_bridge(void) {
+     if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_FAST_SUBMIT_END", "nm-fast-submit-end=0"))
+         setenv("NATIVE_METAL_DISABLE_FAST_SUBMIT_END", "1", 0);
+ }
++// W12 G11 WFI dedup (UniXNU/NativeMetal c546e5d6, BSD-2-Clause-Patent): built in and on in the PM4
++// emitter; nm-wfi-dedup=0 on the boot line -> NATIVE_METAL_DISABLE_WFI_DEDUP=1 at dylib load.
++__attribute__((constructor)) static void nm_v2_wfi_dedup_bridge(void) {
++    if (!nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_WFI_DEDUP", "nm-wfi-dedup=0"))
++        setenv("NATIVE_METAL_DISABLE_WFI_DEDUP", "1", 0);
++}
+ // FPSPROG-2 (12 Dec 2026): device spellings for the two emitter switches of this lane, same bridge
+ // shape as above (the gesture lines fit the short boot words, not the exec_env spellings):
+ // nm-compositor-vsc=0 -> NM_A840_COMPOSITOR_VSC=0 (compositor VSC exception off, DESKFPS#2;
+@@ -8446,8 +8452,9 @@ nmv2_ios_root_unlocked:
+                                    nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_RO_PRUNE", "nm-ro-prune=0") ? 1u : 0u,
+                                    nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_SHCACHE_GUARD", "nm-shcache-guard=0") ? 1u : 0u);
+                             // W12 (patches 0145-): the state of each W12 word as this process sees it (log only).
+-                            os_log(nm_v2_os_log(), "nmv2-w12 event_fix=%u",
+-                                   nm_v2_event_fix_on() ? 1u : 0u);
++                            os_log(nm_v2_os_log(), "nmv2-w12 event_fix=%u wfi_dedup=%u",
++                                   nm_v2_event_fix_on() ? 1u : 0u,
++                                   nmxOn("NATIVE_METAL_DISABLE_WFI_DEDUP"));
+                         }
+                     }
+                 }
+-- 
+2.43.0
+
