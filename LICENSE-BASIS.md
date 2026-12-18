@@ -203,6 +203,23 @@ submit leaves the batch's leases unregistered between prepare and the fence bind
 free a BO the submit uses; upstream closes that with G15's fused resolve + pin, which is a large rewrite of
 `rust/native-metal-v2-ffi/src/lib.rs` and `rust/metal-plan`. Both wait for that port.
 
+## W5 patch 0161 (19 Dec 2026, from UniXNU/NativeMetal pull request 74)
+
+Basis `NOTICE` item 29: commits f4e09e78 and 76d563d0 (#74); the files used (`cpp/pm4-a740/src/sysmem_3d.cpp`,
+`cpp/pm4-a740/src/ib_writer.cpp`) carry an SPDX `BSD-2-Clause-Patent` line at those commits and are used under
+BSD-2-Clause-Patent, methods only. Our base files keep their MIT headers. No GPL code is used.
+
+| Patch | Files | Basis |
+|---|---|---|
+| 0161 G27 | `cpp/pm4-a740/src/sysmem_3d.cpp`, `gmem_a740.cpp`, `cpp/pm4-a740/include/pm4_a740/ib_writer.hpp`, `cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h`, `cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp`, `.mm` | sysmem generic clear and pre / post clear sync of f4e09e78, `generic_clear_rect_aligned` of 76d563d0, BSD-2-Clause-Patent; Mesa `tu7_generic_layer_clear` / `tu_emit_resolve_group` (MIT) method; default off |
+
+G28 (stripped binning VS) and G29 (concurrent binning) are not in this series. G28 needs the binning-pass
+VS-only pipeline state that upstream added with pull request 73 (binning draw-state group, VS-only binning
+program, the AIR binning-pass flag), which this series does not have and which upstream gates to the A750; the
+port plan has no row for it. G29: at the pinned Mesa commit concurrent binning is the driconf option
+`tu_allow_concurrent_binning`, off by default for every chip, and no a8xx_gen2 property turns it on; it also
+depends on G15, which is not ported.
+
 ## UniXNU/NativeMetal at f884d7ea60
 
 - No `LICENSE` file in the repository.

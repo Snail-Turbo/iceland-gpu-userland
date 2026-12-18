@@ -290,6 +290,15 @@ LICENSE-BASIS.md.
     methods.
     Copyright (c) 2026, UniXNU contributors (Jelly10086 and the NativeMetal contributors).
 
+29. Patch 0161 (W5) takes methods from UniXNU/NativeMetal pull request 74 (commits f4e09e78 and 76d563d0), from
+    files that carry "SPDX-License-Identifier: BSD-2-Clause-Patent" (cpp/pm4-a740/src/sysmem_3d.cpp and
+    cpp/pm4-a740/src/ib_writer.cpp at those commits), so the material is used under BSD-2-Clause-Patent (text
+    below). The patch is the hardware generic clear of Adreno 840 sysmem passes with its compression-block
+    alignment fallback to the A2D clear (0161, default off, nm-generic-clear=1). Registers, events and the clear
+    sequence follow Mesa's turnip at the pinned Mesa commit (MIT, methods only); block sizes come from this
+    project's own UBWC layout code.
+    Copyright (c) 2026, UniXNU contributors (Jelly10086 and the NativeMetal contributors).
+
 Changes in patches/nativemetal-nm/0001-0059 (no 0013 and 0023 since 8 Dec 2026) are by the iceland project,
 except patch 0036, which is the commit of item 14 by its own author (patch 0001 imports item 2; patch 0025
 ports item 6; patches 0048-0050 restore item 20's code of item 1), and are offered

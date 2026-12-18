@@ -1,0 +1,648 @@
+From dd09fda68933ef4861c4336143dde0a77ec34142 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 01:17:35 +0200
+Subject: [PATCH] W5 G27: A840 sysmem hardware generic clear
+ (nm-generic-clear=1 on, default off)
+
+An Adreno 840 sysmem pass clears its Clear attachments with the hardware
+generic clear: per aspect RB_RESOLVE_CLEAR_COLOR_DW0..3, then the resolve
+setup (RB_RESOLVE_OPERATION type BLIT_EVENT_CLEAR, clear mask 0xF, buffer
+id 0..7 colour / 8 depth / 9 stencil) and run (system buffer info, base,
+pitch, UBWC flag base and pitch, CCU_RESOLVE), inside RM6_DIRECT_RENDER
+with RB_CLEAR_TARGET(CLEAR_MODE_SYSMEM), all in one resolve group closed
+by CCU_END_RESOLVE_GROUP. Before it the cleared CCU partitions are cleaned
+and invalidated (+ CP_WAIT_MEM_WRITES, WFI); after it CCU_RESOLVE_CLEAN
+(+ CP_WAIT_MEM_WRITES, WFI) before the first draw. This replaces one A2D
+CP_BLIT clear per aspect (and its 2D state) at pass begin.
+
+With G05's partial-rect part: a clear of only part of the attachment (the
+render-area clear of iceland 0030) takes the generic clear only when its
+extent ends on the compression-block grid (generic_clear_rect_aligned);
+otherwise, and for every aspect not listed below, the pixel-exact A2D
+clear stays.
+
+Source/Credit: UniXNU/NativeMetal PR #74 f4e09e78 (sysmem generic clear,
+pre/post generic-clear sync) and 76d563d0 (generic_clear_rect_aligned,
+ds_clear_rect_ok), BSD-2-Clause-Patent, method only. Mesa 1b7dfc3d
+tu_clear_blit.cc (tu7_generic_layer_clear = event_blit_setup +
+event_blit_run with BLIT_EVENT_CLEAR, tu_emit_resolve_group,
+pack_blit_event_clear_value) and tu_cmd_buffer.cc (tu7_emit_subpass_clear
+before the MRT / depth state in tu_emit_subpass_begin), MIT, method only.
+
+Adaptation for the A840 (facts read at our Mesa pin 1b7dfc3d):
+- Gate: upstream gates on is_a750(); ours is the A8XX instance only
+  (kPm4Gen8) and the A840 chip id. The A840 entry (a7xx_base, a7xx_gen3,
+  a8xx_base, a8xx_gen2, a8xx_vpc_cache_lg) inherits has_generic_clear =
+  True from a7xx_base, and Mesa runs tu7_emit_subpass_clear for every chip
+  with it, A8XX included. The A830 and the A740 are unchanged.
+- Registers: RB_RESOLVE_CNTL_0, GMEM/SYSTEM_BUFFER_INFO/BASE, PITCH,
+  SYSTEM_FLAG_BUFFER_BASE/PITCH, CLEAR_COLOR_DW0..3 (0x88df..0x88e2),
+  RB_RESOLVE_OPERATION (0x88e3) and RB_CLEAR_TARGET (0x88e4, A7XX- variant,
+  CLEAR_MODE_SYSMEM = 0) have no A8XX variant in a6xx.xml at the pin, so
+  the A8XX offsets are those. The setup/run is our gen8 GMEM store
+  sequence (emit_resolve_mem_blit, which already carries the A840 UBWC
+  checks and the D32S8 stencil plane) with a clear-mask argument; existing
+  callers pass 0 and emit the same words as before.
+- Events from Mesa's A8XX table: FD_CCU_CLEAN_BLIT_CACHE = CCU_RESOLVE_CLEAN,
+  CCU_CLEAN/INVALIDATE_COLOR/DEPTH, CCU_END_RESOLVE_GROUP (every chip but
+  A6XX), written as CP_EVENT_WRITE7 (EV_WRITE_USER_32B, EV_DST_RAM).
+- Sync: upstream cleans only dirty CCU domains; our gen8 writer keeps no
+  dirty-domain record, so the pre-clear clean + invalidate of the cleared
+  partitions is unconditional.
+- Block alignment from our fdl6 port: UBWC blocks from
+  nm_a740_compute_ubwc4_layout (Mesa fdl6_get_ubwc_blockwidth for the
+  format), TILE6_3 at the 16x4 resolve granularity, linear none.
+- Kept on A2D: RGB9E5 (R2D_INT32 clear); RG8 formats, because the A840
+  carries QCTDD12766770 (set in a7xx_gen3, not reset by a8xx_base or
+  a8xx_gen2: Mesa's R8G8 generic fast-clear quirk); Depth24Stencil8 (one
+  packed plane, combined A2D clear with aspect masks); linear colour with a
+  pitch not a multiple of 64 bytes; MSAA passes (their clears are refused
+  before this point as before); a stencil target that is not TILE6_3 or
+  whose plane size differs from its attachment size.
+- Default off per O4 (high risk): code default 0, on with the boot word
+  nm-generic-clear=1 (bridged at dylib load like nm-ws-offload) or
+  NATIVE_METAL_GENERIC_CLEAR=1. Off, the A840 stream is the W4 stream byte
+  for byte.
+
+Counters: nm_pm4_a8xx_get_generic_clear_stats (enabled, hw_clears,
+fallback_clears); the WindowServer 10 s stats log prints
+"nmv2-w5 generic_clear=%u binvs_strip=%u concurrent_bin=%u" after the
+nmv2-w4 line and "nmv2-w5-clear on=%u hw=%llu fallback=%llu".
+binvs_strip and concurrent_bin are always 0: G28 and G29 are not ported
+in this series.
+
+Test: a8xx_perf_rules_test genclear-on / genclear-off (A840 colour linear
+and UBWC, D16, D32F, UBWC D32F, D24S8, depth loaded, render-area clears on
+and off the block grid, load-only; A830 and A740 unchanged).
+---
+ cpp/pm4-a740/include/pm4_a740/ib_writer.hpp   |   8 +
+ cpp/pm4-a740/src/gmem_a740.cpp                |  37 +++-
+ cpp/pm4-a740/src/sysmem_3d.cpp                | 193 +++++++++++++++++-
+ cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h |  11 +
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   | 113 +++++++++-
+ .../NativeAdrenoMetalV2.mm                    |  24 +++
+ 6 files changed, 378 insertions(+), 8 deletions(-)
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index 9d3ecd6f6ea5..e8a209d05318 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -524,6 +524,14 @@ NmEmitStatus emit_sysmem_ds_msaa_resolve(IbWriter &writer,
+                                          const NmRenderPassAttachmentDesc &dst_1x,
+                                          uint32_t render_w, uint32_t render_h,
+                                          uint32_t sample_count, bool is_stencil);
++// W5 G27 (gmem_a740.cpp, gen8 sysmem pass begin only): hardware generic clear of one attachment aspect
++// (0 colour, 1 depth, 2 stencil) over [0, width) x [0, height) with BLIT_EVENT_CLEAR + CCU_RESOLVE; the caller
++// owns the CCU syncs and the closing CCU_END_RESOLVE_GROUP.
++NmEmitStatus emit_sysmem_generic_clear(IbWriter &writer, const NmRenderPassAttachmentDesc &att,
++                                       uint32_t aspect, uint32_t buffer_id,
++                                       const uint32_t clear_vals[4], uint32_t width, uint32_t height);
++void pack_sysmem_generic_clear_value(uint16_t fmt, const uint32_t clear_bits[4], uint32_t out_dw[4]);
++bool sysmem_generic_clear_color_format_ok(uint16_t fmt);
+ 
+ // Dynamic render-encoder state category bitmask for emit_metal_default_dynamic_state()
+ // and per-tile GMEM dynamic state reset (avoids re-emitting untouched categories on tiles k >= 1).
+diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
+index ed1602f18609..9fdcf2a0dc42 100644
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -901,7 +901,8 @@ NmEmitStatus emit_resolve_mem_blit(nm::pm4::IbWriter &writer,
+                                    uint32_t scissor_x0,
+                                    uint32_t scissor_y0,
+                                    uint32_t scissor_x2,
+-                                   uint32_t scissor_y2) {
++                                   uint32_t scissor_y2,
++                                   uint32_t clear_mask = 0u) {
+     bool gmem_msaa_disable = true;
+     const auto gmem_hw_samples = map_gmem_samples(gmem_sample_count ? gmem_sample_count : 1u, gmem_msaa_disable);
+     bool sys_msaa_disable = true;
+@@ -1027,7 +1028,7 @@ NmEmitStatus emit_resolve_mem_blit(nm::pm4::IbWriter &writer,
+         // Mesa tu_clear_blit.cc:2416-2420 (#240.2): integer & depth/stencil resolves pick sample 0.
+         .sample_0 = is_ds || is_pure_int,
+         .depth = is_ds,
+-        .clear_mask = 0u,
++        .clear_mask = clear_mask,
+         .buffer_id = buffer_id,
+     ));
+     if (st != NM_EMIT_OK) return st;
+@@ -1659,6 +1660,38 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
+ 
+ namespace nm::pm4 {
+ 
++// W5 G27 hardware generic clear of one sysmem attachment aspect (UniXNU/NativeMetal PR #74 f4e09e78,
++// BSD-2-Clause-Patent, method; Mesa 1b7dfc3d tu_clear_blit.cc tu7_generic_layer_clear = event_blit_setup +
++// event_blit_run with BLIT_EVENT_CLEAR, MIT). The caller runs inside RM6_DIRECT_RENDER after
++// RB_CLEAR_TARGET(CLEAR_MODE_SYSMEM). Same RB_RESOLVE_* sequence our gen8 GMEM load/store already emits
++// (emit_resolve_mem_blit), with the clear value and the clear mask added: RB_RESOLVE_GMEM_BUFFER_BASE is 0
++// in sysmem mode and one sample (the sysmem pass begin refuses clears of MSAA attachments).
++NmEmitStatus emit_sysmem_generic_clear(IbWriter &writer, const NmRenderPassAttachmentDesc &att,
++                                       uint32_t aspect, uint32_t buffer_id,
++                                       const uint32_t clear_vals[4], uint32_t width, uint32_t height) {
++    if (width == 0u || height == 0u || aspect > 2u) return NM_EMIT_ERR_INVALID_ARGUMENT;
++    NmEmitStatus st = writer.emit_pkt4(REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0, clear_vals, 4);
++    if (st != NM_EMIT_OK) return st;
++    const ResolveClearAspect a = (aspect == 0u) ? ResolveClearAspect::Color
++                                 : (aspect == 1u) ? ResolveClearAspect::Depth
++                                                  : ResolveClearAspect::Stencil;
++    return emit_resolve_mem_blit(writer, att, 0u /* gmem_offset */, 1u, 1u, buffer_id, a, BLIT_EVENT_CLEAR,
++                                 0u, 0u, width - 1u, height - 1u, 0xFu /* aspect_write_mask_generic_clear */);
++}
++
++// W5 G27: the clear value of a colour / D16 / D32 attachment as RB_RESOLVE_CLEAR_COLOR_DW0..3 takes it
++// (the packing our gen8 GMEM clear already uses; Mesa pack_blit_event_clear_value).
++void pack_sysmem_generic_clear_value(uint16_t fmt, const uint32_t clear_bits[4], uint32_t out_dw[4]) {
++    pack_resolve_clear_color(fmt, clear_bits, out_dw);
++}
++
++// W5 G27: 1 when the gen8 event blit has a colour format for fmt (else the A2D clear is kept).
++bool sysmem_generic_clear_color_format_ok(uint16_t fmt) {
++    enum a3xx_color_swap sw = WZYX;
++    bool srgb = false;
++    return map_gmem_color_format(fmt, sw, srgb) != FMT6_NONE;
++}
++
+ uint32_t pack_rgb9e5(float r, float g, float b) {
+     constexpr uint32_t kMantissaBits = 9u;
+     constexpr int32_t kExpBias = 15;
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index fd622c13d7d5..d245616b73e0 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -9,12 +9,17 @@
+ #include "pm4_a740/ubwc_a740.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <bit>
+ #include <cmath>
+ #include <cstdlib>
+ #include <cstring>
+ #include <vector>
+ 
++#if NM_PM4_GEN8
++#include "pm4_a8xx/pm4_a8xx_cabi.h"  // A8XX instance only: NmPm4GenericClearStats (W5 G27)
++#endif
++
+ namespace {
+ // iceland NMUP7 (0047): upstream bd92010 draws with USE_VISIBILITY for its A7XX HW VSC path; gen8 has no
+ // HW VSC here and keeps f884d7e's IGNORE_VISIBILITY.
+@@ -54,11 +59,76 @@ bool a840_lrz_dir_enabled() {
+         return enabled;
+     }
+ }
++
++// W5 G27 (UniXNU/NativeMetal PR #74 f4e09e78 + 76d563d0, BSD-2-Clause-Patent, method): the Adreno 840 sysmem pass
++// clears its Clear attachments with the hardware generic clear (BLIT_EVENT_CLEAR in CLEAR_MODE_SYSMEM) instead of
++// A2D CP_BLITs. Mesa 1b7dfc3d enables it for our chip: has_generic_clear = True in a7xx_base, which the A840 entry
++// (a7xx_base + a7xx_gen3 + a8xx_base + a8xx_gen2) inherits, and tu_emit_subpass_begin runs tu7_emit_subpass_clear
++// for every chip with it, A8XX included. High risk (O4): code default 0; NATIVE_METAL_GENERIC_CLEAR=1 (boot word
++// nm-generic-clear=1, bridged in the ObjC runtime) turns it on. Off, and on every A7XX stream, the stream is the
++// W4 stream byte for byte.
++bool a840_generic_clear_enabled() {
++    if constexpr (!nm::kPm4Gen8) {
++        return false;
++    } else {
++        static const bool enabled = []() {
++            const char *env = std::getenv("NATIVE_METAL_GENERIC_CLEAR");
++            return env && env[0] == '1';
++        }();
++        return enabled;
++    }
++}
+ }  // namespace
+ 
+ namespace nm::pm4 {
++// W5 G27 path counters (lifetime, never reset; read by nm_pm4_a8xx_get_generic_clear_stats): attachment aspects
++// cleared by the hardware generic clear, and Clear aspects that stayed on the A2D clear while the word was on.
++std::atomic<uint64_t> g_pm4_generic_clear_hw{0};
++std::atomic<uint64_t> g_pm4_generic_clear_fallback{0};
+ namespace {
+ 
++// W5 G27, with the partial-rect part of G05 (UniXNU/NativeMetal 76d563d0 generic_clear_rect_aligned,
++// BSD-2-Clause-Patent, method): a clear that covers only part of the attachment (the Adreno 840 sysmem clear of the
++// render area, iceland 0030) takes the generic clear only when its extent ends on a compression-block boundary, so
++// the hardware clear never writes a partial UBWC block; otherwise the pixel-exact A2D clear stays. The UBWC block
++// size is our fdl6 port's (nm_a740_compute_ubwc4_layout = Mesa fdl6_get_ubwc_blockwidth for the format), TILE6_3 uses
++// the 16x4 resolve granularity (NM_A740_GMEM_ALIGN_W/H), linear surfaces have no block.
++bool generic_clear_rect_aligned(const NmRenderPassAttachmentDesc &att, uint32_t clear_w, uint32_t clear_h) {
++    if (clear_w == att.width && clear_h == att.height) return true;
++    if (att.layout == NM_LAYOUT_UBWC_4) {
++        NmA740Ubwc4Layout u{};
++        if (nm_a740_compute_ubwc4_layout(att.width, att.height, att.pixel_format, 1u, 1u, 1u, &u) != NM_EMIT_OK ||
++            u.block_width == 0u || u.block_height == 0u) {
++            return false;
++        }
++        return (clear_w % u.block_width) == 0u && (clear_h % u.block_height) == 0u;
++    }
++    if (att.layout == NM_LAYOUT_TILED_6_3) {
++        return (clear_w % 16u) == 0u && (clear_h % 4u) == 0u;
++    }
++    return true;
++}
++
++// W5 G27: colour formats the generic clear takes. RGB9E5 keeps the A2D R2D_INT32 clear; RG8 keeps A2D because the
++// A840 carries QCTDD12766770 (set in a7xx_gen3, not cleared by a8xx_base/a8xx_gen2 at the Mesa pin), Mesa's
++// "R8G8 fast-clear value may fault" quirk for generic clears.
++bool generic_clear_color_ok(const NmRenderPassAttachmentDesc &att) {
++    switch (att.pixel_format) {
++        case NM_FMT_NONE:
++        case NM_FMT_RGB9E5_FLOAT:
++        case NM_FMT_RG8_UNORM:
++        case NM_FMT_RG8_UNORM_SRGB:
++        case NM_FMT_RG8_SNORM:
++        case NM_FMT_RG8_UINT:
++        case NM_FMT_RG8_SINT:
++            return false;
++        default:
++            break;
++    }
++    if (att.layout == NM_LAYOUT_LINEAR && (att.stride_bytes & 63u) != 0u) return false;
++    return sysmem_generic_clear_color_format_ok(att.pixel_format);
++}
++
+ float linear_to_srgb_f32(float c) {
+     if (!(c > 0.0f)) return 0.0f;
+     if (c >= 1.0f) return 1.0f;
+@@ -1032,6 +1102,51 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         return clear_render_area ? std::min(att_h, pl.render_height) : att_h;
+     };
+ 
++    // W5 G27: which Clear aspects take the hardware generic clear (emitted after RM6_DIRECT_RENDER below); the
++    // A2D clears that follow skip them. Word off (or any A7XX / non-A840 stream): none, so nothing below changes.
++    const bool use_generic_clear = a840_generic_clear_enabled() && writer.is_a840();
++    bool color_generic[8]{};
++    bool any_color_generic = false;
++    bool z_generic = false;
++    bool s_generic = false;
++    const NmRenderPassAttachmentDesc *stencil_att = nullptr;
++    if (use_generic_clear) {
++        uint64_t fallback = 0u;
++        for (uint32_t i = 0; i < pl.color_count; ++i) {
++            const auto &att = pl.colors[i];
++            if (att.pixel_format == NM_FMT_NONE || att.load_action != NM_LOAD_ACTION_CLEAR) continue;
++            if (generic_clear_color_ok(att) &&
++                generic_clear_rect_aligned(att, clear_w(att.width), clear_h(att.height))) {
++                color_generic[i] = true;
++                any_color_generic = true;
++            } else {
++                ++fallback;
++            }
++        }
++        if (pl.has_depth_stencil) {
++            const auto &ds = pl.depth_stencil;
++            // Depth24Stencil8 (one packed plane, aspect masks) keeps its A2D clear.
++            const bool d24s8 = (ds.pixel_format == NM_FMT_DEPTH24_STENCIL8);
++            if (!ds_is_s8_only && ds.load_action == NM_LOAD_ACTION_CLEAR) {
++                z_generic = !d24s8 && ds.layout != NM_LAYOUT_LINEAR &&
++                            (ds.pixel_format == NM_FMT_DEPTH16_UNORM || ds.pixel_format == NM_FMT_DEPTH32_FLOAT ||
++                             ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) &&
++                            generic_clear_rect_aligned(ds, clear_w(ds.width), clear_h(ds.height));
++                if (!z_generic) ++fallback;
++            }
++            if (ds_has_stencil && ds_s_load == NM_LOAD_ACTION_CLEAR) {
++                stencil_att = ds_has_sep_stencil ? sep_stencil : &ds;
++                s_generic = !d24s8 && stencil_att != nullptr && stencil_att->layout == NM_LAYOUT_TILED_6_3 &&
++                            (stencil_att->pixel_format == NM_FMT_STENCIL8 ||
++                             stencil_att->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) &&
++                            ds_stencil_w == stencil_att->width && ds_stencil_h == stencil_att->height &&
++                            generic_clear_rect_aligned(*stencil_att, clear_w(ds_stencil_w), clear_h(ds_stencil_h));
++                if (!s_generic) ++fallback;
++            }
++        }
++        if (fallback > 0u) g_pm4_generic_clear_fallback.fetch_add(fallback, std::memory_order_relaxed);
++    }
++
+     // 1. Emit A2D clear for any color attachment with NM_LOAD_ACTION_CLEAR before RM6_DIRECT_RENDER
+     //    (exact pattern from golden 07_api_boundary__pid2909__sub1.txt:775-890 & 07_api_boundary__pid2909__sub9.txt:1958-2026).
+     bool emitted_clear = false;
+@@ -1039,7 +1154,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+     const bool fastsync_new = writer.a840_fastsync_active();
+     for (uint32_t i = 0; i < pl.color_count; ++i) {
+         const auto &att = pl.colors[i];
+-        if (att.pixel_format == NM_FMT_NONE || att.load_action != NM_LOAD_ACTION_CLEAR) {
++        if (att.pixel_format == NM_FMT_NONE || att.load_action != NM_LOAD_ACTION_CLEAR || color_generic[i]) {
+             continue;
+         }
+         if (fastsync_new && !emitted_clear && !writer.barrier_wfi_done()) {
+@@ -1155,11 +1270,11 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         pl.has_depth_stencil && !ds_is_s8_only && pl.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR;
+     const bool will_s_clear =
+         pl.has_depth_stencil && ds_has_stencil && ds_s_load == NM_LOAD_ACTION_CLEAR;
+-    if (fastsync_new && (will_z_clear || will_s_clear)) {
++    if (fastsync_new && ((will_z_clear && !z_generic) || (will_s_clear && !s_generic))) {
+         NmEmitStatus pre_st = writer.emit_a840_sysmem_pre_ds_clear_sync();
+         if (pre_st != NM_EMIT_OK) return pre_st;
+     }
+-    if (pl.has_depth_stencil && !ds_is_s8_only &&
++    if (pl.has_depth_stencil && !ds_is_s8_only && !z_generic &&
+         (pl.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR ||
+          (ds_is_d24s8_clear && ds_s_load == NM_LOAD_ACTION_CLEAR))) {
+         const auto &ds = pl.depth_stencil;
+@@ -1261,7 +1376,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+         st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
+         if (st != NM_EMIT_OK) return st;
+     }
+-    if (pl.has_depth_stencil && ds_has_stencil && ds_s_load == NM_LOAD_ACTION_CLEAR &&
++    if (pl.has_depth_stencil && ds_has_stencil && ds_s_load == NM_LOAD_ACTION_CLEAR && !s_generic &&
+         pl.depth_stencil.pixel_format != NM_FMT_DEPTH24_STENCIL8) {
+         // Mesa tu_clear_blit.cc:186,400,5384: Sysmem S8 clear uses A2D FMT6_8_UINT / R2D_INT8 / TILE6_3.
+         const uint32_t d_w = clear_w(ds_stencil_w ? ds_stencil_w : pl.render_width);
+@@ -1531,6 +1646,66 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+     st = writer.emit_pkt7(CP_EVENT_WRITE7, &w_lrz_q, 1);
+     if (st != NM_EMIT_OK) return st;
+ 
++    // W5 G27: hardware generic clears, inside RM6_DIRECT_RENDER with RB_CLEAR_TARGET(CLEAR_MODE_SYSMEM) set above and
++    // before the MRT / depth state, as Mesa tu_emit_subpass_begin runs tu7_emit_subpass_clear before tu6_emit_zs /
++    // tu6_emit_mrt / tu6_emit_render_cntl. One resolve group: colour buffer ids 0..7 in order, depth 0x8, stencil 0x9
++    // (tu_resolve_group_include_buffer), closed by CCU_END_RESOLVE_GROUP (tu_emit_resolve_group). The clear bypasses
++    // CCU, so the cleared CCU partitions are cleaned and invalidated first (Mesa tu_clear_attachments_generic flushes
++    // them + WFI; our gen8 writer keeps no dirty-domain record, so the sync is unconditional) and the blit cache is
++    // cleaned after (Mesa FD_CCU_CLEAN_BLIT_CACHE = CCU_RESOLVE_CLEAN in the A8XX event table) before any draw.
++    if (any_color_generic || z_generic || s_generic) {
++        const auto ev7 = [&](enum vgt_event_type ev) -> NmEmitStatus {
++            const auto e = CP_EVENT_WRITE7_0(.event = ev, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
++            const uint32_t w = static_cast<uint32_t>(e.value);
++            return writer.emit_pkt7(CP_EVENT_WRITE7, &w, 1);
++        };
++        const bool gen_ds = z_generic || s_generic;
++        if (any_color_generic && (st = ev7(CCU_CLEAN_COLOR)) != NM_EMIT_OK) return st;
++        if (gen_ds && (st = ev7(CCU_CLEAN_DEPTH)) != NM_EMIT_OK) return st;
++        if (any_color_generic && (st = ev7(CCU_INVALIDATE_COLOR)) != NM_EMIT_OK) return st;
++        if (gen_ds && (st = ev7(CCU_INVALIDATE_DEPTH)) != NM_EMIT_OK) return st;
++        st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++        if (st != NM_EMIT_OK) return st;
++
++        uint64_t hw = 0u;
++        uint32_t color_buf_id = 0u;
++        for (uint32_t i = 0; i < pl.color_count; ++i) {
++            if (!color_generic[i]) continue;
++            const auto &att = pl.colors[i];
++            uint32_t vals[4] = {0u, 0u, 0u, 0u};
++            pack_sysmem_generic_clear_value(att.pixel_format, att.clear_value, vals);
++            st = emit_sysmem_generic_clear(writer, att, 0u, (color_buf_id++) % 8u, vals,
++                                           clear_w(att.width), clear_h(att.height));
++            if (st != NM_EMIT_OK) return st;
++            ++hw;
++        }
++        if (z_generic) {
++            const auto &ds = pl.depth_stencil;
++            uint32_t vals[4] = {0u, 0u, 0u, 0u};
++            pack_sysmem_generic_clear_value(ds.pixel_format, ds.clear_value, vals);
++            st = emit_sysmem_generic_clear(writer, ds, 1u, 0x8u, vals, clear_w(ds.width), clear_h(ds.height));
++            if (st != NM_EMIT_OK) return st;
++            ++hw;
++        }
++        if (s_generic) {
++            // Mesa pack_blit_event_clear_value PIPE_FORMAT_S8_UINT: DW0 = stencil.
++            const uint32_t vals[4] = {pl.stencil_clear_value & 0xFFu, 0u, 0u, 0u};
++            st = emit_sysmem_generic_clear(writer, *stencil_att, 2u, 0x9u, vals,
++                                           clear_w(ds_stencil_w), clear_h(ds_stencil_h));
++            if (st != NM_EMIT_OK) return st;
++            ++hw;
++        }
++        if ((st = ev7(CCU_END_RESOLVE_GROUP)) != NM_EMIT_OK) return st;
++        if ((st = ev7(CCU_RESOLVE_CLEAN)) != NM_EMIT_OK) return st;
++        st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
++        if (st != NM_EMIT_OK) return st;
++        st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
++        if (st != NM_EMIT_OK) return st;
++        g_pm4_generic_clear_hw.fetch_add(hw, std::memory_order_relaxed);
++    }
++
+     // Emit PKT4-only renderpass control registers via PKT4 (matching golden Turnip 100%).
+     const struct fd_reg_pair rp_pkt4[] = {
+         rb_render,
+@@ -4892,3 +5067,13 @@ NmEmitStatus emit_oq_epilogue(IbWriter &writer, uint64_t oq_scratch_va, uint64_t
+ }
+ 
+ } // namespace nm::pm4
++
++#if NM_PM4_GEN8
++extern "C" void nm_pm4_a8xx_get_generic_clear_stats(NmPm4GenericClearStats *out_stats) {
++    if (!out_stats) return;
++    out_stats->enabled = a840_generic_clear_enabled() ? 1u : 0u;
++    out_stats->reserved = 0u;
++    out_stats->hw_clears = nm::pm4::g_pm4_generic_clear_hw.load(std::memory_order_relaxed);
++    out_stats->fallback_clears = nm::pm4::g_pm4_generic_clear_fallback.load(std::memory_order_relaxed);
++}
++#endif
+diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+index 3356825d048d..076ad4fee599 100644
+--- a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
++++ b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+@@ -127,6 +127,17 @@ typedef struct NmPm4A840ZeroDrawStats {
+     uint64_t gmem_tiles;
+ } NmPm4A840ZeroDrawStats;
+ void nm_pm4_a8xx_get_a840_zero_draw(NmPm4A840ZeroDrawStats *out_stats);
++/* W5 G27: the Adreno 840 sysmem hardware generic clear. enabled: NATIVE_METAL_GENERIC_CLEAR=1 (boot word
++ * nm-generic-clear=1; default 0). hw_clears: attachment aspects (colour / depth / stencil) cleared by
++ * BLIT_EVENT_CLEAR in CLEAR_MODE_SYSMEM; fallback_clears: Clear aspects that kept the A2D clear while enabled
++ * (format, Depth24Stencil8, or a partial rect off the compression-block grid). Lifetime counters, never reset. */
++typedef struct NmPm4GenericClearStats {
++    uint32_t enabled;
++    uint32_t reserved;
++    uint64_t hw_clears;
++    uint64_t fallback_clears;
++} NmPm4GenericClearStats;
++void nm_pm4_a8xx_get_generic_clear_stats(NmPm4GenericClearStats *out_stats);
+ void nm_pm4_a8xx_reset_pass_emit_stats(void);
+ void nm_pm4_a8xx_profile_arm(uint64_t ts_bo_va, uint32_t max_slots);
+ uint32_t nm_pm4_a8xx_profile_take(NmPm4PassProfileEntry *out_entries, uint32_t max_entries,
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index aee698bb77fa..66b1150e44e4 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -107,6 +107,8 @@
+ //   profext-off only that case, with no switch set (default off: no extra entry or timestamp)
+ //   ccuguard-on  only the W3 G12 CCU clean-before-invalidate cases, with no switch set
+ //   ccuguard-off only those cases, with only NATIVE_METAL_DISABLE_CCU_GUARD=1 set (stream before W3)
++//   genclear-on  only the W5 G27 hardware generic clear cases, with NATIVE_METAL_GENERIC_CLEAR=1 set
++//   genclear-off only those cases, with no switch set (default off: the W4 stream, A2D clears only)
+ // The switches are read once per process, so the states are separate runs.
+ //
+ // Framebuffer-fetch drain (iceland 0038; lenzhang/UniXNU-xiaomipad8pro Turnip patch 0007, MIT): in an A840 sysmem
+@@ -3492,6 +3494,101 @@ void test_ccu_guard(bool on) {
+     }
+ }
+ 
++// W5 G27 hardware generic clear of A840 sysmem passes (NATIVE_METAL_GENERIC_CLEAR=1, boot word nm-generic-clear=1;
++// default 0). Per case: RB_RESOLVE_OPERATION writes of type BLIT_EVENT_CLEAR (2) = hardware clears, GRAS_A2D_DEST_BR
++// writes (A8XX 0x8506, A7XX 0x8406) = A2D clears, and the nm_pm4_a8xx_get_generic_clear_stats deltas.
++// genclear-off (no switch): no generic clear anywhere, counters 0 (the stream is W4's; the byte comparison against
++// the W4 build is done by the caller on the batches written to [batch-dir]). genclear-on (the caller sets
++// NATIVE_METAL_GENERIC_CLEAR=1): eligible A840 aspects take the generic clear, the rest keep A2D, the A830 and the
++// A740 are unchanged.
++void test_generic_clear(bool on, const char *batch_dir) {
++    constexpr uint32_t kA840 = 0x44050a31u, kA830 = NM_ADRENO830_CHIP_ID, kA740 = 0x43050a01u;
++    constexpr uint32_t Y = NM_RENDER_MODE_SYSMEM, C = NM_LOAD_ACTION_CLEAR, L = NM_LOAD_ACTION_LOAD;
++    NmPm4GenericClearStats s0{};
++    nm_pm4_a8xx_get_generic_clear_stats(&s0);
++    CHECK(s0.enabled == (on ? 1u : 0u), "generic clear enabled=%u, want %u", s0.enabled, on ? 1u : 0u);
++    struct {
++        const char *tag;
++        uint32_t chip;
++        bool gen8;
++        Pass pass;
++        bool scissored;
++        uint32_t want_hw_on, want_a2d_on, want_fb_on; // with the word on (A840 only; off: hw 0, fallback 0)
++        uint32_t want_a2d_off;
++    } const cases[] = {
++        {"a840_lin_256", kA840, true, {Y, 256, 256, 1, C}, true, 1, 0, 0, 1},
++        {"a840_ubwc_256", kA840, true, {Y, 256, 256, 1, C, true}, true, 1, 0, 0, 1},
++        {"a840_lin_d32f_256", kA840, true, {Y, 256, 256, 1, C, false, true}, true, 2, 0, 0, 2},
++        {"a840_ubwc_ubwcd32f_256", kA840, true,
++         {Y, 256, 256, 1, C, true, true, false, 0, 0, NM_FMT_DEPTH32_FLOAT, true}, true, 2, 0, 0, 2},
++        {"a840_lin_d16_256", kA840, true,
++         {Y, 256, 256, 1, C, false, true, false, 0, 0, NM_FMT_DEPTH16_UNORM}, true, 2, 0, 0, 2},
++        // Depth24Stencil8 keeps its combined A2D clear (one A2D, two fallback aspects: depth and stencil); the
++        // colour takes the generic clear.
++        {"a840_lin_d24s8_256", kA840, true,
++         {Y, 256, 256, 1, C, false, true, false, 0, 0, NM_FMT_DEPTH24_STENCIL8}, true, 1, 1, 2, 2},
++        // Depth loaded: colour only.
++        {"a840_lin_dload_256", kA840, true, {Y, 256, 256, 1, C, false, true, true}, true, 1, 0, 0, 1},
++        // Render-area clears (iceland 0030): linear has no block, 31x29 is fine; UBWC 31x29 is off the 16x4
++        // BGRA8 block grid (A2D keeps it pixel exact); UBWC 32x16 is on it.
++        {"a840_lin_31x29_of64", kA840, true, {Y, 31, 29, 1, C, false, false, false, 64, 64}, true, 1, 0, 0, 1},
++        {"a840_ubwc_31x29_of64", kA840, true, {Y, 31, 29, 1, C, true, false, false, 64, 64}, true, 0, 1, 1, 1},
++        {"a840_ubwc_32x16_of64", kA840, true, {Y, 32, 16, 1, C, true, false, false, 64, 64}, true, 1, 0, 0, 1},
++        // The depth target of a 31x29 render area: TILED_6_3 at 16x4 granularity, off the grid.
++        {"a840_lin_d32f_31x29_of64", kA840, true, {Y, 31, 29, 1, C, false, true, false, 64, 64}, true, 1, 1, 1, 2},
++        // Load: no clear at all.
++        {"a840_lin_load_256", kA840, true, {Y, 256, 256, 1, L}, true, 0, 0, 0, 0},
++        {"a830_lin_256", kA830, true, {Y, 256, 256, 1, C}, true, 0, 1, 0, 1},
++        {"a740_lin_256", kA740, false, {Y, 256, 256, 1, C}, true, 0, 1, 0, 1},
++    };
++    for (const auto &k : cases) {
++        NmPm4GenericClearStats a{}, b{};
++        nm_pm4_a8xx_get_generic_clear_stats(&a);
++        const std::vector<uint8_t> batch = make_batch(k.pass, k.scissored);
++        if (batch_dir) {
++            const std::string path = std::string(batch_dir) + "/genclear_" + k.tag + ".batch";
++            std::FILE *f = std::fopen(path.c_str(), "wb");
++            CHECK(f && std::fwrite(batch.data(), 1, batch.size(), f) == batch.size(), "write %s", path.c_str());
++            if (f) std::fclose(f);
++        }
++        std::vector<uint32_t> words;
++        const NmEmitStatus st = emit(k.chip, k.gen8, batch, &words);
++        CHECK(st == NM_EMIT_OK && !words.empty(), "%s: emit rc=%d [%s]", k.tag, static_cast<int>(st),
++              k.gen8 ? nm_pm4_a8xx_last_error_detail() : nm_pm4_a740_last_error_detail());
++        nm_pm4_a8xx_get_generic_clear_stats(&b);
++        const uint32_t reg_dest_br = k.gen8 ? 0x8506u : 0x8406u;
++        uint32_t hw = 0, a2d = 0;
++        for (const auto &r : reg_writes(words)) {
++            if (r.first == REG_A6XX_RB_RESOLVE_OPERATION &&
++                ((r.second & A6XX_RB_RESOLVE_OPERATION_TYPE__MASK) >> A6XX_RB_RESOLVE_OPERATION_TYPE__SHIFT) ==
++                    BLIT_EVENT_CLEAR) {
++                ++hw;
++            }
++            if (r.first == reg_dest_br) ++a2d;
++        }
++        const std::vector<Op> ops = decode_pkt7(words);
++        uint32_t end_group = 0;
++        for (const auto &op : ops) {
++            if (op.opcode == CP_EVENT_WRITE7 && op.event == CCU_END_RESOLVE_GROUP) ++end_group;
++        }
++        const uint64_t dhw = b.hw_clears - a.hw_clears, dfb = b.fallback_clears - a.fallback_clears;
++        const uint32_t want_hw = on ? k.want_hw_on : 0u;
++        const uint32_t want_a2d = on ? k.want_a2d_on : k.want_a2d_off;
++        const uint32_t want_fb = on ? k.want_fb_on : 0u;
++        CHECK(hw == want_hw && a2d == want_a2d && dhw == want_hw && dfb == want_fb,
++              "%s: generic=%u a2d=%u counters hw+%llu fallback+%llu; want generic=%u a2d=%u hw+%u fallback+%u", k.tag,
++              hw, a2d, static_cast<unsigned long long>(dhw), static_cast<unsigned long long>(dfb), want_hw, want_a2d,
++              want_hw, want_fb);
++        if (hw > 0u) {
++            CHECK(end_group >= 1u, "%s: generic clear without CCU_END_RESOLVE_GROUP", k.tag);
++        }
++        std::printf("%-28s generic_clear=%u: hw clears=%u A2D clears=%u end_group=%u words=%zu (counter hw+%llu "
++                    "fallback+%llu)\n",
++                    k.tag, on ? 1u : 0u, hw, a2d, end_group, words.size(), static_cast<unsigned long long>(dhw),
++                    static_cast<unsigned long long>(dfb));
++    }
++}
++
+ int main(int argc, char **argv) {
+     static const char *const kModes[] = {"on",        "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
+                                          "fsync-on",  "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm",
+@@ -3502,14 +3599,14 @@ int main(int argc, char **argv) {
+                                          "hazard-on", "hazard-off", "scoped-on", "scoped-off",
+                                          "cleanonly-on", "cleanonly-off", "fastsub-on", "fastsub-off",
+                                          "present-on", "present-off", "profext-on", "profext-off",
+-                                         "ccuguard-on", "ccuguard-off"};
++                                         "ccuguard-on", "ccuguard-off", "genclear-on", "genclear-off"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+         std::fprintf(stderr,
+                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+                      "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
+-                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off|ccuguard-on|ccuguard-off [batch-dir]\n",
++                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off|ccuguard-on|ccuguard-off|genclear-on|genclear-off [batch-dir]\n",
+                      argv[0]);
+         return 2;
+     }
+@@ -3785,6 +3882,18 @@ int main(int argc, char **argv) {
+     }
+     // W3 G12: ccuguard-on / ccuguard-off run only the CCU clean-before-invalidate cases (the caller sets
+     // NATIVE_METAL_DISABLE_CCU_GUARD=1 for ccuguard-off; read once per process).
++    // W5 G27: genclear-on / genclear-off run only the hardware generic clear cases (the caller sets
++    // NATIVE_METAL_GENERIC_CLEAR=1 for genclear-on; read once per process). [batch-dir] receives the case batches.
++    const bool genclear_on = std::strcmp(argv[1], "genclear-on") == 0;
++    if (genclear_on || std::strcmp(argv[1], "genclear-off") == 0) {
++        test_generic_clear(genclear_on, argc == 3 ? argv[2] : nullptr);
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: A840 sysmem hardware generic clear %s\n", argv[1]);
++        return 0;
++    }
+     const bool ccuguard_on = std::strcmp(argv[1], "ccuguard-on") == 0;
+     const bool ccuguard_off = std::strcmp(argv[1], "ccuguard-off") == 0;
+     if (ccuguard_on || ccuguard_off) {
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index a98a31101a22..d0aeaebb1405 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3566,6 +3566,13 @@ __attribute__((constructor)) static void nm_v2_ws_offload_bridge(void) {
+     if (getenv("NATIVE_METAL_WS_OFFLOAD") == nullptr && nm_v2_boot_word_present("nm-ws-offload=1"))
+         setenv("NATIVE_METAL_WS_OFFLOAD", "1", 0);
+ }
++// W5 G27 Adreno 840 sysmem hardware generic clear (UniXNU/NativeMetal PR #74 f4e09e78 + 76d563d0,
++// BSD-2-Clause-Patent; read by the A840 PM4 instance). High risk, default off: on with the boot word
++// nm-generic-clear=1 -> NATIVE_METAL_GENERIC_CLEAR=1 at dylib load, or that env var for one process.
++__attribute__((constructor)) static void nm_v2_generic_clear_bridge(void) {
++    if (getenv("NATIVE_METAL_GENERIC_CLEAR") == nullptr && nm_v2_boot_word_present("nm-generic-clear=1"))
++        setenv("NATIVE_METAL_GENERIC_CLEAR", "1", 0);
++}
+ // FPSPROG-2 (12 Dec 2026): device spellings for the two emitter switches of this lane, same bridge
+ // shape as above (the gesture lines fit the short boot words, not the exec_env spellings):
+ // nm-compositor-vsc=0 -> NM_A840_COMPOSITOR_VSC=0 (compositor VSC exception off, DESKFPS#2;
+@@ -8535,6 +8542,23 @@ nmv2_ios_root_unlocked:
+                                    nmxOn("NATIVE_METAL_DISABLE_AIR_WAVE"),
+                                    nmxOn("NATIVE_METAL_DISABLE_CS_TPG"),
+                                    nm_v2_ws_offload_on() ? 1u : 0u);
++                            // W5 (patches 0161-): the state of each W5 word as this process sees it (log only).
++                            // binvs_strip (G28) and concurrent_bin (G29) were not ported (no code, no boot word):
++                            // always 0, kept so the line has the planned shape.
++                            {
++                                const char *gcEnv = getenv("NATIVE_METAL_GENERIC_CLEAR");
++                                os_log(nm_v2_os_log(), "nmv2-w5 generic_clear=%u binvs_strip=%u concurrent_bin=%u",
++                                       (gcEnv && gcEnv[0] == '1') ? 1u : 0u, 0u, 0u);
++                            }
++                            // W5 G27 path counter (lifetime): attachment aspects cleared by the A840 hardware
++                            // generic clear, and Clear aspects that kept the A2D clear while the word was on.
++                            if (statsGen8) {
++                                NmPm4GenericClearStats gcs{};
++                                nm_pm4_a8xx_get_generic_clear_stats(&gcs);
++                                os_log(nm_v2_os_log(), "nmv2-w5-clear on=%u hw=%llu fallback=%llu",
++                                       gcs.enabled, (unsigned long long)gcs.hw_clears,
++                                       (unsigned long long)gcs.fallback_clears);
++                            }
+                         }
+                     }
+                 }
+-- 
+2.43.0
+
