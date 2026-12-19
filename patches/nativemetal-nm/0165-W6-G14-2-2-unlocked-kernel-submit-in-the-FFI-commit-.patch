@@ -1,0 +1,583 @@
+From 0709e17b5f98753b181ad722647fe54ad306a5a7 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 03:29:16 +0200
+Subject: [PATCH 165/165] W6 G14 2/2: unlocked kernel submit in the FFI commit
+ (nm-unlocked-submit, default 0)
+
+Method of UniXNU/NativeMetal PR #74 commit 093bd685 (native-metal-v2-ffi
+lib.rs, SPDX BSD-2-Clause-Patent): with the word on, the kernel call of a
+batch commit runs without the device lock (DeviceInner), serialised by a
+dedicated submit mutex instead, so allocations, destroys, CPU maps and fence
+waits of other threads no longer wait behind a Submit.
+
+Flow with the word on (Phase 3 of batch_commit_impl):
+1. submit_lock, taken before inner (fixed order; only the commit takes it).
+2. Under inner: cache cleans and lease checks as before; then step 1 of the
+   backend submit (IB upload and records).
+3. inner released; the IOKit call through the submit tunnel.
+4. inner retaken; step 3 (fence, ring span, pending IBs) and the lease
+   fence bind, as before.
+Word off, or a transport without a tunnel: the single locked call, as before.
+
+Adaptation note: the gap and how G15's pinning closes it. Upstream's
+unlocked window lets a destroy run between the submission's prepare and
+the bind of its leases to the fence. In our tree a destroy of a resource
+that no fence holds frees its BO at once, so a batch could reach the GPU
+naming a freed BO (use-after-free). Here the batch's leases are registered
+from prepare until the fence bind:
+- with nm-lockfree-prep=1 (G15) the Phase 1a pins already span that window;
+- otherwise the leases just validated and ancestor-expanded in Phase 3 are
+  pinned under inner before it is released (the G15 pin call), and the pin
+  guard hands them to the fence bind or unpins them on any error exit.
+A destroy in the window then only marks the entry PendingDestroy; the BO is
+freed when the fence retires. A fault or reset during the call fails the
+commit (generation check of step 3) and drops the pins.
+
+Kernel side: our K9 kernel serialises each connection with its own lock_
+in AGXAccelerator.cpp, and with iceagx_nolock=1 the IOUserClient default
+locking is off, so a call from another thread on the same connection
+during the unlocked submit is serialised by lock_, not by the user-space
+lock. Without iceagx_nolock the IOUserClient lock serialises it instead;
+either way it is safe, only slower. Methods 19/21 and FAST_SUBMIT_END
+(0119) go through the raw call with the records built by unchanged code.
+
+Our A840 / Oryon adaptation: per-device switch read once at creation like
+G15's; no affinity or priority change; upstream's unlocked BO alloc/free
+and CPU-map paths are not taken (submission only).
+
+Default off (O4 high risk): boot word nm-unlocked-submit=1 or
+NATIVE_METAL_UNLOCKED_SUBMIT=1. Off, the A840 command stream and every
+kernel call are the W5 ones byte for byte. Startup log: the nmv2-w6 line now
+fills unlocked_submit=%u, and nmv2-w6-submit on=%u unlocked=%llu
+pinned_at_submit=%llu no_tunnel=%llu counts the path.
+nm_v2_device_get_w6_stats appends fields [5]..[8].
+
+Tests: test_g14_unlocked_submit_same_batch_and_deferred_destroy (same wire
+batch, fences in order, destroy of an in-flight resource deferred, nothing
+leaked) and the threaded stress extended to concurrent submit + destroy
+with the word on, with and without G15 (host dead-lease detector rechecked
+after the unlocked window: 0). Mutation check: without the Phase 3 pin the
+detector finds dead-lease submissions in every run.
+---
+ .../NativeAdrenoMetalV2.mm                    |  24 +-
+ objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h   |   4 +-
+ rust/native-metal-v2-ffi/src/lib.rs           | 300 ++++++++++++++++--
+ 3 files changed, 297 insertions(+), 31 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 5b6051b68811..421fec6ebc2b 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3580,6 +3580,13 @@ __attribute__((constructor)) static void nm_v2_lockfree_prep_bridge(void) {
+     if (getenv("NATIVE_METAL_LOCKFREE_PREP") == nullptr && nm_v2_boot_word_present("nm-lockfree-prep=1"))
+         setenv("NATIVE_METAL_LOCKFREE_PREP", "1", 0);
+ }
++// W6 G14 unlocked submit (UniXNU/NativeMetal PR #74 093bd685, BSD-2-Clause-Patent; read by the Rust
++// device at creation). High risk, default off until the tablet passes: on with the boot word
++// nm-unlocked-submit=1 -> NATIVE_METAL_UNLOCKED_SUBMIT=1 at dylib load, or that env var for one process.
++__attribute__((constructor)) static void nm_v2_unlocked_submit_bridge(void) {
++    if (getenv("NATIVE_METAL_UNLOCKED_SUBMIT") == nullptr && nm_v2_boot_word_present("nm-unlocked-submit=1"))
++        setenv("NATIVE_METAL_UNLOCKED_SUBMIT", "1", 0);
++}
+ // FPSPROG-2 (12 Dec 2026): device spellings for the two emitter switches of this lane, same bridge
+ // shape as above (the gesture lines fit the short boot words, not the exec_env spellings):
+ // nm-compositor-vsc=0 -> NM_A840_COMPOSITOR_VSC=0 (compositor VSC exception off, DESKFPS#2;
+@@ -8567,13 +8574,20 @@ nmv2_ios_root_unlocked:
+                                        (unsigned long long)gcs.fallback_clears);
+                             }
+                             // W6 (patches 0162-): the state of each W6 word as this process sees it (log only).
+-                            // lockfree_prep is the Rust device's own switch (G15, patches 0162-0163); the
+-                            // other fields are 0 until their patches land.
++                            // lockfree_prep (G15) and unlocked_submit (G14) are the Rust device's own
++                            // switches; the other fields are 0 until their patches land.
+                             {
+-                                uint64_t w6[5] = {0, 0, 0, 0, 0};
+-                                const int32_t w6n = nm_v2_device_get_w6_stats(self->_dev, w6, 5);
++                                uint64_t w6[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
++                                const int32_t w6n = nm_v2_device_get_w6_stats(self->_dev, w6, 9);
+                                 os_log(nm_v2_os_log(), "nmv2-w6 lockfree_prep=%u unlocked_submit=%u binvs_strip=%u concurrent_bin=%u",
+-                                       (w6n >= 1 && w6[0]) ? 1u : 0u, 0u, 0u, 0u);
++                                       (w6n >= 1 && w6[0]) ? 1u : 0u, (w6n >= 6 && w6[5]) ? 1u : 0u, 0u, 0u);
++                                // W6 G14 path counter (lifetime): submissions whose kernel call ran without the
++                                // device lock, of those pinned at submit, and submissions kept locked (no tunnel).
++                                if (w6n >= 9) {
++                                    os_log(nm_v2_os_log(), "nmv2-w6-submit on=%u unlocked=%llu pinned_at_submit=%llu no_tunnel=%llu",
++                                           w6[5] ? 1u : 0u, (unsigned long long)w6[6], (unsigned long long)w6[7],
++                                           (unsigned long long)w6[8]);
++                                }
+                                 // W6 G15 path counter (lifetime): batches prepared without the device lock,
+                                 // of those redone under it (snapshot miss), and pins dropped without a submit
+                                 // (of those, not covering the prepared leases).
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index 5512f53f939a..1174f196e4b3 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -142,7 +142,9 @@ int32_t nm_v2_device_memory_stats(NmV2Device *dev, NmV2MemoryStats *out_stats);
+ int32_t nm_v2_device_get_telemetry(NmV2Device *dev, NmV2TelemetrySnapshot *out_snap);
+ /* W6 path counters (lock-free read). Writes up to cap values, returns the count or < 0:
+  * [0] nm-lockfree-prep on, [1] lock-free prepares, [2] snapshot-miss fallbacks,
+- * [3] pins dropped without a submit, [4] of those, not covering the prepared leases. */
++ * [3] pins dropped without a submit, [4] of those, not covering the prepared leases,
++ * [5] nm-unlocked-submit on, [6] submissions sent without the device lock, [7] of those, pinned
++ * at submit (nm-lockfree-prep off), [8] submissions kept locked (no submit tunnel). */
+ int32_t nm_v2_device_get_w6_stats(NmV2Device *dev, uint64_t *out, uint32_t cap);
+ int32_t nm_v2_device_reset_telemetry(NmV2Device *dev);
+ int32_t nm_v2_device_wait_idle(NmV2Device *dev, uint64_t timeout_ns);
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index b7bbbca98ff4..3a57d1f1a5ba 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -1174,6 +1174,9 @@ pub struct NmV2Device {
+     lrz_tracker: Mutex<NmPm4LrzTracker>,
+     /// W6 path counters (lifetime), read by `nm_v2_device_get_w6_stats`.
+     w6_stats: W6Stats,
++    /// W6 G14: serialises kernel submissions while their call runs without `inner`. Lock order:
++    /// `submit_lock` before `inner`, never the other way (only `batch_commit_impl` takes it).
++    submit_lock: Mutex<()>,
+     inner: Mutex<DeviceInner>,
+ }
+ 
+@@ -1202,6 +1205,21 @@ struct W6Stats {
+     /// Host builds only: leases found dead (unregistered or BO freed) right before a submit.
+     #[cfg(any(test, feature = "host-mock"))]
+     host_dead_lease_submits: AtomicU64,
++    /// G14 switch of this device (`unlocked_submit_env` at creation).
++    unlocked_submit_on: AtomicBool,
++    /// G14: submissions whose kernel call ran without the device lock.
++    unlocked_submits: AtomicU64,
++    /// G14: of those, batches pinned in Phase 3 (nm-lockfree-prep off, so no Phase 1a pins).
++    unlocked_phase3_pins: AtomicU64,
++    /// G14: submissions kept locked although the word was on (transport without a submit tunnel).
++    unlocked_no_tunnel: AtomicU64,
++}
++
++/// W6 G14 switch `NATIVE_METAL_UNLOCKED_SUBMIT` ("1" on; the ObjC boot word nm-unlocked-submit=1
++/// sets it at dylib load). Default off (O4). Read once per process; copied into each device.
++fn unlocked_submit_env() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("NATIVE_METAL_UNLOCKED_SUBMIT").as_deref() == Ok("1"))
+ }
+ 
+ impl NmV2Device {
+@@ -1364,8 +1382,10 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+         lrz_tracker: Mutex::new(NmPm4LrzTracker::default()),
+         w6_stats: W6Stats {
+             lockfree_prep_on: AtomicBool::new(lockfree_prep_env()),
++            unlocked_submit_on: AtomicBool::new(unlocked_submit_env()),
+             ..W6Stats::default()
+         },
++        submit_lock: Mutex::new(()),
+         inner: Mutex::new(DeviceInner {
+             backend,
+             registry,
+@@ -1682,7 +1702,9 @@ pub extern "C" fn nm_v2_device_memory_stats(
+ 
+ /// W6 path counters: writes up to `cap` u64s to `out` and returns how many were written, or a
+ /// negative error. Order: [0] G15 switch (0/1), [1] lock-free prepares, [2] snapshot-miss
+-/// fallbacks, [3] pins dropped without a submit, [4] of those, not covering the prepared leases.
++/// fallbacks, [3] pins dropped without a submit, [4] of those, not covering the prepared leases,
++/// [5] G14 switch (0/1), [6] submissions sent without the device lock, [7] of those, pinned in
++/// Phase 3, [8] submissions kept locked for want of a submit tunnel.
+ /// Lock-free: never takes the device lock.
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_device_get_w6_stats(dev: *mut NmV2Device, out: *mut u64, cap: u32) -> i32 {
+@@ -1698,6 +1720,10 @@ pub extern "C" fn nm_v2_device_get_w6_stats(dev: *mut NmV2Device, out: *mut u64,
+             s.lockfree_fallback.load(Ordering::Relaxed),
+             s.lockfree_unpinned.load(Ordering::Relaxed),
+             s.lockfree_uncovered.load(Ordering::Relaxed),
++            u64::from(s.unlocked_submit_on.load(Ordering::Relaxed)),
++            s.unlocked_submits.load(Ordering::Relaxed),
++            s.unlocked_phase3_pins.load(Ordering::Relaxed),
++            s.unlocked_no_tunnel.load(Ordering::Relaxed),
+         ];
+         let n = vals.len().min(cap as usize);
+         for (i, v) in vals.iter().take(n).enumerate() {
+@@ -8955,6 +8981,59 @@ impl Drop for LeasePin<'_> {
+     }
+ }
+ 
++/// W6 G14: a submission done under `inner`, or prepared for the call without it.
++#[allow(dead_code)]
++enum SubmitStep {
++    Done(Result<NmFenceToken, backend_xnu_adreno::XnuAdrenoError>),
++    Prepared(backend_xnu_adreno::PreparedKernelSubmit, backend_xnu_adreno::transport::SubmitTunnel),
++}
++
++/// W6 G14 steps 2 and 3: releases `inner`, sends the prepared records (through the IOKit tunnel,
++/// or, for the host mock's `Deferred` tunnel, after `inner` is taken again), and books the answer
++/// under `inner`. The caller holds `submit_lock`, so no other submission runs in between, and the
++/// batch's leases are pinned, so no BO it names can be freed in the window. Returns the relocked
++/// guard (`None`: `inner` poisoned; the submission is then lost, as any work under a poisoned lock).
++fn unlocked_submit_send<'a>(
++    d: &'a NmV2Device,
++    g: std::sync::MutexGuard<'a, DeviceInner>,
++    p: backend_xnu_adreno::PreparedKernelSubmit,
++    tunnel: backend_xnu_adreno::transport::SubmitTunnel,
++    leases: &metal_plan::ResourceLeaseSet,
++) -> Option<(std::sync::MutexGuard<'a, DeviceInner>, Result<NmFenceToken, backend_xnu_adreno::XnuAdrenoError>)> {
++    drop(g);
++    d.w6_stats.unlocked_submits.fetch_add(1, Ordering::Relaxed);
++    let outcome = if tunnel.is_direct() {
++        Some(XnuAdrenoBackend::<ActiveTransport>::run_submit_chain(&p, &mut |m, input, output| {
++            tunnel.call(m, input, output)
++        }))
++    } else {
++        // Host mock: let other threads run in the window (destroys, allocations, prepares). Unit
++        // tests widen it to about a kernel call's length so the stress test reaches it often.
++        #[cfg(test)]
++        std::thread::sleep(std::time::Duration::from_micros(20));
++        #[cfg(not(test))]
++        std::thread::yield_now();
++        None
++    };
++    let mut g = d.inner.lock().ok()?;
++    // Host builds: every lease of the batch must have stayed registered with its root BO
++    // allocated across the unlocked window (a use-after-free otherwise).
++    #[cfg(any(test, feature = "host-mock"))]
++    for (tok, _) in leases.iter() {
++        let root = g.root_bo_token(tok);
++        if g.registry.get_any(tok).is_none() || g.backend.bo_descriptor(root).is_none() {
++            d.w6_stats.host_dead_lease_submits.fetch_add(1, Ordering::Relaxed);
++        }
++    }
++    #[cfg(not(any(test, feature = "host-mock")))]
++    let _ = leases;
++    let r = match outcome {
++        Some(o) => g.backend.finish_kernel_submit(p, o),
++        None => g.backend.send_and_finish_kernel_submit(p),
++    };
++    Some((g, r))
++}
++
+ fn batch_commit_impl(
+     dev: *mut NmV2Device,
+     batch: *mut NmV2CommandBatch,
+@@ -9713,6 +9792,20 @@ fn batch_commit_impl(
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+         let seg_res = &borrowed_pm4.0;
+ 
++        // W6 G14: with nm-unlocked-submit the kernel call runs without `inner`. Submissions are then
++        // serialised by `submit_lock`, taken here, before `inner` (fixed order). Held to the end of
++        // this commit, so the in-flight slot checked below and the PM4 ring slice stay ours, and
++        // fences are booked in submit order.
++        let unlocked_submit = d.w6_stats.unlocked_submit_on.load(Ordering::Relaxed);
++        let _submit_guard = if unlocked_submit {
++            match d.submit_lock.lock() {
++                Ok(s) => Some(s),
++                Err(_) => return NM_V2_ERR_FAULT,
++            }
++        } else {
++            None
++        };
++
+         // Phase 3 (locked): Cache maintenance, lease verification, kernel submit, and fence commit.
+         let Ok(mut g) = d.inner.lock() else {
+             return NM_V2_ERR_FAULT;
+@@ -9947,8 +10040,44 @@ fn batch_commit_impl(
+                 return NM_V2_ERR_PLAN;
+             }
+         };
+-        // The batch's (expanded) leases: the pinned set on the lock-free path. `g` is held from
+-        // here to the fence bind, so nothing can retire or destroy them in between.
++        // W6 G14: the kernel call runs without `inner` only when the transport offers a submit
++        // tunnel. The batch's leases must then be pinned from here to the fence bind, because
++        // `inner` no longer covers that window: a destroy in it only marks the entry
++        // PendingDestroy and the BO stays allocated. With G15 on, the Phase 1a pins already
++        // cover it. Otherwise the leases just re-validated (and ancestor-expanded) in
++        // `prepared_submit` are pinned now, still under `inner`.
++        let submit_tunnel = if unlocked_submit {
++            let t = g.backend.submit_tunnel();
++            if t.is_none() {
++                d.w6_stats.unlocked_no_tunnel.fetch_add(1, Ordering::Relaxed);
++            }
++            t
++        } else {
++            None
++        };
++        if submit_tunnel.is_some() && lease_pin.leases.is_none() {
++            let mut pinned = d.checkout_lease_set();
++            pinned.assign_from(prepared_submit.leases());
++            let pin_res = {
++                let DeviceInner {
++                    ref mut registry,
++                    ref mut lease_ancestors_scratch,
++                    ..
++                } = *g;
++                registry.pin_leases_in_place_with_scratch(&mut pinned, lease_ancestors_scratch)
++            };
++            if let Err(e) = pin_res {
++                // Unreachable: the same leases were validated above under this lock.
++                d.checkin_lease_set(pinned);
++                g.last_error = format!("unlocked submit: pin failed: {:?}", e);
++                return NM_V2_ERR_PLAN;
++            }
++            lease_pin.as_gen = g.registry.address_space_generation();
++            lease_pin.leases = Some(pinned);
++            d.w6_stats.unlocked_phase3_pins.fetch_add(1, Ordering::Relaxed);
++        }
++        // The batch's (expanded) leases: the pinned set when pinned (G15, or G14 above). Unpinned,
++        // `g` is held from here to the fence bind, so nothing can retire or destroy them.
+         let submit_leases: &metal_plan::ResourceLeaseSet = match lease_pin.leases.as_ref() {
+             Some(l) => l,
+             None => prepared_submit.leases(),
+@@ -10036,8 +10165,10 @@ fn batch_commit_impl(
+             let submit_res = if seg_res.segment_count == 0 {
+                 // Empty batch: emit a minimal CP_NOP IB so fence ordering still advances cleanly.
+                 let nop = [0x7010_0001u32, 0u32];
+-                g.backend
+-                    .submit_ibs_with_manifest(&[&nop], &scoped_imports, None, 5_000_000_000)
++                SubmitStep::Done(
++                    g.backend
++                        .submit_ibs_with_manifest(&[&nop], &scoped_imports, None, 5_000_000_000),
++                )
+             } else {
+                 // P1-2 + NM02 G2-2: Validate C++ emitter pointers (IB1 + IB2 + patches) before
+                 // constructing Rust slices so malformed/corrupt FFI output can never UB or panic.
+@@ -10196,8 +10327,10 @@ fn batch_commit_impl(
+                         eprintln!("[NM-V2-RUST] COMMIT-SKIPPED shader IB (cs={} rp={}) -> CP_NOP", has_compute, has_render);
+                     }
+                     let nop = [0x7010_0001u32, 0u32];
+-                    g.backend
+-                        .submit_ibs_with_manifest(&[&nop], &scoped_imports, None, 5_000_000_000)
++                    SubmitStep::Done(
++                        g.backend
++                            .submit_ibs_with_manifest(&[&nop], &scoped_imports, None, 5_000_000_000),
++                    )
+                 } else {
+                     if dump_commit {
+                         eprintln!("[NM-V2-RUST] COMMIT-STEP4 calling submit_ib_segments_with_manifest...");
+@@ -10211,19 +10344,44 @@ fn batch_commit_impl(
+                             ib2_patches: patches.as_slice(),
+                         })
+                         .collect();
+-                    let r = g.backend.submit_ib_segments_with_manifest(
+-                        &submit_segs,
+-                        &scoped_imports,
+-                        None,
+-                        5_000_000_000,
+-                    );
++                    // W6 G14: with a submit tunnel, only step 1 (IB upload, records) runs here.
++                    let r = if let Some(t) = submit_tunnel {
++                        match g.backend.prepare_ib_segments_with_manifest(
++                            &submit_segs,
++                            &scoped_imports,
++                            None,
++                            5_000_000_000,
++                        ) {
++                            Ok(p) => SubmitStep::Prepared(p, t),
++                            Err(e) => SubmitStep::Done(Err(e)),
++                        }
++                    } else {
++                        SubmitStep::Done(g.backend.submit_ib_segments_with_manifest(
++                            &submit_segs,
++                            &scoped_imports,
++                            None,
++                            5_000_000_000,
++                        ))
++                    };
+                     if dump_commit {
+-                        eprintln!("[NM-V2-RUST] COMMIT-STEP5 submit_ib_segments_with_manifest returned {:?}", r);
++                        if let SubmitStep::Done(ref r) = r {
++                            eprintln!("[NM-V2-RUST] COMMIT-STEP5 submit_ib_segments_with_manifest returned {:?}", r);
++                        }
+                     }
+                     r
+                 }
+             };
+             drop(borrowed_pm4);
++            let submit_res = match submit_res {
++                SubmitStep::Done(r) => r,
++                SubmitStep::Prepared(p, t) => match unlocked_submit_send(d, g, p, t, submit_leases) {
++                    Some((g2, r)) => {
++                        g = g2;
++                        r
++                    }
++                    None => return NM_V2_ERR_FAULT,
++                },
++            };
+             match submit_res {
+                 Ok(f) => f,
+                 Err(e) => {
+@@ -10245,10 +10403,23 @@ fn batch_commit_impl(
+                 g.last_frozen_as_gen = as_gen;
+             }
+             let nop = [0x7010_0001u32, 0u32];
+-            match g
+-                .backend
+-                .submit_ibs_with_manifest(&[&nop], &scoped_imports, None, 5_000_000_000)
+-            {
++            // W6 G14: with a submit tunnel, step 1 here, the call without `inner`, step 3 relocked.
++            let submit_res = if let Some(t) = submit_tunnel {
++                match g.backend.prepare_ibs_with_manifest(&[&nop], &scoped_imports, None, 5_000_000_000) {
++                    Ok(p) => match unlocked_submit_send(d, g, p, t, submit_leases) {
++                        Some((g2, r)) => {
++                            g = g2;
++                            r
++                        }
++                        None => return NM_V2_ERR_FAULT,
++                    },
++                    Err(e) => Err(e),
++                }
++            } else {
++                g.backend
++                    .submit_ibs_with_manifest(&[&nop], &scoped_imports, None, 5_000_000_000)
++            };
++            match submit_res {
+                 Ok(f) => f,
+                 Err(e) => {
+                     g.last_error = format!("submit_ibs failed: {:?}", e);
+@@ -18954,9 +19125,9 @@ mod tests {
+ 
+     // W6 G15 host tests (nm-lockfree-prep).
+ 
+-    fn g15_w6_stats(dev: *mut NmV2Device) -> [u64; 5] {
+-        let mut s = [0u64; 5];
+-        assert_eq!(nm_v2_device_get_w6_stats(dev, s.as_mut_ptr(), 5), 5);
++    fn g15_w6_stats(dev: *mut NmV2Device) -> [u64; 9] {
++        let mut s = [0u64; 9];
++        assert_eq!(nm_v2_device_get_w6_stats(dev, s.as_mut_ptr(), 9), 9);
+         s
+     }
+ 
+@@ -19096,12 +19267,20 @@ mod tests {
+     /// before the batch pinned it) but never NM_V2_ERR_BACKEND: the host mock rejects a submit
+     /// whose manifest names a freed BO, so a use-after-free shows up there. At the end every
+     /// pin is returned and nothing leaks. `NM_G15_STRESS_SECS` turns it into a timed run.
++    /// W6 G14: `unlocked` also sends every submission without the device lock (the host mock's
++    /// Deferred tunnel yields in that window), so destroys and allocations run between the
++    /// prepare and the fence bind of a batch.
+     fn g15_stress(on: bool, secs: u64) {
++        g15_stress_with(on, false, secs)
++    }
++
++    fn g15_stress_with(on: bool, unlocked: bool, secs: u64) {
+         use std::sync::atomic::AtomicBool;
+         use std::sync::{Arc, Mutex};
+         let mut dev: *mut NmV2Device = core::ptr::null_mut();
+         assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+         g15_set(dev, on);
++        unsafe { &*dev }.w6_stats.unlocked_submit_on.store(unlocked, Ordering::Relaxed);
+         let dev_addr = dev as usize;
+         let pool: Arc<Mutex<Vec<G15Tok>>> = Arc::new(Mutex::new(Vec::new()));
+         for _ in 0..24 {
+@@ -19165,7 +19344,7 @@ mod tests {
+                             }
+                             other => {
+                                 stop.store(true, Ordering::Relaxed);
+-                                panic!("commit returned {other} (UAF or fault): on={on}");
++                                panic!("commit returned {other} (UAF or fault): on={on} unlocked={unlocked}");
+                             }
+                         }
+                     } else {
+@@ -19206,20 +19385,23 @@ mod tests {
+         assert_eq!(nm_v2_device_memory_stats(dev, &mut stats), NM_V2_OK);
+         let s = g15_w6_stats(dev);
+         eprintln!(
+-            "g15 stress on={on} secs={secs}: ok={} clean_fail={} lockfree={} fallback={} unpinned={} uncovered={} \
+-             active={} inflight_bytes={} inflight_batches={}",
++            "g15 stress on={on} unlocked={unlocked} secs={secs}: ok={} clean_fail={} lockfree={} fallback={} unpinned={} \
++             uncovered={} unlocked_submits={} phase3_pins={} no_tunnel={} active={} inflight_bytes={} inflight_batches={}",
+             ok.load(Ordering::Relaxed),
+             clean_fail.load(Ordering::Relaxed),
+             s[1],
+             s[2],
+             s[3],
+             s[4],
++            s[6],
++            s[7],
++            s[8],
+             stats.active_resources,
+             stats.inflight_bytes,
+             stats.inflight_batches
+         );
+         let dead = unsafe { &*dev }.w6_stats.host_dead_lease_submits.load(Ordering::Relaxed);
+-        eprintln!("g15 stress on={on}: dead-lease submits={dead}");
++        eprintln!("g15 stress on={on} unlocked={unlocked}: dead-lease submits={dead}");
+         assert_eq!(dead, 0, "a batch was submitted with a freed resource (use-after-free)");
+         assert!(ok.load(Ordering::Relaxed) > 0);
+         assert_eq!(stats.inflight_batches, 0);
+@@ -19230,6 +19412,15 @@ mod tests {
+         } else {
+             assert_eq!(s[1], 0, "word off: the lock-free path never runs");
+         }
++        if unlocked {
++            assert!(s[6] > 0, "submissions went through the unlocked window");
++            assert_eq!(s[8], 0, "the host mock offers a submit tunnel");
++            if !on {
++                assert_eq!(s[6], s[7], "without G15 every unlocked submission is pinned in Phase 3");
++            }
++        } else {
++            assert_eq!((s[6], s[7]), (0, 0), "word off: every submission stays locked");
++        }
+         nm_v2_device_destroy(dev);
+     }
+ 
+@@ -19247,6 +19438,65 @@ mod tests {
+         g15_stress(false, g15_stress_secs());
+     }
+ 
++    /// W6 G14: word default, same wire batch and same kernel submission with the word on, and a
++    /// destroy during the unlocked window deferred until the fence retires.
++    #[test]
++    fn test_g14_unlocked_submit_same_batch_and_deferred_destroy() {
++        let mut dev: *mut NmV2Device = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++        assert_eq!(g15_w6_stats(dev)[5], u64::from(unlocked_submit_env()), "code default 0 unless the env asks");
++        g15_set(dev, false); // G14 alone: the leases are pinned at submit
++        let a = G15Tok::of(&g15_alloc(dev));
++        let b = G15Tok::of(&g15_alloc(dev));
++        let mut bytes = [Vec::new(), Vec::new()];
++        let mut fences = [0u64; 2];
++        for (i, on) in [false, true].into_iter().enumerate() {
++            unsafe { &*dev }.w6_stats.unlocked_submit_on.store(on, Ordering::Relaxed);
++            assert_eq!(g15_commit_pair(dev, &a, &b, &mut fences[i]), NM_V2_OK);
++            assert_eq!(nm_v2_wait_fence(dev, fences[i], 1_000_000_000), NM_V2_OK);
++            let mut buf = vec![0u8; 1 << 20];
++            let (mut len, mut as_g) = (0usize, 0u64);
++            assert_eq!(
++                nm_v2_host_test_copy_last_frozen_batch(dev, buf.as_mut_ptr(), buf.len(), &mut len, &mut as_g),
++                NM_V2_OK
++            );
++            buf.truncate(len);
++            bytes[i] = buf;
++        }
++        let h = core::mem::size_of::<native_metal_schema::NmCommandBatchHeader>();
++        assert_eq!(bytes[0][h..], bytes[1][h..], "word on: same commands, resources, relocs");
++        assert_eq!(fences[1], fences[0] + 1, "fences stay in submit order");
++        let s = g15_w6_stats(dev);
++        assert_eq!((s[6], s[7], s[8]), (1, 1, 0), "one unlocked submission, pinned at submit");
++        // A resource destroyed right after an unlocked submission (still in flight) lives until
++        // the fence retires.
++        let c = G15Tok::of(&g15_alloc(dev));
++        let mut fence = 0u64;
++        assert_eq!(g15_commit_pair(dev, &c, &a, &mut fence), NM_V2_OK);
++        assert_eq!(g15_destroy(dev, &c), NM_V2_OK);
++        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000_000), NM_V2_OK);
++        for r in [&a, &b] {
++            assert_eq!(g15_destroy(dev, r), NM_V2_OK);
++        }
++        assert_eq!(nm_v2_device_wait_idle(dev, 1_000_000_000), NM_V2_OK);
++        let mut stats = NmV2MemoryStats::default();
++        assert_eq!(nm_v2_device_memory_stats(dev, &mut stats), NM_V2_OK);
++        assert_eq!((stats.active_resources, stats.inflight_bytes), (0, 0));
++        assert_eq!(unsafe { &*dev }.w6_stats.host_dead_lease_submits.load(Ordering::Relaxed), 0);
++        nm_v2_device_destroy(dev);
++    }
++
++    /// W6 G14: concurrent submit + destroy with nm-unlocked-submit on, with and without G15.
++    #[test]
++    fn test_g14_threaded_stress_unlocked_submit_with_lockfree_prep() {
++        g15_stress_with(true, true, g15_stress_secs());
++    }
++
++    #[test]
++    fn test_g14_threaded_stress_unlocked_submit_alone() {
++        g15_stress_with(false, true, g15_stress_secs());
++    }
++
+     // STUT-N1 host tests (log-only GPU time attribution).
+ 
+     fn gpu_class_input(f: GpuClassFeatures) -> GpuClassInput {
+-- 
+2.43.0
+

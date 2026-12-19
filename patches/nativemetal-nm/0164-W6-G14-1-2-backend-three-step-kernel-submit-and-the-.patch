@@ -1,0 +1,829 @@
+From 237f7887a7fcc18108fd6c3281c166671c0b885e Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 03:29:16 +0200
+Subject: [PATCH 164/165] W6 G14 1/2: backend three-step kernel submit and the
+ submit tunnel
+
+Method of UniXNU/NativeMetal PR #74 commit 093bd685 (backend-xnu-adreno
+lib.rs and transport.rs, SPDX BSD-2-Clause-Patent): the kernel submission is
+split so that its IOKit call can run without the device lock.
+
+- prepare_kernel_submit (under the lock): validation, IB upload to the PM4
+  ring or the IB pool, and every record the call chain can send, built by the
+  code that built them before: Method 21 (flex manifest), Method 19
+  (manifest), the scoped submit and the plain submit, with the manifest
+  sequence numbers precomputed. The ring slice is marked reserved.
+- run_submit_chain (no backend state): sends the records in the same order
+  with the same refusal and fallback rules (21 -> 19 -> scoped -> plain).
+- finish_kernel_submit (under the lock): books sequence numbers, refused
+  capabilities and counters, then the fence, the ring span and the pending
+  IBs, exactly as before. If the address-space generation moved during the
+  call (a fault or reset), the submission fails, its IBs are released with
+  the old generation and a stale ring is freed.
+
+The locked path, submit_ibs_internal, is now prepare + send_and_finish, so
+the records, their order and the bytes on the wire are unchanged; this is
+what keeps Methods 19/21 and FAST_SUBMIT_END (0119, a flag of the same
+records) unchanged. ABI v2 is ours; no new method or record.
+
+transport.rs gets submit_tunnel(): on macOS in tunnel mode the IOKit
+connection and selector, called through iokit::call_tunnel_raw (upstream's
+raw call); the host mock offers a Deferred tunnel whose records are sent at
+the finish, under the lock again. purge_pm4_ring is deferred while a slice
+is reserved, and Drop clears the reservation.
+
+Adaptation for the A840 / our kernel: upstream also made BO allocation,
+free and CPU mapping lock-free (map_cpu_view_raw, the owned alloc / free
+tunnels); not taken, G14 here is the submission only. The dedicated submit
+mutex is in the FFI (patch 2/2). No values change.
+
+Tests: g14_split_submit_fallbacks_ring_reservation_and_generation_move
+(Method 21 refused -> Method 19 through the split chain with the same
+sequence numbers and counters as one step; purge deferred while reserved; a
+fault during the call fails the submission and frees the stale ring).
+---
+ rust/backend-xnu-adreno/src/lib.rs       | 474 ++++++++++++++++++-----
+ rust/backend-xnu-adreno/src/transport.rs | 105 +++++
+ 2 files changed, 489 insertions(+), 90 deletions(-)
+
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index 66cf10d34c11..c2e38d235986 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -62,6 +62,50 @@ pub struct Ib2Patch {
+     pub ib2_word_count: u32,
+ }
+ 
++/// W6 G14: the records one submission may send, built under the device lock (Method 21 with its
++/// manifest sequence, Method 19 with its sequence, scoped Method 5, plain Method 5).
++pub struct SubmitRecords {
++    flex: Option<(Vec<u8>, u64)>,
++    m19: Option<(Box<NativeAdrenoAbiSubmitManifest>, u64)>,
++    scoped: Option<Box<NativeAdrenoAbiSubmitScoped>>,
++    plain: Box<NativeAdrenoAbiSubmit>,
++}
++
++/// W6 G14: a submission whose IBs are uploaded and whose records are built (step 1, device lock
++/// held). The IB BOs and the PM4 ring slice it uses are owned by it until `finish_kernel_submit`.
++pub struct PreparedKernelSubmit {
++    records: SubmitRecords,
++    /// (handle, cpu_token, cpu_ptr, iova, bo_size) of IB BOs taken for this submission.
++    uploaded: Vec<(u64, Option<u32>, Option<*mut u8>, u64, u64)>,
++    /// (slice_start, len, new_tail) of the reserved PM4 ring slice.
++    ring_commit: Option<(usize, usize, usize)>,
++    as_generation: u64,
++}
++
++// SAFETY: the CPU pointers are IB BO mappings owned by this value; they are only dereferenced
++// by the backend under the device lock (`finish_kernel_submit` / release), never while sent.
++unsafe impl Send for PreparedKernelSubmit {}
++
++/// W6 G14: which record the kernel took.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum SubmitSent {
++    Flex,
++    Manifest,
++    Plain,
++}
++
++/// W6 G14: the kernel's answer to `run_submit_chain` (applied by `finish_kernel_submit`).
++#[derive(Debug)]
++pub struct SubmitOutcome {
++    result: Result<usize, XnuAdrenoError>,
++    fence: u64,
++    sent: SubmitSent,
++    flex_refused: bool,
++    m19_refused: bool,
++    scoped_refused: bool,
++    last_seq: Option<u64>,
++}
++
+ /// Single IB1 segment with optional intra-BO IB2 bodies packed after IB1 inside the same BO.
+ #[derive(Debug, Clone, Copy)]
+ pub struct IbSubmitSegment<'a> {
+@@ -401,6 +445,11 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
+     pm4_ring_enabled: bool,
+     pm4_ring_initial_bytes: usize,
+     pm4_ring_promoted: bool,
++    /// W6 G14: a prepared submission holds a slice of `pm4_ring`; purges are deferred until
++    /// `finish_kernel_submit` (the kernel may be reading the slice from an unlocked call).
++    pm4_ring_reserved: bool,
++    /// W6 G14: unlocked submissions failed because the address-space generation moved meanwhile.
++    unlocked_submit_gen_moved: u64,
+     is_ws_process: bool,
+     pub pm4_ring_hits: u64,
+     pub pm4_ring_fallbacks: u64,
+@@ -564,6 +613,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             pm4_ring_enabled,
+             pm4_ring_initial_bytes,
+             pm4_ring_promoted: false,
++            pm4_ring_reserved: false,
++            unlocked_submit_gen_moved: 0,
+             is_ws_process,
+             pm4_ring_hits: 0,
+             pm4_ring_fallbacks: 0,
+@@ -697,19 +748,18 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             && (self.params.flags & params_flags::SUBMIT_MANIFEST_FLEX) != 0
+     }
+ 
+-    /// Sends `sub` with its manifest as Method 21: a 48 B header, then only the IBs used and up
+-    /// to 160 accesses (Method 19 carries 128 IB slots and 40 accesses in a fixed 4080 B record).
+-    /// Returns `None` when Method 21 does not apply (no capability, more than 32 IBs) or the
+-    /// kernel refused it; the caller then sends Method 19, and a refusal disables Method 21.
+-    fn try_submit_manifest_flex(
+-        &mut self,
++    /// Builds `sub` with its manifest as a Method 21 record: a 48 B header, then only the IBs used
++    /// and up to 160 accesses (Method 19 carries 128 IB slots and 40 accesses in a fixed 4080 B
++    /// record). Returns `None` when Method 21 does not apply (no capability, more than 32 IBs);
++    /// the chain then sends Method 19, and a refusal of Method 21 disables it (W6 G14: built here,
++    /// sent by `run_submit_chain`; `seq` advances only when a record is built).
++    fn build_manifest_flex(
++        &self,
+         sub: &NativeAdrenoAbiSubmit,
+         imports: &[(u64, u32, bool, u64)],
+         imports_all_valid: bool,
+-        rep: &mut NativeAdrenoAbiSubmitReply,
+-    ) -> Option<Result<usize, XnuAdrenoError>> {
+-        const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
+-        const K_IORETURN_UNSUPPORTED: i32 = 0xe000_02c7u32 as i32;
++        seq: &mut u64,
++    ) -> Option<(Vec<u8>, u64)> {
+         let n_ib = sub.buffer_count as usize;
+         if !self.manifest_flex_active() || n_ib > NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_BUFFERS {
+             return None;
+@@ -726,7 +776,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         } else {
+             imports.len()
+         };
+-        self.manifest_seq = self.manifest_seq.wrapping_add(1);
++        *seq = seq.wrapping_add(1);
+         let hdr = NativeAdrenoAbiSubmitManifestFlexHdr {
+             buffer_count: n_ib as u32,
+             access_count: n_acc as u32,
+@@ -738,21 +788,16 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             queue: sub.queue,
+             wait_fence: sub.wait_fence,
+             wait_timeout_ns: sub.wait_timeout_ns,
+-            manifest_seq: self.manifest_seq,
++            manifest_seq: *seq,
+         };
+-        // Packed on the stack: at most 4080 B.
+-        let mut wire = [0u8; NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_WIRE_BYTES];
+-        let mut len = 0usize;
+-        let mut put = |bytes: &[u8]| {
+-            wire[len..len + bytes.len()].copy_from_slice(bytes);
+-            len += bytes.len();
+-        };
+-        put(as_bytes(&hdr));
++        // At most 4080 B.
++        let mut wire = Vec::with_capacity(NATIVE_ADRENO_ABI_MAX_MANIFEST_FLEX_WIRE_BYTES);
++        wire.extend_from_slice(as_bytes(&hdr));
+         for b in &sub.buffers[..n_ib] {
+-            put(as_bytes(b));
++            wire.extend_from_slice(as_bytes(b));
+         }
+         for &(handle, pages, is_write, cpu_tag) in &imports[..n_acc] {
+-            put(as_bytes(&NativeAdrenoAbiSubmitAccess {
++            wire.extend_from_slice(as_bytes(&NativeAdrenoAbiSubmitAccess {
+                 handle,
+                 offset_pages: 0,
+                 pages_and_flags: (pages & access_flags::PAGE_COUNT_MASK)
+@@ -761,27 +806,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                 cpu_tag,
+             }));
+         }
+-        let res = self
+-            .transport
+-            .call_tunnel(method::SUBMIT_MANIFEST_FLEX, &wire[..len], as_bytes_mut(rep));
+-        if matches!(
+-            res,
+-            Err(XnuAdrenoError::UnsupportedMethod(method::SUBMIT_MANIFEST_FLEX))
+-                | Err(XnuAdrenoError::IoKitError {
+-                    method: method::SUBMIT_MANIFEST_FLEX,
+-                    status: K_IORETURN_BAD_ARGUMENT | K_IORETURN_UNSUPPORTED,
+-                })
+-        ) {
+-            self.manifest_flex_supported = false;
+-            return None;
+-        }
+-        if res.is_ok() {
+-            self.manifest_submit_count += 1;
+-            self.manifest_flex_submit_count += 1;
+-        }
+-        Some(res)
++        Some((wire, *seq))
+     }
+-
+     /// 0-trap userspace fence-completion fast path via the RO shared status page (`M4.9 R2-1`).
+     /// Returns:
+     /// - `Some(true)`: fence is guaranteed software-retired (kernel `release(*job)` + imported
+@@ -1288,6 +1314,13 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+     }
+ 
+     fn purge_pm4_ring(&mut self, force: bool) {
++        // W6 G14: never free the ring under a prepared submission; it is freed once drained.
++        if self.pm4_ring_reserved {
++            if let Some(r) = self.pm4_ring.as_mut() {
++                r.pending_purge = true;
++            }
++            return;
++        }
+         if !force {
+             self.retire_pm4_ring_from_status_page();
+         }
+@@ -1991,6 +2024,18 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         wait_fence: Option<NmFenceToken>,
+         wait_timeout_ns: u64,
+     ) -> Result<NmFenceToken, XnuAdrenoError> {
++        // Single step (the device lock is held throughout): prepare, send, book.
++        let p = self.prepare_kernel_submit(segments, scoped_imports, wait_fence, wait_timeout_ns)?;
++        self.send_and_finish_kernel_submit(p)
++    }
++
++    fn prepare_kernel_submit(
++        &mut self,
++        segments: &[IbSubmitSegment<'_>],
++        scoped_imports: Option<&[ScopedImportAccess]>,
++        wait_fence: Option<NmFenceToken>,
++        wait_timeout_ns: u64,
++    ) -> Result<PreparedKernelSubmit, XnuAdrenoError> {
+         if segments.is_empty() {
+             return Err(XnuAdrenoError::EmptySubmission);
+         }
+@@ -2453,17 +2498,17 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         }
+         }
+ 
+-        let mut rep = NativeAdrenoAbiSubmitReply::default();
+-        const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
+-        const K_IORETURN_UNSUPPORTED: i32 = 0xe000_02c7u32 as i32;
+-        let flex_res = if use_manifest {
+-            self.try_submit_manifest_flex(&sub, &resolved_imports, imports_all_valid, &mut rep)
++        // W6 G14: build every record this submission may send (Method 21, Method 19, scoped or
++        // plain Method 5), in the order the kernel answer picks them. `run_submit_chain` sends them
++        // (under the device lock, or through the raw tunnel without it) and `finish_kernel_submit`
++        // books the answer. The records are the bytes the single-step path always sent.
++        let mut seq = self.manifest_seq;
++        let flex = if use_manifest {
++            self.build_manifest_flex(&sub, &resolved_imports, imports_all_valid, &mut seq)
+         } else {
+             None
+         };
+-        let submit_res = if let Some(res) = flex_res {
+-            res
+-        } else if use_manifest {
++        let m19 = if use_manifest {
+             let kernel_has_seed = (self.params.flags & params_flags::SUBMIT_MANIFEST_SEED) != 0;
+             let max_entries = if kernel_has_seed {
+                 NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES
+@@ -2482,7 +2527,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+             } else {
+                 resolved_imports.len()
+             };
+-            self.manifest_seq = self.manifest_seq.wrapping_add(1);
++            seq = seq.wrapping_add(1);
+             let mut mreq = NativeAdrenoAbiSubmitManifest {
+                 base: sub,
+                 manifest_flags: manifest_flags::HAS_MANIFEST
+@@ -2490,7 +2535,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                     | if kernel_has_seed { manifest_flags::HAS_CPU_TAGS } else { 0 }
+                     | ((reasons & manifest_flags::REASON_MASK) << manifest_flags::REASON_SHIFT),
+                 access_count: send_count as u32,
+-                manifest_seq: self.manifest_seq,
++                manifest_seq: seq,
+                 accesses: [NativeAdrenoAbiSubmitAccess::default();
+                     NATIVE_ADRENO_ABI_MAX_MANIFEST_ACCESSES],
+             };
+@@ -2533,28 +2578,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                         .copy_from_slice(as_bytes(&leg));
+                 }
+             }
+-            let res = self.transport.call_tunnel(
+-                method::SUBMIT_MANIFEST,
+-                as_bytes(&mreq),
+-                as_bytes_mut(&mut rep),
+-            );
+-            if matches!(
+-                res,
+-                Err(XnuAdrenoError::UnsupportedMethod(method::SUBMIT_MANIFEST))
+-                    | Err(XnuAdrenoError::IoKitError {
+-                        method: method::SUBMIT_MANIFEST,
+-                        status: K_IORETURN_BAD_ARGUMENT | K_IORETURN_UNSUPPORTED,
+-                    })
+-            ) {
+-                self.manifest_submit_supported = false;
+-                self.transport
+-                    .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
+-            } else {
+-                if res.is_ok() {
+-                    self.manifest_submit_count += 1;
+-                }
+-                res
+-            }
++            Some((Box::new(mreq), seq))
++        } else {
++            None
++        };
++        let scoped = if use_manifest {
++            None
+         } else if let Some(ref entries) = scoped_entries {
+             let mut sub_scoped = NativeAdrenoAbiSubmitScoped {
+                 buffer_count: sub.buffer_count,
+@@ -2575,11 +2604,88 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                     bytes: access,
+                 };
+             }
+-            let res = self.transport.call_tunnel(
+-                method::SUBMIT,
+-                as_bytes(&sub_scoped),
+-                as_bytes_mut(&mut rep),
+-            );
++            Some(Box::new(sub_scoped))
++        } else {
++            None
++        };
++        // W6 G14: the ring slice stays reserved until `finish_kernel_submit`, so nothing can purge
++        // the ring while the kernel may still read it from an unlocked submit call.
++        if ring_commit.is_some() {
++            self.pm4_ring_reserved = true;
++        }
++        Ok(PreparedKernelSubmit {
++            records: SubmitRecords {
++                flex,
++                m19,
++                scoped,
++                plain: Box::new(sub),
++            },
++            uploaded,
++            ring_commit,
++            as_generation: rollback_gen,
++        })
++    }
++
++    /// W6 G14: sends the records of `p` in the single-step order through `call` and returns what
++    /// the kernel answered. Method 21 refused (unsupported / bad argument) -> Method 19; Method 19
++    /// refused -> plain Method 5; scoped Method 5 refused (bad argument) -> plain Method 5. No
++    /// backend state is touched, so it runs with or without the device lock; `finish_kernel_submit`
++    /// applies the outcome.
++    pub fn run_submit_chain(
++        p: &PreparedKernelSubmit,
++        call: &mut dyn FnMut(u32, &[u8], &mut [u8]) -> Result<usize, XnuAdrenoError>,
++    ) -> SubmitOutcome {
++        const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
++        const K_IORETURN_UNSUPPORTED: i32 = 0xe000_02c7u32 as i32;
++        let r = &p.records;
++        let mut rep = NativeAdrenoAbiSubmitReply::default();
++        let mut out = SubmitOutcome {
++            result: Ok(0),
++            fence: 0,
++            sent: SubmitSent::Plain,
++            flex_refused: false,
++            m19_refused: false,
++            scoped_refused: false,
++            last_seq: None,
++        };
++        if let Some((ref wire, seq)) = r.flex {
++            out.last_seq = Some(seq);
++            let res = call(method::SUBMIT_MANIFEST_FLEX, wire, as_bytes_mut(&mut rep));
++            if matches!(
++                res,
++                Err(XnuAdrenoError::UnsupportedMethod(method::SUBMIT_MANIFEST_FLEX))
++                    | Err(XnuAdrenoError::IoKitError {
++                        method: method::SUBMIT_MANIFEST_FLEX,
++                        status: K_IORETURN_BAD_ARGUMENT | K_IORETURN_UNSUPPORTED,
++                    })
++            ) {
++                out.flex_refused = true;
++            } else {
++                out.sent = SubmitSent::Flex;
++                out.result = res;
++                out.fence = rep.fence;
++                return out;
++            }
++        }
++        if let Some((ref mreq, seq)) = r.m19 {
++            out.last_seq = Some(seq);
++            let res = call(method::SUBMIT_MANIFEST, as_bytes(&**mreq), as_bytes_mut(&mut rep));
++            if matches!(
++                res,
++                Err(XnuAdrenoError::UnsupportedMethod(method::SUBMIT_MANIFEST))
++                    | Err(XnuAdrenoError::IoKitError {
++                        method: method::SUBMIT_MANIFEST,
++                        status: K_IORETURN_BAD_ARGUMENT | K_IORETURN_UNSUPPORTED,
++                    })
++            ) {
++                out.m19_refused = true;
++                out.result = call(method::SUBMIT, as_bytes(&*r.plain), as_bytes_mut(&mut rep));
++            } else {
++                out.sent = SubmitSent::Manifest;
++                out.result = res;
++            }
++        } else if let Some(ref sc) = r.scoped {
++            let res = call(method::SUBMIT, as_bytes(&**sc), as_bytes_mut(&mut rep));
+             if matches!(
+                 res,
+                 Err(XnuAdrenoError::IoKitError {
+@@ -2587,29 +2693,81 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+                     status: K_IORETURN_BAD_ARGUMENT,
+                 })
+             ) {
+-                self.scoped_submit_supported = false;
+-                self.transport
+-                    .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
++                out.scoped_refused = true;
++                out.result = call(method::SUBMIT, as_bytes(&*r.plain), as_bytes_mut(&mut rep));
+             } else {
+-                res
++                out.result = res;
+             }
+         } else {
+-            self.transport
+-                .call_tunnel(method::SUBMIT, as_bytes(&sub), as_bytes_mut(&mut rep))
+-        };
+-        if let Err(e) = submit_res {
+-            let g = self.address_space_generation;
++            out.result = call(method::SUBMIT, as_bytes(&*r.plain), as_bytes_mut(&mut rep));
++        }
++        out.fence = rep.fence;
++        out
++    }
++
++    /// W6 G14: books the kernel's answer for `p` (under the device lock): capability fallbacks,
++    /// counters, the manifest sequence, then the fence, the ring span and the pending IB BOs on
++    /// success, or the IB BOs released on failure. A device reset while the call ran without the
++    /// lock fails the submission (its IB BOs are released against the generation they belong to).
++    pub fn finish_kernel_submit(
++        &mut self,
++        p: PreparedKernelSubmit,
++        o: SubmitOutcome,
++    ) -> Result<NmFenceToken, XnuAdrenoError> {
++        let PreparedKernelSubmit {
++            records: _,
++            uploaded,
++            ring_commit,
++            as_generation,
++        } = p;
++        self.pm4_ring_reserved = false;
++        if let Some(seq) = o.last_seq {
++            self.manifest_seq = seq;
++        }
++        if o.flex_refused {
++            self.manifest_flex_supported = false;
++        }
++        if o.m19_refused {
++            self.manifest_submit_supported = false;
++        }
++        if o.scoped_refused {
++            self.scoped_submit_supported = false;
++        }
++        if o.result.is_ok() {
++            match o.sent {
++                SubmitSent::Flex => {
++                    self.manifest_submit_count += 1;
++                    self.manifest_flex_submit_count += 1;
++                }
++                SubmitSent::Manifest => self.manifest_submit_count += 1,
++                SubmitSent::Plain => {}
++            }
++        }
++        let gen_moved = self.address_space_generation != as_generation;
++        if o.result.is_err() || gen_moved {
++            let g = if gen_moved { as_generation } else { self.address_space_generation };
+             for (h, tok, ptr, va, sz) in uploaded {
+                 self.release_or_quarantine_ib(h, tok, ptr, va, sz, g);
+             }
+-            return Err(e);
++            if gen_moved {
++                self.unlocked_submit_gen_moved += 1;
++                if self.pm4_ring.as_ref().is_some_and(|r| r.as_generation != self.address_space_generation) {
++                    self.purge_pm4_ring(true);
++                }
++            }
++            return match o.result {
++                Err(e) => Err(e),
++                Ok(_) => Err(XnuAdrenoError::InvalidArgument(
++                    "address-space generation changed during an unlocked submit",
++                )),
++            };
+         }
+ 
+         let fence = NmFenceToken::new(
+             BackendKind::XnuAdreno as u32,
+             self.queue_id as u32,
+             self.address_space_generation,
+-            rep.fence,
++            o.fence,
+         );
+         if let Some((slice_start, len, new_tail)) = ring_commit {
+             self.pm4_ring_hits += 1;
+@@ -2638,6 +2796,62 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         Ok(fence)
+     }
+ 
++    /// W6 G14: sends the records of `p` through the transport now (device lock held) and books
++    /// the answer: the `SubmitTunnel::Deferred` finish, and the single-step path.
++    pub fn send_and_finish_kernel_submit(
++        &mut self,
++        p: PreparedKernelSubmit,
++    ) -> Result<NmFenceToken, XnuAdrenoError> {
++        let transport = &mut self.transport;
++        let o = Self::run_submit_chain(&p, &mut |m, input, output| transport.call_tunnel(m, input, output));
++        self.finish_kernel_submit(p, o)
++    }
++
++    /// W6 G14: the transport's handle for SUBMIT-family calls without the device lock
++    /// (`None`: this transport has none, e.g. the 0xC0DE mailbox; the caller submits locked).
++    pub fn submit_tunnel(&self) -> Option<crate::transport::SubmitTunnel> {
++        if self.transport.supports_submit() {
++            self.transport.submit_tunnel()
++        } else {
++            None
++        }
++    }
++
++    /// W6 G14: `submit_ib_segments_with_manifest` step 1 (device lock held): validates, uploads
++    /// the IBs (PM4 ring slice or IB BOs) and builds the records. Send them with
++    /// `run_submit_chain`, then call `finish_kernel_submit` under the lock again.
++    pub fn prepare_ib_segments_with_manifest(
++        &mut self,
++        segments: &[IbSubmitSegment<'_>],
++        scoped_imports: &[ScopedImportAccess],
++        wait_fence: Option<NmFenceToken>,
++        wait_timeout_ns: u64,
++    ) -> Result<PreparedKernelSubmit, XnuAdrenoError> {
++        self.prepare_kernel_submit(segments, Some(scoped_imports), wait_fence, wait_timeout_ns)
++    }
++
++    /// W6 G14: `submit_ibs_with_manifest` step 1 (see `prepare_ib_segments_with_manifest`).
++    pub fn prepare_ibs_with_manifest(
++        &mut self,
++        ibs: &[&[u32]],
++        scoped_imports: &[ScopedImportAccess],
++        wait_fence: Option<NmFenceToken>,
++        wait_timeout_ns: u64,
++    ) -> Result<PreparedKernelSubmit, XnuAdrenoError> {
++        let segs: Vec<IbSubmitSegment<'_>> = ibs
++            .iter()
++            .map(|&words| IbSubmitSegment {
++                ib1_words: words,
++                ib2_words: &[],
++                ib2_patches: &[],
++            })
++            .collect();
++        self.prepare_kernel_submit(&segs, Some(scoped_imports), wait_fence, wait_timeout_ns)
++    }
++
++    pub const fn unlocked_submit_gen_moved_count(&self) -> u64 {
++        self.unlocked_submit_gen_moved
++    }
+     pub fn bo_descriptor(&self, token: NmResourceToken) -> Option<&NmResourceDescriptor> {
+         self.bos.get(&token.id).and_then(|b| {
+             // C2-P0.3: Never return stale BO descriptors from a lost address-space generation.
+@@ -2710,6 +2924,8 @@ impl<T: XnuAdrenoTransport> Drop for XnuAdrenoBackend<T> {
+             }
+             return;
+         }
++        // The queue is closed: no prepared submission can still be read by the GPU.
++        self.pm4_ring_reserved = false;
+         let tokens: Vec<NmResourceToken> = self.bos.values().map(|b| b.token).collect();
+         for t in tokens {
+             let _ = self.free_bo(t);
+@@ -4726,6 +4942,84 @@ mod tests {
+         assert_eq!(br.manifest_flex_submit_count, 0);
+     }
+ 
++    /// W6 G14: the three-step submission (prepare under the lock, send, finish under the lock).
++    #[test]
++    fn g14_split_submit_fallbacks_ring_reservation_and_generation_move() {
++        let nop = [0x7010_0001u32, 0u32];
++        let mut pages: Vec<Box<[u8; 8192]>> = (0..4).map(|_| Box::new([0u8; 8192])).collect();
++        let mut tr = MockXnuTransport::default();
++        tr.params_flags |= params_flags::STATUS_PAGE
++            | params_flags::SUBMIT_MANIFEST
++            | params_flags::SUBMIT_MANIFEST_SEED
++            | params_flags::SUBMIT_MANIFEST_FLEX;
++        tr.reject_manifest_flex = true;
++        tr.auto_retire_status_page = false;
++        let mut b = XnuAdrenoBackend::new(tr, 1).unwrap();
++        assert!(matches!(b.submit_tunnel(), Some(crate::transport::SubmitTunnel::Deferred)));
++        let acc = import_written_surfaces(&mut b, &mut pages, 4);
++
++        // 1. Records built under the lock; the chain sends them in the single-step order: Method 21
++        //    refused -> Method 19, and the refusal is booked at the finish.
++        let seq0 = b.manifest_seq;
++        let p = b.prepare_ibs_with_manifest(&[&nop], &acc, None, 5_000_000_000).unwrap();
++        assert!(b.pm4_ring_active() && b.pm4_ring_reserved, "the IB sits in a reserved ring slice");
++        assert_eq!(b.manifest_seq, seq0, "nothing is booked before the finish");
++        // A purge while the slice is reserved (memory pressure, idle trim, fault) is deferred.
++        b.purge_pm4_ring(true);
++        assert!(b.pm4_ring_active(), "ring kept while a prepared submission holds a slice");
++        let mut sent = Vec::new();
++        let o = {
++            let t = &mut b.transport;
++            XnuAdrenoBackend::<MockXnuTransport>::run_submit_chain(&p, &mut |m, i, out| {
++                sent.push(m);
++                t.call_tunnel(m, i, out)
++            })
++        };
++        assert_eq!(sent, vec![method::SUBMIT_MANIFEST_FLEX, method::SUBMIT_MANIFEST]);
++        let f1 = b.finish_kernel_submit(p, o).unwrap();
++        assert!(!b.pm4_ring_reserved);
++        assert!(!b.manifest_flex_active(), "the Method 21 refusal is booked");
++        assert_eq!(b.manifest_seq, seq0 + 2, "Method 21 and Method 19 each took a sequence number");
++        assert_eq!((b.transport().manifest_flex_attempts, b.transport().manifest_submit_calls), (1, 1));
++        assert_eq!(b.manifest_submit_count, 1);
++        assert_eq!(b.pm4_ring_in_flight_count(), 1);
++
++        // 2. Same through `send_and_finish_kernel_submit` (the Deferred finish): Method 19 only now.
++        let p = b.prepare_ibs_with_manifest(&[&nop], &acc, None, 5_000_000_000).unwrap();
++        let f2 = b.send_and_finish_kernel_submit(p).unwrap();
++        assert!(f2.value > f1.value);
++        assert_eq!(b.manifest_seq, seq0 + 3);
++        assert_eq!((b.transport().manifest_flex_attempts, b.transport().manifest_submit_calls), (1, 2));
++
++        // The ring purge asked for in step 1 completes once the ring drains (it is not reused).
++        assert!(b.pm4_ring.as_ref().is_none_or(|r| r.pending_purge));
++
++        // 3. A device reset while the call ran unlocked: the submission fails, its ring slice is
++        //    not committed, and the stale ring is freed at the finish.
++        let mut tr3 = MockXnuTransport::default();
++        tr3.params_flags |= params_flags::STATUS_PAGE | params_flags::SUBMIT_MANIFEST;
++        tr3.auto_retire_status_page = false;
++        let mut b3 = XnuAdrenoBackend::new(tr3, 1).unwrap();
++        let f = b3.submit_ibs(&[&nop], None, 5_000_000_000).unwrap();
++        let live_before = b3.transport().live_bo_count();
++        let p = b3.prepare_ibs_with_manifest(&[&nop], &[], None, 5_000_000_000).unwrap();
++        assert!(b3.pm4_ring_reserved);
++        b3.transport_mut().faults += 1;
++        b3.transport_mut()
++            .publish_mock_status_page(status_page::FLAG_POISONED, f.value as u32, 0, [0, 0], 1, 0);
++        assert!(b3.poll_status().is_err());
++        assert!(b3.pm4_ring_active(), "the fault purge waits for the prepared submission");
++        let o = {
++            let t = &mut b3.transport;
++            XnuAdrenoBackend::<MockXnuTransport>::run_submit_chain(&p, &mut |m, i, out| t.call_tunnel(m, i, out))
++        };
++        assert!(b3.finish_kernel_submit(p, o).is_err());
++        assert_eq!(b3.unlocked_submit_gen_moved_count(), 1);
++        assert!(!b3.pm4_ring_active(), "stale ring freed once the submission let go of it");
++        assert!(b3.transport().live_bo_count() < live_before);
++        let _ = f1;
++    }
++
+     /// S16 K9 NMG-01 step 1: the compositor mark is bit 30 of the Submit's `reserved` word, sent only when the
+     /// backend asks for it AND the kernel advertises `NM_ABI_FLAG_WS_MARK`; an older kernel never sees it.
+     #[test]
+diff --git a/rust/backend-xnu-adreno/src/transport.rs b/rust/backend-xnu-adreno/src/transport.rs
+index 7bb6616a7915..523323c43908 100644
+--- a/rust/backend-xnu-adreno/src/transport.rs
++++ b/rust/backend-xnu-adreno/src/transport.rs
+@@ -78,6 +78,44 @@ pub trait XnuAdrenoTransport: Send {
+ 
+     /// Unmaps a previously mapped shared status page.
+     fn unmap_status_page(&mut self, _ptr: *const NativeAdrenoSharedStatus) {}
++
++    /// W6 G14: a handle that sends SUBMIT-family records without `&mut self`, so the caller can
++    /// release its device lock for the call. `None` (default): submissions stay locked.
++    fn submit_tunnel(&self) -> Option<SubmitTunnel> {
++        None
++    }
++}
++
++/// W6 G14: how an unlocked submission reaches the kernel.
++#[derive(Debug, Clone, Copy)]
++pub enum SubmitTunnel {
++    /// `IOConnectCallStructMethod` on the tunnel selector (`iokit::call_tunnel_raw`); the kernel
++    /// serialises the connection with its own per-connection lock.
++    #[cfg(target_os = "macos")]
++    IoKit { connect: u32, selector: u32 },
++    /// Host mock: the records are sent to the mock when the caller holds the device lock again
++    /// (`finish` step), so the mock's checks (every IB and manifest BO still allocated) see the
++    /// state after the unlocked window.
++    Deferred,
++}
++
++impl SubmitTunnel {
++    /// True when `call` reaches the kernel now; false when the records must be sent under the lock.
++    pub const fn is_direct(&self) -> bool {
++        !matches!(self, SubmitTunnel::Deferred)
++    }
++
++    /// Sends one record (`IoKit` only; `Deferred` never calls this).
++    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
++    pub fn call(&self, abi_method: u32, input: &[u8], output: &mut [u8]) -> Result<usize, XnuAdrenoError> {
++        match *self {
++            #[cfg(target_os = "macos")]
++            SubmitTunnel::IoKit { connect, selector } => {
++                iokit::call_tunnel_raw(connect, selector, abi_method, input, output)
++            }
++            SubmitTunnel::Deferred => Err(XnuAdrenoError::UnsupportedMethod(abi_method)),
++        }
++    }
+ }
+ 
+ // ============================================================================
+@@ -153,6 +191,60 @@ pub mod iokit {
+     // SAFETY: Exclusively owned behind `&mut self` (and `Mutex` in `NmV2Device`).
+     unsafe impl Send for IoKitAdrenoTransport {}
+ 
++    /// W6 G14: one tunneled ABI call (`'NTNL'`, method, input) on a `Tunnel`-mode connection
++    /// without `&mut IoKitAdrenoTransport`, for SUBMIT-family records sent while the device lock is
++    /// released (UniXNU/NativeMetal #74 093bd685 `call_tunnel_raw`, method; same framing as
++    /// `call_tunnel`). The kernel serialises the connection itself (AGXAccelerator lock_), also
++    /// with iceagx_nolock=1.
++    pub fn call_tunnel_raw(
++        connect: IoConnect,
++        selector: u32,
++        abi_method: u32,
++        input: &[u8],
++        output: &mut [u8],
++    ) -> Result<usize, XnuAdrenoError> {
++        let total_len = 8 + input.len();
++        let mut stack_buf = [0u8; 4096];
++        let mut heap_buf: Vec<u8>;
++        let send_slice: &[u8] = if total_len <= stack_buf.len() {
++            stack_buf[0..4].copy_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
++            stack_buf[4..8].copy_from_slice(&abi_method.to_le_bytes());
++            if !input.is_empty() {
++                stack_buf[8..total_len].copy_from_slice(input);
++            }
++            &stack_buf[..total_len]
++        } else {
++            heap_buf = Vec::with_capacity(total_len);
++            heap_buf.extend_from_slice(&NATIVE_ADRENO_TUNNEL_MAGIC.to_le_bytes());
++            heap_buf.extend_from_slice(&abi_method.to_le_bytes());
++            heap_buf.extend_from_slice(input);
++            &heap_buf
++        };
++        let mut out_len = output.len();
++        let (out_ptr, out_len_ptr) = if out_len == 0 {
++            (core::ptr::null_mut(), core::ptr::null_mut())
++        } else {
++            (output.as_mut_ptr(), &mut out_len as *mut usize)
++        };
++        let kr: IoReturn = unsafe {
++            IOConnectCallStructMethod(
++                connect,
++                selector,
++                send_slice.as_ptr(),
++                send_slice.len(),
++                out_ptr,
++                out_len_ptr,
++            )
++        };
++        if kr != KERN_SUCCESS {
++            return Err(XnuAdrenoError::IoKitError {
++                method: abi_method,
++                status: kr,
++            });
++        }
++        Ok(out_len)
++    }
++
+     /// Executes `NativeAdrenoMethodWaitFence` directly on a `Tunnel`-mode IOKit connection
+     /// without requiring mutable access to the owning transport, matching `NativeAdrenoPublish.cpp:847`
+     /// where `WAIT_FENCE` sleeps outside the kernel lock so other threads are never starved.
+@@ -454,6 +546,12 @@ pub mod iokit {
+             }
+         }
+ 
++        /// W6 G14: tunnel mode only (the 0xC0DE mailbox page is single-request state).
++        fn submit_tunnel(&self) -> Option<super::SubmitTunnel> {
++            self.wait_fence_handle()
++                .map(|(connect, selector)| super::SubmitTunnel::IoKit { connect, selector })
++        }
++
+         fn map_cpu_view(&mut self, token: u32) -> Result<(*mut u8, usize), XnuAdrenoError> {
+             let mut addr: MachVmAddress = 0;
+             let mut size: MachVmSize = 0;
+@@ -616,6 +714,8 @@ pub struct MockXnuTransport {
+     pub auto_retire_status_page: bool,
+     /// GetDeviceInfo answer; None = the A740 reference answer.
+     pub device_info_override: Option<NativeAdrenoAbiDeviceInfo>,
++    /// W6 G14: offer `SubmitTunnel::Deferred` (unlocked submissions in host tests).
++    pub offer_submit_tunnel: bool,
+ }
+ 
+ impl Default for MockXnuTransport {
+@@ -671,6 +771,7 @@ impl Default for MockXnuTransport {
+             status_page_box: sp,
+             auto_retire_status_page: true,
+             device_info_override: None,
++            offer_submit_tunnel: true,
+         }
+     }
+ }
+@@ -731,6 +832,10 @@ impl MockXnuTransport {
+ }
+ 
+ impl XnuAdrenoTransport for MockXnuTransport {
++    fn submit_tunnel(&self) -> Option<SubmitTunnel> {
++        self.offer_submit_tunnel.then_some(SubmitTunnel::Deferred)
++    }
++
+     fn call_tunnel(
+         &mut self,
+         abi_method: u32,
+-- 
+2.43.0
+

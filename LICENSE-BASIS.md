@@ -232,6 +232,10 @@ their MIT terms. No GPL code is used.
 |---|---|---|
 | 0162 G15 1/2 | `rust/metal-plan/src/resource.rs`, `batch_builder.rs`, `lib.rs` (tests) | `resolve_and_pin_leases_with_scratch`, `pin_and_snapshot_with_scratch`, `RegistryView::Snap`, `pending_cache_prep`, `unpin_prepared_leases` of 093bd685 (method; ours is a snapshot `ResourceRegistry`, not a view enum) |
 | 0163 G15 2/2 | `rust/native-metal-v2-ffi/src/lib.rs`, `rust/metal-plan/src/{resource,batch_builder}.rs`, `objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h`, `.mm` | Phase 1a/1b/1c split of `prepare_batch_impl` and pinned commit of 093bd685 (method); default off |
+| 0164 G14 1/2 | `rust/backend-xnu-adreno/src/lib.rs`, `rust/backend-xnu-adreno/src/transport.rs` | the submission split around the kernel call and `call_tunnel_raw` of 093bd685 (each file SPDX `BSD-2-Clause-Patent` there; method); its unlocked BO alloc/free and CPU map not taken |
+| 0165 G14 2/2 | `rust/native-metal-v2-ffi/src/lib.rs`, `objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h`, `.mm` | the dedicated submit mutex and the call without the device lock of 093bd685 (method), with this project's lease pinning across the window; default off |
+
+NOTICE item 31 covers 0164-0165 (same commit and licence).
 
 ## UniXNU/NativeMetal at f884d7ea60
 
