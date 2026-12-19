@@ -316,6 +316,18 @@ LICENSE-BASIS.md.
     off, nm-unlocked-submit=1).
     Copyright (c) 2026, UniXNU contributors (Jelly10086 and the NativeMetal contributors).
 
+32. Patches 0166-0168 (W7) take methods from UniXNU/NativeMetal pull request 73 (commits e82098e7 and
+    ff59e207, both before the licence change below; cpp/pm4-a740/src/emitter.cpp, sysmem_3d.cpp, gmem_a740.cpp
+    and objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm carry "SPDX-License-Identifier: MIT" there and the
+    workspace Cargo.toml declares license = "MIT", so that material is used under the MIT terms of item 1) and
+    from pull request 74 (commits cd6ba94c and 093bd685; the air-to-nir sources, NativeAdrenoMetalV2.mm and
+    rust/native-metal-v2-ffi/src/lib.rs carry "SPDX-License-Identifier: BSD-2-Clause-Patent" at the head of
+    that pull request, so that material is used under BSD-2-Clause-Patent, text below). The patches are the
+    binning-pass pipeline state of the Adreno 840, the AIR binning-pass vertex shader variant and the stripped
+    binning vertex shader in the binning pass (0166-0168, default off, nm-binvs-strip=1). Register sets follow
+    Mesa's turnip at the pinned Mesa commit (MIT, methods only).
+    Copyright (c) 2026, UniXNU contributors (huanmeng, breezecz, Jelly10086 and the NativeMetal contributors).
+
 Changes in patches/nativemetal-nm/0001-0059 (no 0013 and 0023 since 8 Dec 2026) are by the iceland project,
 except patch 0036, which is the commit of item 14 by its own author (patch 0001 imports item 2; patch 0025
 ports item 6; patches 0048-0050 restore item 20's code of item 1), and are offered

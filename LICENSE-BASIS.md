@@ -213,12 +213,10 @@ BSD-2-Clause-Patent, methods only. Our base files keep their MIT headers. No GPL
 |---|---|---|
 | 0161 G27 | `cpp/pm4-a740/src/sysmem_3d.cpp`, `gmem_a740.cpp`, `cpp/pm4-a740/include/pm4_a740/ib_writer.hpp`, `cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h`, `cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp`, `.mm` | sysmem generic clear and pre / post clear sync of f4e09e78, `generic_clear_rect_aligned` of 76d563d0, BSD-2-Clause-Patent; Mesa `tu7_generic_layer_clear` / `tu_emit_resolve_group` (MIT) method; default off |
 
-G28 (stripped binning VS) and G29 (concurrent binning) are not in this series. G28 needs the binning-pass
-VS-only pipeline state that upstream added with pull request 73 (binning draw-state group, VS-only binning
-program, the AIR binning-pass flag), which this series does not have and which upstream gates to the A750; the
-port plan has no row for it. G29: at the pinned Mesa commit concurrent binning is the driconf option
-`tu_allow_concurrent_binning`, off by default for every chip, and no a8xx_gen2 property turns it on; it also
-depends on G15, which is not ported.
+G28 (stripped binning VS) is in the W7 patches 0166-0168 below, with pull request 73's binning-pass state
+ported first. G29 (concurrent binning) is not in this series: at the pinned Mesa commit concurrent binning is
+the driconf option `tu_allow_concurrent_binning`, off by default for every chip ("regresses performance on
+desktop games"), and no a8xx_gen2 property turns it on.
 
 ## W6 patches 0162- (19 Dec 2026, from UniXNU/NativeMetal pull request 74)
 
@@ -236,6 +234,24 @@ their MIT terms. No GPL code is used.
 | 0165 G14 2/2 | `rust/native-metal-v2-ffi/src/lib.rs`, `objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h`, `.mm` | the dedicated submit mutex and the call without the device lock of 093bd685 (method), with this project's lease pinning across the window; default off |
 
 NOTICE item 31 covers 0164-0165 (same commit and licence).
+
+## W7 patches 0166- (19 Dec 2026, from UniXNU/NativeMetal pull requests 73 and 74)
+
+Basis `NOTICE` item 32.
+- Commits e82098e7 and ff59e207 (#73) are not descendants of the licence change 63cde7a7. Their
+  `cpp/pm4-a740/src/emitter.cpp`, `sysmem_3d.cpp`, `gmem_a740.cpp` and `NativeAdrenoMetalV2.mm` carry SPDX `MIT`
+  there, and the workspace `Cargo.toml` declares `license = "MIT"`. They are used under MIT.
+- Commits cd6ba94c and 093bd685 (#74): the air-to-nir sources, `NativeAdrenoMetalV2.mm` and
+  `rust/native-metal-v2-ffi/src/lib.rs` carry SPDX `BSD-2-Clause-Patent` at the pull request head. They are used
+  under BSD-2-Clause-Patent.
+
+All of it is methods only. Our base files keep their MIT terms. No GPL code is used.
+
+| Patch | Files | Basis |
+|---|---|---|
+| 0166 G28 1/3 | `cpp/pm4-a740/src/{emitter,sysmem_3d}.cpp`, `cpp/pm4-a740/include/pm4_a740/ib_writer.hpp`, `cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h`, `cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp`, `rust/metal-plan/src/batch_builder.rs`, `rust/native-metal-v2-ffi/src/lib.rs`, `NativeMetalV2FFI.h`, `.mm` | `inline_args[4]` binning SDS, `emit_render_pipeline_state_binning_{dynamic,vs_only,immutable}`, the binning compile FFI and the `.mm` producer of e82098e7 / ff59e207 (MIT, method), with A8XX registers and Turnip's `VS_BINNING` set (Mesa, MIT); their gmem begin/end changes not taken; default off |
+| 0167 G28 2/3 | `cpp/air-to-nir/include/air_to_nir/{air_to_nir_cabi.h,air_to_nir.hpp}`, `cpp/air-to-nir/src/{air_to_nir_cabi,air_cache,air_to_nir,ir3_pipeline}.cpp` | `NM_AIR_FLAG_BINNING_PASS`, `want_binning`, `find_valid_output_regid` and the position driver_location of cd6ba94c (BSD-2-Clause-Patent, method); flag on bit 11; unused until 0168 |
+| 0168 G28 3/3 | `.mm`, `rust/native-metal-v2-ffi/src/lib.rs`, `cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp` | the stripped binning VS producer of cd6ba94c / 093bd685 (BSD-2-Clause-Patent, method), with this project's rule for when it may replace the full VS; default off |
 
 ## UniXNU/NativeMetal at f884d7ea60
 

@@ -1,0 +1,447 @@
+From e68091d82b95ff8cdfbd37c71d03b74d76f694e9 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 04:24:27 +0200
+Subject: [PATCH 168/168] W7 G28 3/3: stripped binning VS in the A840 binning
+ pass (nm-binvs-strip, default 0)
+
+Method of UniXNU/NativeMetal PR #74 commits cd6ba94c (binning-pass VS
+strip) and 093bd685 (binning producer) (NativeAdrenoMetalV2.mm,
+native-metal-v2-ffi lib.rs; SPDX BSD-2-Clause-Patent), on Turnip at Mesa
+1b7dfc3d (TU_DRAW_STATE_VS_BINNING = tu6_emit_variant(binning VS) +
+tu6_emit_vpc(binning VS alone)): with the word on, the binning pass of an
+A840 GMEM pass runs ir3's binning-pass VS (position / psize / clip /
+layer / viewport outputs only) instead of the full VS.
+
+PSO producer (word on, A8XX chips only):
+1. After a pipeline-cache miss, the VS is compiled again with
+   NM_AIR_FLAG_BINNING_PASS (2/3), with NM_AIR_FLAG_SAFE_CONSTLEN too when
+   the VS was trimmed, so both variants share one ir3 key.
+2. nm_v2_binvs_strip_reject() decides whether the stripped VS may stand in
+   (below). If not, the full VS stays in the binning pass (1/3's form).
+3. The stripped code is placed after the full VS code in the same shader
+   allocation at a 256-byte boundary. The pipeline bind's VS lease covers
+   it, so its lifetime and CPU-write clean are the full VS's.
+4. Binning segment desc: SP_VS_BASE at that offset (vs_offset), the
+   stripped VS's instruction size, branch stack and flags, and its own
+   VS-only linkage (nm_air_link_vs_fs to no FS: pos / psize / clip /
+   layer / viewport locations, SP_VS_OUTPUT_REG / VPC_DEST_REG).
+5. FFI: the SDS compile now applies the desc's vs_offset / fs_offset as
+   the bind does. Every other desc has 0 there, so every other SDS is
+   unchanged.
+
+Adaptation note (A840 / 26C5035r):
+- Turnip keeps the full VS's const config and constlen in BINNING; so do
+  we, and ir3 gives the binning variant the full VS's const file.
+- Turnip also emits the binning variant's own VFD state (VFD_CNTL_0/1,
+  VFD_DEST_CNTL via tu6_emit_vs). Ours keeps the full VS's VFD state in
+  the binning pass: VFD_CNTL_0..6 in the precompiled dynamic part, and
+  VFD_DEST from the per-draw vertex attributes. So the stripped VS is
+  used only when:
+  - its vertex/instance-id registers and every input register and
+    component mask equal the full VS's;
+  - its PVT_MEM size is not above the full VS's (same layout);
+  - its immediates, driver-param slot, constant-data UBO and bytes are
+    the full VS's;
+  - its constlen is not above the full VS's.
+  Its register footprints are raised to at least the full VS's, because
+  the full VS's VFD state may load registers the stripped VS does not
+  read.
+- Upstream's stripped path disabled the FS in the binning pass; Turnip
+  does not, and nor do we (see 1/3).
+- On our macOS 26C5035r system-volume corpus (A840 compiler on the PC):
+  629 of 745 vertex functions meet the rule, 116 keep the full VS, and
+  350 binning variants are smaller.
+
+Default off (O4 high risk): boot word nm-binvs-strip=1 or
+NATIVE_METAL_BINVS_STRIP=1. Off: no binning compile, the W6 VS allocation,
+SDS and command stream. Startup log: nmv2-w7-binvs adds strip_vs=%llu
+strip_fallback=%llu strip_compile_fail=%llu; the first 16 fallbacks log
+nmv2-w7-binvs full VS kept in the binning pass vs=... why=....
+
+Tests:
+- a8xx_perf_rules_test binvs-on: a stripped-VS desc changes exactly
+  SP_VS_BASE, SP_VS_INSTR_SIZE and SP_VS_CNTL_0 of the binning segment,
+  as tu6_emit_xs(binning variant) does; the register order and every
+  other value stay put.
+- FFI: the SDS compile places SP_VS_BASE at vs_offset, 0 keeps the base,
+  and an offset outside the allocation is refused.
+- The .mm producer compiles only on the macOS runner.
+---
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   |  29 +++
+ .../NativeAdrenoMetalV2.mm                    | 183 +++++++++++++++++-
+ rust/native-metal-v2-ffi/src/lib.rs           |  44 ++++-
+ 3 files changed, 246 insertions(+), 10 deletions(-)
+
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index 09ed9e8c5744..4a860d6e5318 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -3752,6 +3752,35 @@ void test_binvs(bool on) {
+                     "A840 binning SDS (blend pipe)", full_n, static_cast<unsigned>(fregs.size()), bin_n,
+                     static_cast<unsigned>(bregs.size()), static_cast<unsigned>(want.size()),
+                     static_cast<unsigned>(kept.size()), same, static_cast<unsigned>(bregs.size()));
++
++        // 1b. W7 G28 3/3: the producer's stripped-VS desc (the binning variant placed 256 bytes into the VS
++        // allocation, its own instruction size and branch stack) changes exactly SP_VS_BASE, SP_VS_INSTR_SIZE and
++        // SP_VS_CNTL_0 of the segment, as Turnip's tu6_emit_xs(binning variant) does; nothing else moves.
++        Pipe ps = p;
++        ps.pl.vs_va += 256u;
++        ps.pl.vs_instrlen = p.pl.vs_instrlen + 1u;
++        ps.pl.vs_branchstack = p.pl.vs_branchstack + 2u;
++        uint32_t sb[1024]{};
++        uint32_t sb_n = 0;
++        const NmEmitStatus sst =
++            nm_pm4_a8xx_compile_pso_draw_state_binning(&ps.pl, &ps.mrt, &ps.link, &ps.ext2, sb, 1024u, &sb_n);
++        CHECK(sst == NM_EMIT_OK && sb_n == bin_n, "stripped-VS segment rc=%d n=%u (binning %u)", static_cast<int>(sst),
++              sb_n, bin_n);
++        const auto sregs = reg_writes(std::vector<uint32_t>(sb, sb + sb_n));
++        unsigned moved = 0;
++        for (size_t i = 0; i < sregs.size() && i < bregs.size(); ++i) {
++            CHECK(sregs[i].first == bregs[i].first, "stripped-VS segment register order differs at %u", (unsigned)i);
++            if (sregs[i].second == bregs[i].second) continue;
++            ++moved;
++            const uint32_t g = sregs[i].first;
++            CHECK(g == 0xa81cu || g == 0xa81du || g == 0xa824u || g == 0xa800u,
++                  "stripped-VS segment changed 0x%04x", g);
++            if (g == 0xa81cu)
++                CHECK(sregs[i].second == static_cast<uint32_t>(ps.pl.vs_va), "SP_VS_BASE lo 0x%08x", sregs[i].second);
++        }
++        CHECK(moved >= 3u, "stripped-VS segment moved %u registers (want SP_VS_BASE, INSTR_SIZE, CNTL_0)", moved);
++        std::printf("%-34s binning=%u dwords, %u registers follow the stripped VS (SP_VS_BASE / INSTR_SIZE / CNTL_0)\n",
++                    "A840 binning SDS, stripped VS", sb_n, moved);
+     }
+ 
+     // 2. The binning pass of an A840 HW-VSC GMEM pass: SDS bind with and without a binning segment, and inline.
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index d8003ac38296..738e9d789e0a 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3595,6 +3595,11 @@ __attribute__((constructor)) static void nm_v2_binvs_strip_bridge(void) {
+     if (getenv("NATIVE_METAL_BINVS_STRIP") == nullptr && nm_v2_boot_word_present("nm-binvs-strip=1"))
+         setenv("NATIVE_METAL_BINVS_STRIP", "1", 0);
+ }
++// W7 G28 3/3 (word on only): render pipelines whose binning pass runs ir3's stripped binning VS, those that keep
++// the full VS there (the stripped variant failed the producer's rule), and binning compiles that failed.
++static std::atomic<uint64_t> g_nm_v2_binvs_strip_used{0};
++static std::atomic<uint64_t> g_nm_v2_binvs_strip_fallback{0};
++static std::atomic<uint64_t> g_nm_v2_binvs_strip_compile_fail{0};
+ // FPSPROG-2 (12 Dec 2026): device spellings for the two emitter switches of this lane, same bridge
+ // shape as above (the gesture lines fit the short boot words, not the exec_env spellings):
+ // nm-compositor-vsc=0 -> NM_A840_COMPOSITOR_VSC=0 (compositor VSC exception off, DESKFPS#2;
+@@ -8599,10 +8604,14 @@ nmv2_ios_root_unlocked:
+                                 if (statsGen8) {
+                                     NmPm4BinvsStats bvs{};
+                                     nm_pm4_a8xx_get_binvs_stats(&bvs);
+-                                    os_log(nm_v2_os_log(), "nmv2-w7-binvs on=%u compiled=%llu bin_sds_binds=%llu vs_only_binds=%llu",
++                                    os_log(nm_v2_os_log(), "nmv2-w7-binvs on=%u compiled=%llu bin_sds_binds=%llu vs_only_binds=%llu"
++                                           " strip_vs=%llu strip_fallback=%llu strip_compile_fail=%llu",
+                                            bvs.enabled, (unsigned long long)bvs.compiled,
+                                            (unsigned long long)bvs.bin_sds_binds,
+-                                           (unsigned long long)bvs.vs_only_binds);
++                                           (unsigned long long)bvs.vs_only_binds,
++                                           (unsigned long long)g_nm_v2_binvs_strip_used.load(std::memory_order_relaxed),
++                                           (unsigned long long)g_nm_v2_binvs_strip_fallback.load(std::memory_order_relaxed),
++                                           (unsigned long long)g_nm_v2_binvs_strip_compile_fail.load(std::memory_order_relaxed));
+                                 }
+                                 // W6 G14 path counter (lifetime): submissions whose kernel call ran without the
+                                 // device lock, of those pinned at submit, and submissions kept locked (no tunnel).
+@@ -18249,7 +18258,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                 (fn->_specializedName && fn->_specializedName.length > 0) ? fn->_specializedName : fn->_name;
+             req.function_name = bundle.internNS(entrySym);
+         }
+-        req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | (extraAirFlags & NM_AIR_FLAG_SAFE_CONSTLEN);
++        req.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS |
++                    (extraAirFlags & (NM_AIR_FLAG_SAFE_CONSTLEN | NM_AIR_FLAG_BINNING_PASS));
+         const BOOL singleSampleMode = nm_v2_single_sample_enabled(st ? st->_devInfo.chip_id : 0u);
+         if (singleSampleMode) {
+             req.flags |= NM_AIR_FLAG_SINGLE_SAMPLE;
+@@ -38341,6 +38351,53 @@ static const char *nm_v2_compiler_rev_str(void) {
+ }
+ 
+ #if NM_V2_HAS_AIR_COMPILER
++// W7 G28 3/3: may the binning pass of an A840 pipeline run ir3's stripped binning VS `bin` instead of `full`?
++// Our binning-pass state keeps the full VS's VFD state (VFD_CNTL_0/1 and the per-draw VFD_DEST registers), its
++// PVT_MEM layout, its const file (immediates, driver params, constant-data UBO) and its constlen, where Turnip
++// emits the binning variant's own (tu6_emit_variant(binning) + tu6_emit_vs). So every one of those the stripped
++// variant reads must equal the full VS's; returns why not, or nullptr when it may.
++static const char *nm_v2_binvs_strip_reject(NMV2Function *full, NMV2Function *bin) {
++    const NmAirReflection &r = full->_airCompiled.reflection;
++    const NmAirReflection &q = bin->_airCompiled.reflection;
++    if (q.stage != NM_AIR_STAGE_VERTEX) return "stage";
++    if (r.vs_pos_regid != NM_AIR_INVALID_REGID && q.vs_pos_regid == NM_AIR_INVALID_REGID) return "no-pos";
++    if (bin->_vsWritesPsize != full->_vsWritesPsize || q.vs_clip_mask != r.vs_clip_mask) return "psize-clip";
++    if (q.vs_vertex_id_regid != r.vs_vertex_id_regid || q.vs_instance_id_regid != r.vs_instance_id_regid)
++        return "sysval-regs";
++    for (uint32_t k = 0; k < q.input_count; ++k) {
++        if (!q.inputs || q.inputs[k].sysval) continue;
++        bool same = false;
++        for (uint32_t m = 0; r.inputs && m < r.input_count; ++m) {
++            if (!r.inputs[m].sysval && r.inputs[m].slot == q.inputs[k].slot) {
++                same = (r.inputs[m].regid == q.inputs[k].regid &&
++                        (q.inputs[k].compmask & ~r.inputs[m].compmask) == 0u);
++            }
++        }
++        if (!same) return "input-regs";
++    }
++    if (q.constlen_vec4s > r.constlen_vec4s) return "constlen";
++    if (bin->_pvtmemSizeBytes > full->_pvtmemSizeBytes ||
++        (bin->_pvtmemSizeBytes > 0u && bin->_pvtmemPerWave != full->_pvtmemPerWave))
++        return "pvtmem";
++    const NSUInteger fi = full->_immWordsData.length, bi = bin->_immWordsData.length;
++    if (fi != bi || bin->_immConstOffsetVec4 != full->_immConstOffsetVec4 ||
++        (bi > 0u && memcmp(bin->_immWordsData.bytes, full->_immWordsData.bytes, bi) != 0))
++        return "imm";
++    if (bin->_vsDriverParamOffsetVec4 != full->_vsDriverParamOffsetVec4 ||
++        bin->_vsDriverParamDwords != full->_vsDriverParamDwords)
++        return "driver-params";
++    if (bin->_constsUboIdx != full->_constsUboIdx || bin->_constantDataSize != full->_constantDataSize) return "consts";
++    if (bin->_constantDataSize > 0u) {
++        const uint64_t fe = (uint64_t)full->_constantDataOffset + full->_constantDataSize;
++        const uint64_t be = (uint64_t)bin->_constantDataOffset + bin->_constantDataSize;
++        if (fe > full->_ir3Bytecode.length || be > bin->_ir3Bytecode.length ||
++            memcmp((const uint8_t *)full->_ir3Bytecode.bytes + full->_constantDataOffset,
++                   (const uint8_t *)bin->_ir3Bytecode.bytes + bin->_constantDataOffset, bin->_constantDataSize) != 0)
++            return "consts";
++    }
++    return nullptr;
++}
++
+ static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src) {
+     NMV2Function *fn = [[NMV2Function alloc] init];
+     fn->_device = src->_device;
+@@ -38896,6 +38953,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+     // one fragment shader alone reaches 508..512, so nm_air_link_vs_fs() returned -13 for every WindowServer
+     // pipeline. Turnip trims with ir3_trim_constlen() and rebuilds the trimmed stage with key.safe_constlen
+     // (tu_pipeline.cc / tu_shader.cc); do the same here, before the pipeline cache key is hashed.
++    BOOL vsSafeConstlen = NO;  // W7 G28 3/3: a binning VS of a trimmed VS is compiled with the same key
+     if (vsFn->_hasAirCompiled && (fsFn->_hasAirCompiled || synthesizedEmptyDepthFs)) {
+         NmAirReflection noFsRefl{};
+         noFsRefl.stage = NM_AIR_STAGE_FRAGMENT;
+@@ -38913,6 +38971,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+                 return nil;
+             }
+             vsFn = safeVs;
++            vsSafeConstlen = YES;
+         }
+         if ((trim & NM_AIR_TRIM_FS) != 0u && !synthesizedEmptyDepthFs && fnHasAirSource(fsFn)) {
+             NMV2Function *safeFs = nm_v2_clone_function_for_compile(fsFn);
+@@ -39326,12 +39385,59 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+ 
+     const uint64_t vsBytes = (uint64_t)vsFn->_ir3Bytecode.length;
+     const uint64_t vsImmBytes = (uint64_t)vsFn->_immWordsData.length;
++    // W7 G28 3/3 (nm-binvs-strip; UniXNU/NativeMetal PR #74 cd6ba94c / 093bd685 producer, method; Mesa 1b7dfc3d
++    // Turnip VS_BINNING): with the word on, an A8XX pipeline also compiles ir3's binning-pass variant of its VS
++    // (NM_AIR_FLAG_BINNING_PASS, same key as the VS: safe-constlen when trimmed) and, when it may stand in for the
++    // full VS in the binning pass (nm_v2_binvs_strip_reject), places its code after the VS code in the VS shader
++    // allocation at a 256-byte boundary. The binning segment then points SP_VS_BASE there (vs_offset), so the
++    // pipeline bind's VS lease covers it (lifetime, CPU-write clean). Off: no compile, the W6 allocation.
++    NMV2Function *binVsFn = nil;
++    uint64_t binVsOff = 0ULL;
++    NSMutableData *vsCombinedCode = nil;
++    (void)binVsOff;
++#if NM_V2_HAS_AIR_COMPILER
++    {
++        static const bool sBinvsStrip = []() {
++            const char *e = getenv("NATIVE_METAL_BINVS_STRIP");
++            return e != nullptr && e[0] == '1';
++        }();
++        const uint32_t chip = st->_devInfo.chip_id;
++        if (sBinvsStrip && (chip & 0xFF000000u) == 0x44000000u && vsHasAirSource && vsFn->_hasAirCompiled &&
++            vsBytes > 0u) {
++            NMV2Function *bv = nm_v2_clone_function_for_compile(vsFn);
++            NSError *bErr = nil;
++            const uint32_t bFlags = NM_AIR_FLAG_BINNING_PASS | (vsSafeConstlen ? NM_AIR_FLAG_SAFE_CONSTLEN : 0u);
++            if (bv && nm_v2_compile_air_function_ex(st, bv, nil, descriptor.vertexLinkedFunctions, NO, NO, nullptr,
++                                                    &bErr, 1u, nullptr, vsPreloaded, bFlags) &&
++                bv->_hasAirCompiled && bv->_ir3Bytecode.length > 0u) {
++                const char *why = nm_v2_binvs_strip_reject(vsFn, bv);
++                if (why == nullptr) {
++                    binVsOff = (vsBytes + kNMV2ShaderSlabAlign - 1ULL) & ~(kNMV2ShaderSlabAlign - 1ULL);
++                    vsCombinedCode = [NSMutableData dataWithLength:(NSUInteger)(binVsOff + bv->_ir3Bytecode.length)];
++                    memcpy(vsCombinedCode.mutableBytes, vsFn->_ir3Bytecode.bytes, (size_t)vsBytes);
++                    memcpy((uint8_t *)vsCombinedCode.mutableBytes + binVsOff, bv->_ir3Bytecode.bytes,
++                           bv->_ir3Bytecode.length);
++                    binVsFn = bv;
++                } else {
++                    static std::atomic<uint32_t> sBinvsRejectLogs{0};
++                    if (sBinvsRejectLogs.fetch_add(1u, std::memory_order_relaxed) < 16u) {
++                        os_log(nm_v2_os_log(), "nmv2-w7-binvs full VS kept in the binning pass vs=%{public}s why=%{public}s",
++                               vsFn->_name.UTF8String ?: "", why);
++                    }
++                    g_nm_v2_binvs_strip_fallback.fetch_add(1u, std::memory_order_relaxed);
++                }
++            } else {
++                g_nm_v2_binvs_strip_compile_fail.fetch_add(1u, std::memory_order_relaxed);
++            }
++        }
++    }
++#endif
+     NMV2ShaderBinarySlab *vsShaderSlab = nil;
+     NmV2ResourceInfo vsInfo{};
+     uint64_t vsImmOffset = 0ULL;
+     int32_t vsAllocRc = NM_V2_OK;
+-    if (![st _allocShaderBinaryBytes:vsBytes
+-                               bytes:vsFn->_ir3Bytecode.bytes
++    if (![st _allocShaderBinaryBytes:(vsCombinedCode ? (uint64_t)vsCombinedCode.length : vsBytes)
++                               bytes:(vsCombinedCode ? vsCombinedCode.bytes : vsFn->_ir3Bytecode.bytes)
+                             immBytes:vsImmBytes
+                               immSrc:vsFn->_immWordsData.bytes
+                              outSlab:&vsShaderSlab
+@@ -39461,6 +39567,8 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+     }
+ 
+ #if NM_V2_HAS_AIR_COMPILER
++    NmAirVsFsLinkage binVsLink{};  // W7 G28 3/3: binning VS -> no FS (Turnip tu6_emit_vpc(binning VS) alone)
++    BOOL haveBinVsLink = NO;
+     if (vsFn->_hasAirCompiled && (fsFn->_hasAirCompiled || synthesizedEmptyDepthFs)) {
+         NmAirReflection emptyFsRefl{};
+         emptyFsRefl.stage = NM_AIR_STAGE_FRAGMENT;
+@@ -39534,6 +39642,10 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+         ext2.clip_dist_03_loc = link.clip_dist_03_loc;
+         ext2.clip_dist_47_loc = link.clip_dist_47_loc;
+         linkedFromAir = YES;
++        if (binVsFn) {
++            haveBinVsLink =
++                (nm_air_link_vs_fs(&binVsFn->_airCompiled.reflection, &emptyFsRefl, &binVsLink) == NM_AIR_OK);
++        }
+     }
+ #endif
+     if (!linkedFromAir) {
+@@ -39748,14 +39860,69 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+             const uint32_t padDwords = (sdsWritten + 3u) & ~3u;
+             if (sBinvs && padDwords < 1024u) {
+                 for (uint32_t p = sdsWritten; p < padDwords; ++p) sdsWords[p] = 0u;
++                const NmV2RenderPipelineDesc *binDesc = &pso->_descTemplate;
++                const NmV2RenderPipelineLinkageExt *binLinkExtPtr = pso->_hasLinkageExt ? &pso->_linkageExt : nullptr;
++                const NmV2RenderPipelineExt2 *binExt2Ptr = pso->_hasExt2 ? &pso->_ext2 : nullptr;
++                BOOL usesStrippedVs = NO;
++#if NM_V2_HAS_AIR_COMPILER
++                // W7 G28 3/3: the binning segment runs the stripped VS placed at binVsOff in the VS allocation.
++                // Its own program (base, instruction size, branch stack, flags) and its own VS-only VPC linkage;
++                // the full VS's constlen (Turnip keeps it in BINNING; ir3 gives a binning variant the full
++                // VS's const file) and register footprints of at least the full VS's (the full VS's VFD state
++                // stays programmed in the binning pass and may load registers the stripped VS does not read).
++                NmV2RenderPipelineDesc binTpl;
++                NmV2RenderPipelineLinkageExt binLinkExt;
++                NmV2RenderPipelineExt2 binExt2;
++                if (binVsFn && haveBinVsLink && pso->_hasLinkageExt && pso->_hasExt2) {
++                    binTpl = pso->_descTemplate;
++                    binTpl.vs_offset = binVsOff;
++                    binTpl.vs_instrlen = binVsFn->_instrlenBlocks
++                                             ? binVsFn->_instrlenBlocks
++                                             : (uint32_t)((binVsFn->_ir3Bytecode.length + 127u) / 128u);
++                    binTpl.vs_full_regs = std::max<uint32_t>(binVsFn->_fullRegs, pso->_descTemplate.vs_full_regs);
++                    binTpl.vs_half_regs = std::max<uint32_t>(binVsFn->_halfRegs, pso->_descTemplate.vs_half_regs);
++                    binTpl.vs_branchstack = binVsFn->_branchstack;
++                    binTpl.vs_flags = binVsFn->_shaderFlags;
++                    binTpl.vpc_stride = binVsLink.stride_in_vpc ? binVsLink.stride_in_vpc : 4u;
++                    binTpl.pos_loc = binVsLink.pos_loc;
++                    binTpl.psize_loc = binVsLink.psize_loc;
++                    binTpl.num_nonpos_var = binVsLink.num_nonpos_var;
++                    binTpl.vs_out_count = binVsLink.vs_out_count ? binVsLink.vs_out_count : 1u;
++                    for (int i = 0; i < 4; ++i) {
++                        binTpl.vs_out_reg[i] = binVsLink.vs_out_reg[i];
++                        binTpl.vs_vpc_dst[i] = binVsLink.vs_vpc_dst[i];
++                    }
++                    binLinkExt = pso->_linkageExt;
++                    binLinkExt.sp_out_reg_count = binVsLink.sp_out_reg_count;
++                    binLinkExt.sp_vpc_dst_count = binVsLink.sp_vpc_dst_count;
++                    binLinkExt.layer_loc = binVsLink.layer_loc;
++                    binLinkExt.viewport_loc = binVsLink.viewport_loc;
++                    for (int i = 0; i < 16; ++i) binLinkExt.vs_out_reg[i] = binVsLink.vs_out_reg[i];
++                    for (int i = 0; i < 8; ++i) binLinkExt.vs_vpc_dst[i] = binVsLink.vs_vpc_dst[i];
++                    binExt2 = pso->_ext2;
++                    binExt2.clip_mask = binVsLink.clip_mask & 0xFFu;
++                    binExt2.clip_dist_03_loc = binVsLink.clip_dist_03_loc;
++                    binExt2.clip_dist_47_loc = binVsLink.clip_dist_47_loc;
++                    if (binVsLink.psize_loc != 255u) binExt2.ext2_flags |= NM_V2_RP_EXT2_HAS_PSIZE;
++                    binDesc = &binTpl;
++                    binLinkExtPtr = &binLinkExt;
++                    binExt2Ptr = &binExt2;
++                    usesStrippedVs = YES;
++                }
++#endif
+                 if (nm_v2_compile_pso_draw_state_binning(
+-                        st->_dev, &pso->_descTemplate,
++                        st->_dev, binDesc,
+                         pso->_hasMrtExt ? &pso->_mrtExt : nullptr,
+-                        pso->_hasLinkageExt ? &pso->_linkageExt : nullptr,
+-                        pso->_hasExt2 ? &pso->_ext2 : nullptr,
++                        binLinkExtPtr,
++                        binExt2Ptr,
+                         sdsWords + padDwords, 1024u - padDwords,
+                         &binWritten) != NM_V2_OK) {
+                     binWritten = 0u;
++                } else if (usesStrippedVs) {
++                    g_nm_v2_binvs_strip_used.fetch_add(1u, std::memory_order_relaxed);
++                }
++                if (binVsFn && (!usesStrippedVs || binWritten == 0u)) {
++                    g_nm_v2_binvs_strip_fallback.fetch_add(1u, std::memory_order_relaxed);
+                 }
+             }
+             const uint32_t uploadDwords = (binWritten > 0u) ? (padDwords + binWritten) : sdsWritten;
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 4b6e2dc7cd63..a096d93e50d2 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -3633,8 +3633,20 @@ fn compile_pso_draw_state_impl(
+             Ok(r) if r.descriptor.gpu_addr.address_space_generation == cur_gen => r.descriptor,
+             _ => return NM_V2_ERR_PLAN,
+         };
+-        let vs_va = vs_desc.gpu_addr.va;
+-        let fs_va = fs_desc.gpu_addr.va;
++        // W7 G28 3/3: the shader offsets inside their allocations, as the pipeline bind applies them
++        // (metal-plan BindRenderPipeline). The producer sets vs_offset only for the binning segment's stripped VS
++        // (placed after the full VS code); every other desc has 0 here, so its SDS is unchanged.
++        if (pso.vs_offset != 0 && pso.vs_offset >= vs_desc.gpu_addr.size_bytes)
++            || (pso.fs_offset != 0 && pso.fs_offset >= fs_desc.gpu_addr.size_bytes)
++        {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let Some(vs_va) = vs_desc.gpu_addr.va.checked_add(pso.vs_offset) else {
++            return NM_V2_ERR_INVALID_ARG;
++        };
++        let Some(fs_va) = fs_desc.gpu_addr.va.checked_add(pso.fs_offset) else {
++            return NM_V2_ERR_INVALID_ARG;
++        };
+         let pso_pl = pso.to_payload(vs_va, fs_va);
+         let mrt_pl = ext.map(|e| e.to_payload());
+         let route = pm4_route_for_chip(g.backend.device_info().chip_id);
+@@ -16686,6 +16698,34 @@ mod tests {
+             );
+             assert_eq!(bn, 0);
+         }
++        // W7 G28 3/3: the SDS compile places SP_VS_BASE at the desc's vs_offset inside the VS allocation (where
++        // the producer puts the stripped binning VS), as the bind does; 0 keeps the allocation base; an offset
++        // outside the allocation is refused.
++        {
++            let mut ow = [0u32; 16];
++            let mut on = 0u32;
++            let mut off_pso = pso;
++            assert_eq!(
++                nm_v2_compile_pso_draw_state(dev, &off_pso, core::ptr::null(), core::ptr::null(), core::ptr::null(),
++                                             ow.as_mut_ptr(), ow.len() as u32, &mut on),
++                NM_V2_OK
++            );
++            assert_eq!(ow[1], vs.gpu_va as u32);
++            off_pso.vs_offset = 256;
++            assert_eq!(
++                nm_v2_compile_pso_draw_state(dev, &off_pso, core::ptr::null(), core::ptr::null(), core::ptr::null(),
++                                             ow.as_mut_ptr(), ow.len() as u32, &mut on),
++                NM_V2_OK
++            );
++            assert_eq!(ow[1], (vs.gpu_va + 256) as u32);
++            assert_eq!(ow[2], fs.gpu_va as u32);
++            off_pso.vs_offset = 4096;
++            assert_eq!(
++                nm_v2_compile_pso_draw_state(dev, &off_pso, core::ptr::null(), core::ptr::null(), core::ptr::null(),
++                                             ow.as_mut_ptr(), ow.len() as u32, &mut on),
++                NM_V2_ERR_INVALID_ARG
++            );
++        }
+ 
+         // 5. Commit a bundled batch and verify 0-trap `nm_v2_resource_try_retire_for_reuse` + `reset_ubwc_flags`!
+         let mut b_commit: *mut NmV2CommandBatch = core::ptr::null_mut();
+-- 
+2.43.0
+

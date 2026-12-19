@@ -1,0 +1,1278 @@
+From 7c0e6417f9f20529b359fcfa2d21efb7214b4725 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 04:08:07 +0200
+Subject: [PATCH 166/168] W7 G28 1/3: A840 binning-pass pipeline state
+ (nm-binvs-strip, default 0)
+
+Method of UniXNU/NativeMetal PR #73 commits e82098e7 and ff59e207
+(pm4-a740 emitter.cpp / sysmem_3d.cpp / gmem_a740.cpp, native-metal-v2-ffi
+lib.rs, NativeAdrenoMetalV2.mm; SPDX MIT per file), adapted to the A8XX
+register map and to Turnip at Mesa 1b7dfc3d: with the word on, the HW-VSC
+binning pass of an A840 GMEM pass binds the binning-pass state of each
+pipeline instead of the full VS+FS state.
+
+What the binning-pass state is (Turnip TU_DRAW_STATE_VS_BINNING =
+tu6_emit_variant(VS) + tu6_emit_vpc(VS, no HS/DS/GS/FS)):
+- emit_render_pipeline_state_binning_immutable: the VS xs registers, the
+  VS-side VPC / PC / GRAS linkage, SP_VS_OUTPUT_REG / SP_VS_VPC_DEST_REG,
+  the VS stereo / streamout / point-size PKT4s and VFD_CNTL_1..6.
+- emit_render_pipeline_state_binning_dynamic: the full program config
+  (all SP_xS_CONST_CONFIG / SP_xS_CONFIG and the VS/FS constlen, which
+  Turnip keeps in BINNING) and the rasterizer registers, minus the FS
+  texture prefetch (FS draw group, not enabled in BINNING).
+- emit_render_pipeline_state_binning_vs_only: both, VFD_CNTL_0 included
+  (a pipeline without a binning segment).
+No FS program, MRT, RB output, SP_REG_PROG_ID or varying state.
+
+Bind (emitter.cpp BIND_RENDER_PIPELINE): inline_args[4] = dwords of the
+binning segment the producer packed after the full SDS at the next
+4-dword boundary (PR #73's encoding). In a binning-only pass with the word
+on: segment -> CP_SET_DRAW_STATE group 0 on it + the binning dynamic
+part; none -> the vs_only form. No FS texture reload in that form. The
+tiles bind the full state as before.
+
+Producer: nm_pm4_a8xx_compile_pso_draw_state_binning (A8XX instance),
+nm_v2_compile_pso_draw_state_binning (FFI, NmV2DrawBundle::bin_sds_dwords
+takes the old _pad_sds word, same layout), the plan carries it as
+inline_args[4] and widens the SDS reloc range check over it, and the .mm
+PSO producer compiles it after the SDS into one upload (word on only).
+
+Adaptation note (A840):
+- A8XX offsets from a6xx.xml at the pin (VPC_VS_CNTL 0x9300, VPC_VS_CLIP_
+  CULL_CNTL 0x9307, VPC_VS_SIV_CNTL 0x930a, GRAS_CL_VS_CLIP_CULL_DISTANCE
+  0x8201, GRAS_SU_VS_SIV_CNTL 0x820e, PC_VS_CNTL 0x9b02, ...) through the
+  chip-templated packers; the _V2 copies are dropped as Turnip does
+  (CHIP <= A7XX; NM_PM4_GEN7_ONLY slots).
+- Upstream disabled the FS and set the PS constlen to 4 in the binning
+  state; Turnip keeps the full config and constlen, so we do.
+- Upstream's gmem begin/end changes are not taken here: the FS disable
+  before VSC_BINNING_START contradicts Turnip's binning config, and the
+  per-plan VSC pitches + CP_COND_WRITE5 overflow test belong to dynamic
+  VSC sizing (G29's scope; Turnip's emit_vsc_overflow_test needs a host
+  side that grows the pitches, which our fixed NM_A840_VSC pitches lack).
+- A8XX only: the word reader is false on the A7XX instance and the FFI
+  refuses the binning compile on A7XX, so A740 streams never change.
+
+Default off (O4 high risk): boot word nm-binvs-strip=1 or
+NATIVE_METAL_BINVS_STRIP=1. Off, inline_args[4] is ignored, the producer
+uploads the W6 SDS, and every A840 stream is the W6 stream byte for byte.
+Startup log: nmv2-w6 (and nmv2-w5) fill binvs_strip=%u; nmv2-w7-binvs
+on=%u compiled=%llu bin_sds_binds=%llu vs_only_binds=%llu counts the path
+(nm_pm4_a8xx_get_binvs_stats).
+
+Tests: a8xx_perf_rules_test binvs-on / binvs-off: the binning segment of
+a test pipeline is exactly Turnip's VS_BINNING register set for that VS
+(28 registers by A8XX offset) plus 9 rasterizer / VFD registers our full
+state carries, every value equal to the full SDS's, nothing FS-side or
+_V2; in an A840 HW-VSC pass the binning pass binds the segment (or the
+inline form) and the tiles the full SDS; word off: inline_args[4] changes
+nothing and the segment is refused. FFI: the bundle's bin_sds_dwords
+reaches inline_args[4], over-range segments are refused.
+---
+ cpp/pm4-a740/include/pm4_a740/ib_writer.hpp   |  25 ++
+ cpp/pm4-a740/src/emitter.cpp                  | 107 +++++++-
+ cpp/pm4-a740/src/sysmem_3d.cpp                | 174 +++++++++++-
+ cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h |  23 ++
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   | 247 +++++++++++++++++-
+ .../NativeAdrenoMetalV2.mm                    |  64 ++++-
+ objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h   |  12 +-
+ rust/metal-plan/src/batch_builder.rs          |  38 ++-
+ rust/native-metal-v2-ffi/src/lib.rs           | 146 ++++++++++-
+ 9 files changed, 812 insertions(+), 24 deletions(-)
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index e8a209d05318..9064a2676525 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -620,6 +620,31 @@ NmEmitStatus emit_render_pipeline_state_dynamic(
+     const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
+     const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
+     const NmRenderPipelineExt2Payload *ext2 = nullptr);
++// W7 G28 (nm-binvs-strip, A8XX binning pass): Turnip's TU_DRAW_STATE_VS_BINNING split the same way.
++// - `_binning_immutable`: VS xs CRB, VS-side VPC/PC/GRAS linkage, VS stereo/streamout/point-size PKT4s,
++//   VFD_CNTL_1..6 (precompiled after the full SDS by nm_pm4_*_compile_pso_draw_state_binning).
++// - `_binning_dynamic`: the full program config (all SP_xS_CONST_CONFIG / SP_xS_CONFIG and constlen,
++//   as Turnip keeps them in BINNING) and the rasterizer registers, minus the FS texture prefetch.
++// - `_binning_vs_only`: both, plus VFD_CNTL_0 (no binning SDS).
++NmEmitStatus emit_render_pipeline_state_binning_immutable(
++    IbWriter &writer, const NmRenderPipelinePayload &pl,
++    const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
++    const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
++    const NmRenderPipelineExt2Payload *ext2 = nullptr);
++NmEmitStatus emit_render_pipeline_state_binning_dynamic(
++    IbWriter &writer, const NmRenderPipelinePayload &pl,
++    const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
++    const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
++    const NmRenderPipelineExt2Payload *ext2 = nullptr);
++NmEmitStatus emit_render_pipeline_state_binning_vs_only(
++    IbWriter &writer, const NmRenderPipelinePayload &pl,
++    const NmRenderPipelineMrtExtPayload *mrt_ext = nullptr,
++    const NmRenderPipelineLinkageExtPayload *link_ext = nullptr,
++    const NmRenderPipelineExt2Payload *ext2 = nullptr);
++// W7 G28: NATIVE_METAL_BINVS_STRIP=1 (boot word nm-binvs-strip=1), read once; always false on A7XX.
++bool binvs_strip_enabled();
++void binvs_count_bind(bool with_bin_sds);
++void binvs_count_compiled();
+ NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportScissorPayload &pl);
+ NmEmitStatus emit_viewports_scissors_state(IbWriter &writer, const NmViewportScissorPayload *pls,
+                                            uint32_t count, uint32_t max_rt_w = 0, uint32_t max_rt_h = 0);
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 600e2e4c5c42..a981b955c4a0 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1690,11 +1690,30 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     return NM_EMIT_FAIL_CHECK(NM_EMIT_ERR_INVALID_ARGUMENT, "pipe_sds_dwords", sds_dw_raw, 0xFFFFu);
+                 }
+                 const uint32_t sds_dwords = static_cast<uint32_t>(sds_dw_raw);
++                // W7 G28 (UniXNU/NativeMetal PR #73 e82098e7, method): inline_args[4] = dwords of the binning-pass
++                // segment the producer packed after the full SDS (at the next 4-dword boundary). Only read with
++                // nm-binvs-strip on (A8XX); off, the argument is ignored and every path below is the W6 one.
++                const bool binvs = nm::pm4::binvs_strip_enabled() && pstate.binning_only;
++                uint64_t bin_sds_va = 0ULL;
++                uint32_t bin_sds_dwords = 0u;
++                if (nm::pm4::binvs_strip_enabled()) {
++                    const uint64_t bin_dw_raw = c.inline_args[4];
++                    if (bin_dw_raw > 0xFFFFULL || (bin_dw_raw != 0ULL && sds_va == 0ULL)) {
++                        return NM_EMIT_FAIL_CHECK(NM_EMIT_ERR_INVALID_ARGUMENT, "pipe_bin_sds_dwords", bin_dw_raw,
++                                                  0xFFFFu);
++                    }
++                    if (bin_dw_raw != 0ULL) {
++                        bin_sds_dwords = static_cast<uint32_t>(bin_dw_raw);
++                        bin_sds_va = sds_va + static_cast<uint64_t>((sds_dwords + 3u) & ~3u) * 4ULL;
++                    }
++                }
++                const uint64_t eff_sds_va = binvs ? bin_sds_va : sds_va;
++                const uint32_t eff_sds_dwords = binvs ? bin_sds_dwords : sds_dwords;
+                 const uint8_t *cur_pipe_ptr = batch_bytes + hdr.payload_offset + c.payload_offset;
+                 if (pstate.last_pipe_valid &&
+                     c.payload_bytes == pstate.last_pipe_len &&
+-                    pstate.last_sds_va == sds_va &&
+-                    pstate.last_sds_dwords == sds_dwords &&
++                    pstate.last_sds_va == eff_sds_va &&
++                    pstate.last_sds_dwords == eff_sds_dwords &&
+                     std::memcmp(cur_pipe_ptr, batch_bytes + hdr.payload_offset + pstate.last_pipe_off,
+                                 c.payload_bytes) == 0) {
+                     if (!record_only) {
+@@ -1736,7 +1755,31 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     rs = attach_refs_for(idx);
+                     if (rs != NM_EMIT_OK) return rs;
+                 }
+-                if (sds_va != 0ULL) {
++                if (binvs) {
++                    // W7 G28: the binning pass binds the binning-pass state (Turnip TU_DRAW_STATE_VS_BINNING plus
++                    // the program config it keeps in BINNING). A subset of the full state, so the budgets above hold.
++                    if (bin_sds_va != 0ULL) {
++                        if (pstate.last_sds_va != bin_sds_va || pstate.last_sds_dwords != bin_sds_dwords) {
++                            rs = dst_writer.emit_draw_state_group(0u, bin_sds_va, bin_sds_dwords);
++                            if (rs != NM_EMIT_OK) return rs;
++                        }
++                        rs = nm::pm4::emit_render_pipeline_state_binning_dynamic(dst_writer, rp_pl, mrt_ext_ptr,
++                                                                                 link_ext_ptr, ext2_ptr);
++                        if (rs != NM_EMIT_OK) return rs;
++                    } else {
++                        if (pstate.last_sds_va != 0ULL) {
++                            rs = dst_writer.emit_disable_all_draw_states();
++                            if (rs != NM_EMIT_OK) return rs;
++                        }
++                        rs = nm::pm4::emit_render_pipeline_state_binning_vs_only(dst_writer, rp_pl, mrt_ext_ptr,
++                                                                                 link_ext_ptr, ext2_ptr);
++                        if (rs != NM_EMIT_OK) return rs;
++                    }
++                    pstate.last_sds_va = bin_sds_va;
++                    pstate.last_sds_dwords = bin_sds_dwords;
++                    // The binning body is emitted once per pass into its scratch writer (record_only there).
++                    nm::pm4::binvs_count_bind(bin_sds_va != 0ULL);
++                } else if (sds_va != 0ULL) {
+                     if (pstate.last_sds_va != sds_va || pstate.last_sds_dwords != sds_dwords) {
+                         rs = dst_writer.emit_draw_state_group(0u, sds_va, sds_dwords);
+                         if (rs != NM_EMIT_OK) return rs;
+@@ -1809,7 +1852,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 }
+                 // The SP_UPDATE_CNTL(.fs_state = 1) just written (inline in both the SDS and the
+                 // full path) dropped any earlier SB6_FS_TEX load, so reload it after this bind.
+-                if (reads_fb) {
++                // W7 G28: not in the binning-pass form (no FS runs in BINNING).
++                if (reads_fb && !binvs) {
+                     if (pstate.fb_load_offsets != nullptr) {
+                         pstate.fb_load_offsets->push_back(dst_writer.word_count());
+                     } else if (pstate.fb_tex_count > 0u) {
+@@ -8739,6 +8783,61 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
+ #endif
+ }
+ 
++#if NM_PM4_GEN8
++// W7 G28 (nm-binvs-strip): the binning-pass immutable segment, built like nm_pm4_a8xx_compile_pso_draw_state
++// (UniXNU/NativeMetal PR #73 nm_pm4_a740_compile_pso_draw_state_binning, method; A8XX only here).
++NmEmitStatus nm_pm4_a8xx_compile_pso_draw_state_binning(
++    const NmRenderPipelinePayload *pl,
++    const NmRenderPipelineMrtExtPayload *mrt_ext,
++    const NmRenderPipelineLinkageExtPayload *link_ext,
++    const NmRenderPipelineExt2Payload *ext2,
++    uint32_t *out_words,
++    uint32_t out_capacity_words,
++    uint32_t *out_word_count) {
++    if (!pl || !out_words || !out_word_count) {
++        return NM_EMIT_ERR_INVALID_ARGUMENT;
++    }
++    *out_word_count = 0u;
++    if (!nm::pm4::binvs_strip_enabled()) {
++        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++    }
++#if defined(__EXCEPTIONS) && __EXCEPTIONS
++    try {
++#endif
++        nm::pm4::IbLimits lim{};
++        lim.max_segments = 1;
++        lim.emit_ib1_preamble = false;
++        lim.max_dwords_per_ib = 1024u;
++        nm::pm4::IbWriter w(lim);
++        NmEmitStatus st = w.ensure_budget(512u, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
++        if (st != NM_EMIT_OK) return st;
++        st = nm::pm4::emit_render_pipeline_state_binning_immutable(w, *pl, mrt_ext, link_ext, ext2);
++        if (st != NM_EMIT_OK) return st;
++        nm::pm4::SegmentedBatch batch{};
++        st = w.finish(batch);
++        if (st != NM_EMIT_OK) return st;
++        const uint32_t cnt = static_cast<uint32_t>(batch.words.size());
++        if (cnt == 0u || cnt > 0xFFFFu) {
++            return NM_EMIT_ERR_INVALID_ARGUMENT;
++        }
++        if (cnt > out_capacity_words) {
++            *out_word_count = cnt;
++            return NM_EMIT_ERR_OUT_OF_CAPACITY;
++        }
++        std::memcpy(out_words, batch.words.data(), static_cast<size_t>(cnt) * sizeof(uint32_t));
++        *out_word_count = cnt;
++        nm::pm4::binvs_count_compiled();
++        return NM_EMIT_OK;
++#if defined(__EXCEPTIONS) && __EXCEPTIONS
++    } catch (const std::bad_alloc &) {
++        return NM_EMIT_ERR_OUT_OF_CAPACITY;
++    } catch (...) {
++        return NM_EMIT_ERR_INVALID_ARGUMENT;
++    }
++#endif
++}
++#endif
++
+ void nm_pm4_a740_get_fb_guard_stats(NmPm4FbGuardStats *out_stats) {
+     if (!out_stats) return;
+     out_stats->gmem_kept = nm::pm4::g_fb_guard_gmem_kept.load(std::memory_order_relaxed);
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index d245616b73e0..a29efbd43516 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -2348,7 +2348,8 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+                                              const NmRenderPipelineLinkageExtPayload *link_ext,
+                                              const NmRenderPipelineExt2Payload *ext2,
+                                              bool emit_immutable,
+-                                             bool emit_dynamic) {
++                                             bool emit_dynamic,
++                                             bool binning = false) {
+     // A740 SP_{VS,PS}_BASE requires 128-byte (icache block) alignment (`tu_shader.cc:1892`, #199.4).
+     if (pl.vs_va == 0 || (pl.vs_va & 0x7Fu) != 0 || pl.fs_va == 0 || (pl.fs_va & 0x7Fu) != 0) {
+         return NM_EMIT_ERR_INVALID_ALIGNMENT;
+@@ -3026,7 +3027,90 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+         if (st != NM_EMIT_OK) return st;
+     }
+ 
+-    if (emit_immutable) {
++    if (emit_immutable && binning) {
++        // W7 G28 binning-pass state (UniXNU/NativeMetal PR #73 e82098e7 / ff59e207 method, adapted to Turnip
++        // at Mesa 1b7dfc3d): what Turnip binds as TU_DRAW_STATE_VS_BINNING = tu6_emit_variant(VS binning
++        // variant) + tu6_emit_vpc(binning variant, no HS/DS/GS/FS): the VS xs registers, the VS stereo / VFD
++        // registers, and the VS-side VPC / PC / GRAS linkage. No FS program, MRT, RB output or varying state
++        // (Turnip's FS draw groups are not enabled in BINNING). The _V2 linkage copies are A7XX-only
++        // (CHIP <= A7XX; the NM_PM4_GEN7_ONLY slots are { .reg = 0 } on A8XX and the bunch drops them).
++        const std::pair<uint32_t, uint32_t> xs_vs_crb[] = {
++            {vs_cntl0.reg, static_cast<uint32_t>(vs_cntl0.value)},
++            {vs_isz.reg, static_cast<uint32_t>(vs_isz.value)},
++            {vs_pc.reg, static_cast<uint32_t>(vs_pc.value)},
++            {vs_base.reg, static_cast<uint32_t>(vs_base.value & 0xFFFFFFFFu)},
++            {vs_base.reg + 1, static_cast<uint32_t>((vs_base.value >> 32) & 0xFFFFFFFFu)},
++            {vs_pvt_param.reg, static_cast<uint32_t>(vs_pvt_param.value)},
++            {vs_pvt_base.reg, static_cast<uint32_t>(vs_pvt_base.value & 0xFFFFFFFFu)},
++            {vs_pvt_base.reg + 1, static_cast<uint32_t>((vs_pvt_base.value >> 32) & 0xFFFFFFFFu)},
++            {vs_pvt_size.reg, static_cast<uint32_t>(vs_pvt_size.value)},
++            {vs_pvt_off.reg, static_cast<uint32_t>(vs_pvt_off.value)},
++            {vs_vgs.reg, static_cast<uint32_t>(vs_vgs.value)},
++        };
++        st = writer.emit_context_reg_bunch(xs_vs_crb, sizeof(xs_vs_crb) / sizeof(xs_vs_crb[0]));
++        if (st != NM_EMIT_OK) return st;
++
++        // tu6_emit_vpc VS half: SP_VS_OUTPUT_CNTL, VPC_VS_CNTL, clip/cull, SIV, PC_VS_CNTL and the
++        // SP_VS_OUTPUT_REG / SP_VS_VPC_DEST_REG of the bound VS (the stripped binning VS when the
++        // producer compiled one). The FS-side sRGB twins and SP_PS_MRT_REG are left out.
++        std::pair<uint32_t, uint32_t> vpc_crb[40];
++        size_t vpc_crb_n = 0;
++        vpc_crb[vpc_crb_n++] = {vs_out_cntl.reg, static_cast<uint32_t>(vs_out_cntl.value)};
++        vpc_crb[vpc_crb_n++] = {vpc_vs.reg, static_cast<uint32_t>(vpc_vs.value)};
++        vpc_crb[vpc_crb_n++] = {vpc_clip.reg, static_cast<uint32_t>(vpc_clip.value)};
++        vpc_crb[vpc_crb_n++] = {vpc_clip2.reg, static_cast<uint32_t>(vpc_clip2.value)};
++        vpc_crb[vpc_crb_n++] = {gras_clip.reg, static_cast<uint32_t>(gras_clip.value)};
++        vpc_crb[vpc_crb_n++] = {vpc_siv.reg, static_cast<uint32_t>(vpc_siv.value)};
++        vpc_crb[vpc_crb_n++] = {vpc_siv2.reg, static_cast<uint32_t>(vpc_siv2.value)};
++        vpc_crb[vpc_crb_n++] = {gras_siv.reg, static_cast<uint32_t>(gras_siv.value)};
++        vpc_crb[vpc_crb_n++] = {pc_vs.reg, static_cast<uint32_t>(pc_vs.value)};
++        if (link_ext) {
++            const uint32_t eff_vs_out_cnt = pl.vs_out_count ? pl.vs_out_count : 1u;
++            const uint32_t sp_out_cnt = std::min<uint32_t>(
++                link_ext->sp_out_reg_count ? link_ext->sp_out_reg_count : ((eff_vs_out_cnt + 1u) / 2u), 16u);
++            const uint32_t sp_vpc_cnt = std::min<uint32_t>(
++                link_ext->sp_vpc_dst_count ? link_ext->sp_vpc_dst_count : ((eff_vs_out_cnt + 3u) / 4u), 8u);
++            for (uint32_t i = 0; i < sp_out_cnt; ++i) {
++                const auto out_r = A6XX_SP_VS_OUTPUT_REG(i, .dword = link_ext->vs_out_reg[i]);
++                vpc_crb[vpc_crb_n++] = {out_r.reg, static_cast<uint32_t>(out_r.value)};
++            }
++            for (uint32_t i = 0; i < sp_vpc_cnt; ++i) {
++                const auto dst_r = A6XX_SP_VS_VPC_DEST_REG(i, .dword = link_ext->vs_vpc_dst[i]);
++                vpc_crb[vpc_crb_n++] = {dst_r.reg, static_cast<uint32_t>(dst_r.value)};
++            }
++        } else {
++            for (uint32_t i = 0; i < 4u; ++i) {
++                if (pl.vs_out_reg[i] != 0 || i == 0) {
++                    const auto out_r = A6XX_SP_VS_OUTPUT_REG(i, .dword = pl.vs_out_reg[i]);
++                    vpc_crb[vpc_crb_n++] = {out_r.reg, static_cast<uint32_t>(out_r.value)};
++                }
++                if (pl.vs_vpc_dst[i] != 0 || i == 0) {
++                    const auto dst_r = A6XX_SP_VS_VPC_DEST_REG(i, .dword = pl.vs_vpc_dst[i]);
++                    vpc_crb[vpc_crb_n++] = {dst_r.reg, static_cast<uint32_t>(dst_r.value)};
++                }
++            }
++        }
++        st = writer.emit_context_reg_bunch(vpc_crb, vpc_crb_n);
++        if (st != NM_EMIT_OK) return st;
++
++        // VS-side PKT4s of the full immutable set: rasterizer stream discard, stereo (tu6_emit_vs),
++        // streamout override (tu6_emit_vpc without streamout) and the point-size clamp of the rasterizer.
++        const struct fd_reg_pair bin_pkt4_imm[] = {
++            vpc_rast_stream,
++            vpc_rast_stream2,
++            vpc_stereo,
++            vpc_so,
++            pc_stereo,
++            vfd_stereo,
++            gras_pt_mm,
++            gras_pt_sz,
++        };
++        for (const auto &r : bin_pkt4_imm) {
++            if (r.reg == 0u) continue;  // NM_PM4_GEN7_ONLY slot on A8XX
++            st = writer.emit_reg32(r);
++            if (st != NM_EMIT_OK) return st;
++        }
++    } else if (emit_immutable) {
+         // 2. CRB #2: Exact Mesa Turnip tu6_emit_xs (VS) (tu_shader.cc:1899-1916).
+         const std::pair<uint32_t, uint32_t> xs_vs_crb[] = {
+             {vs_cntl0.reg, static_cast<uint32_t>(vs_cntl0.value)},
+@@ -3182,6 +3266,9 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+             gras_z_plane,
+         };
+         for (const auto &r : pipe_pkt4_dyn) {
++            // W7 G28: the FS texture prefetch is FS program state (Turnip binds it in the FS draw group,
++            // not enabled in BINNING); every other register here is rasterizer state Turnip keeps.
++            if (binning && r.reg == sp_init_tex.reg) continue;
+             st = writer.emit_reg32(r);
+             if (st != NM_EMIT_OK) return st;
+         }
+@@ -3209,6 +3296,23 @@ NmEmitStatus emit_render_pipeline_state_impl(IbWriter &writer, const NmRenderPip
+         return NM_EMIT_OK;
+     }
+ 
++    if (binning) {
++        // W7 G28: tu6_emit_vs VFD_CNTL_1 (vertex / instance id registers) and the rest of VFD_CNTL_2..6;
++        // VFD_CNTL_0 stays inline unless this is the no-SDS (vs_only) form. SP_REG_PROG_ID, SP_PS_OUTPUT_REG,
++        // RB_MRT / SP_MRT_BLEND and the varying LM / interp / replace modes are FS-side and not emitted.
++        const uint32_t bin_vfd_cntls[7] = {
++            static_cast<uint32_t>(vfd0.value),
++            static_cast<uint32_t>(vfd1.value),
++            static_cast<uint32_t>(vfd2.value),
++            static_cast<uint32_t>(vfd3.value),
++            static_cast<uint32_t>(vfd4.value),
++            static_cast<uint32_t>(vfd5.value),
++            static_cast<uint32_t>(vfd6.value),
++        };
++        return emit_dynamic ? writer.emit_pkt4(vfd0.reg, bin_vfd_cntls, 7)
++                            : writer.emit_pkt4(vfd1.reg, bin_vfd_cntls + 1, 6);
++    }
++
+     // Contiguous PKT4: SP_REG_PROG_ID_0..3 (0xa9c8..0xa9cb)
+     const uint32_t prog_ids[4] = {
+         static_cast<uint32_t>(prog0.value),
+@@ -3365,6 +3469,32 @@ NmEmitStatus emit_render_pipeline_state_dynamic(
+     return emit_render_pipeline_state_impl(writer, pl, mrt_ext, link_ext, ext2, false, true);
+ }
+ 
++// W7 G28 (nm-binvs-strip): the binning-pass forms of the three entry points above. Same register values as the
++// full state for every register they emit; see the `binning` branches of emit_render_pipeline_state_impl.
++NmEmitStatus emit_render_pipeline_state_binning_vs_only(
++    IbWriter &writer, const NmRenderPipelinePayload &pl,
++    const NmRenderPipelineMrtExtPayload *mrt_ext,
++    const NmRenderPipelineLinkageExtPayload *link_ext,
++    const NmRenderPipelineExt2Payload *ext2) {
++    return emit_render_pipeline_state_impl(writer, pl, mrt_ext, link_ext, ext2, true, true, true);
++}
++
++NmEmitStatus emit_render_pipeline_state_binning_immutable(
++    IbWriter &writer, const NmRenderPipelinePayload &pl,
++    const NmRenderPipelineMrtExtPayload *mrt_ext,
++    const NmRenderPipelineLinkageExtPayload *link_ext,
++    const NmRenderPipelineExt2Payload *ext2) {
++    return emit_render_pipeline_state_impl(writer, pl, mrt_ext, link_ext, ext2, true, false, true);
++}
++
++NmEmitStatus emit_render_pipeline_state_binning_dynamic(
++    IbWriter &writer, const NmRenderPipelinePayload &pl,
++    const NmRenderPipelineMrtExtPayload *mrt_ext,
++    const NmRenderPipelineLinkageExtPayload *link_ext,
++    const NmRenderPipelineExt2Payload *ext2) {
++    return emit_render_pipeline_state_impl(writer, pl, mrt_ext, link_ext, ext2, false, true, true);
++}
++
+ namespace {
+ 
+ // Exact Mesa freedreno_guardband.h: fd_calc_guardband(offset, scale, false) for A4xx+/A740.
+@@ -5066,8 +5196,48 @@ NmEmitStatus emit_oq_epilogue(IbWriter &writer, uint64_t oq_scratch_va, uint64_t
+     return writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
+ }
+ 
++// W7 G28 (UniXNU/NativeMetal PR #73 e82098e7 / ff59e207 + PR #74 cd6ba94c, methods): the A840 HW-VSC binning pass
++// binds the binning-pass pipeline state (and, with the producer's stripped binning VS, that VS) instead of the full
++// VS+FS state. High risk (O4): code default 0; NATIVE_METAL_BINVS_STRIP=1 (boot word nm-binvs-strip=1, bridged in
++// the ObjC runtime) turns it on. Off, and on every A7XX stream, the stream is the W6 stream byte for byte.
++bool binvs_strip_enabled() {
++    if constexpr (!nm::kPm4Gen8) {
++        return false;
++    } else {
++        static const bool enabled = []() {
++            const char *env = std::getenv("NATIVE_METAL_BINVS_STRIP");
++            return env && env[0] == '1';
++        }();
++        return enabled;
++    }
++}
++
++// W7 G28 path counters (lifetime, never reset; read by nm_pm4_a8xx_get_binvs_stats).
++std::atomic<uint64_t> g_pm4_binvs_bin_sds_binds{0};
++std::atomic<uint64_t> g_pm4_binvs_vs_only_binds{0};
++std::atomic<uint64_t> g_pm4_binvs_compiled{0};
++
++void binvs_count_bind(bool with_bin_sds) {
++    (with_bin_sds ? g_pm4_binvs_bin_sds_binds : g_pm4_binvs_vs_only_binds).fetch_add(1u, std::memory_order_relaxed);
++}
++
++void binvs_count_compiled() {
++    g_pm4_binvs_compiled.fetch_add(1u, std::memory_order_relaxed);
++}
++
+ } // namespace nm::pm4
+ 
++#if NM_PM4_GEN8
++extern "C" void nm_pm4_a8xx_get_binvs_stats(NmPm4BinvsStats *out_stats) {
++    if (!out_stats) return;
++    out_stats->enabled = nm::pm4::binvs_strip_enabled() ? 1u : 0u;
++    out_stats->reserved = 0u;
++    out_stats->bin_sds_binds = nm::pm4::g_pm4_binvs_bin_sds_binds.load(std::memory_order_relaxed);
++    out_stats->vs_only_binds = nm::pm4::g_pm4_binvs_vs_only_binds.load(std::memory_order_relaxed);
++    out_stats->compiled = nm::pm4::g_pm4_binvs_compiled.load(std::memory_order_relaxed);
++}
++#endif
++
+ #if NM_PM4_GEN8
+ extern "C" void nm_pm4_a8xx_get_generic_clear_stats(NmPm4GenericClearStats *out_stats) {
+     if (!out_stats) return;
+diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+index 076ad4fee599..bbfdffaa1683 100644
+--- a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
++++ b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+@@ -138,6 +138,29 @@ typedef struct NmPm4GenericClearStats {
+     uint64_t fallback_clears;
+ } NmPm4GenericClearStats;
+ void nm_pm4_a8xx_get_generic_clear_stats(NmPm4GenericClearStats *out_stats);
++/* W7 G28: the Adreno 840 binning-pass pipeline state. enabled: NATIVE_METAL_BINVS_STRIP=1 (boot word
++ * nm-binvs-strip=1; default 0). compiled: binning SDS segments built by nm_pm4_a8xx_compile_pso_draw_state_binning;
++ * bin_sds_binds: pipeline binds in a binning pass that bound the binning SDS; vs_only_binds: those that emitted the
++ * binning-pass state inline (no binning SDS). Lifetime counters, never reset. */
++typedef struct NmPm4BinvsStats {
++    uint32_t enabled;
++    uint32_t reserved;
++    uint64_t bin_sds_binds;
++    uint64_t vs_only_binds;
++    uint64_t compiled;
++} NmPm4BinvsStats;
++void nm_pm4_a8xx_get_binvs_stats(NmPm4BinvsStats *out_stats);
++/* W7 G28: the binning-pass immutable state (emit_render_pipeline_state_binning_immutable) of a pipeline, the
++ * segment the producer uploads right after the full SDS (at the next 4-dword boundary). Refused
++ * (NM_EMIT_ERR_UNSUPPORTED_FEATURE) while nm-binvs-strip is off. */
++NmEmitStatus nm_pm4_a8xx_compile_pso_draw_state_binning(
++    const NmRenderPipelinePayload *pl,
++    const NmRenderPipelineMrtExtPayload *mrt_ext,
++    const NmRenderPipelineLinkageExtPayload *link_ext,
++    const NmRenderPipelineExt2Payload *ext2,
++    uint32_t *out_words,
++    uint32_t out_capacity_words,
++    uint32_t *out_word_count);
+ void nm_pm4_a8xx_reset_pass_emit_stats(void);
+ void nm_pm4_a8xx_profile_arm(uint64_t ts_bo_va, uint32_t max_slots);
+ uint32_t nm_pm4_a8xx_profile_take(NmPm4PassProfileEntry *out_entries, uint32_t max_entries,
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index 66b1150e44e4..09ed9e8c5744 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -109,6 +109,8 @@
+ //   ccuguard-off only those cases, with only NATIVE_METAL_DISABLE_CCU_GUARD=1 set (stream before W3)
+ //   genclear-on  only the W5 G27 hardware generic clear cases, with NATIVE_METAL_GENERIC_CLEAR=1 set
+ //   genclear-off only those cases, with no switch set (default off: the W4 stream, A2D clears only)
++//   binvs-on    only the W7 G28 binning-pass pipeline state cases, with NATIVE_METAL_BINVS_STRIP=1 set
++//   binvs-off   only those cases, with no switch set (default off: the W6 stream, inline_args[4] ignored)
+ // The switches are read once per process, so the states are separate runs.
+ //
+ // Framebuffer-fetch drain (iceland 0038; lenzhang/UniXNU-xiaomipad8pro Turnip patch 0007, MIT): in an A840 sysmem
+@@ -3589,6 +3591,230 @@ void test_generic_clear(bool on, const char *batch_dir) {
+     }
+ }
+ 
++// W7 G28 binning-pass pipeline state (NATIVE_METAL_BINVS_STRIP=1, boot word nm-binvs-strip=1; default off).
++//
++// The reference is Turnip at Mesa 1b7dfc3d for this VS on A8XX: TU_DRAW_STATE_VS_BINNING = tu6_emit_variant(VS) +
++// tu6_emit_vpc(VS, no HS/DS/GS/FS). That is, by register (A8XX offsets from a6xx.xml at the pin, written out so the
++// check does not use the packers):
++//   tu6_emit_xs VS      SP_VS_CNTL_0 a800, SP_VS_INSTR_SIZE a824, SP_VS_PROGRAM_COUNTER_OFFSET a81b, SP_VS_BASE
++//                       a81c/a81d, SP_VS_PVT_MEM_PARAM a81e, _BASE a81f/a820, _SIZE a821, _STACK_OFFSET a825,
++//                       SP_VS_VGS_CNTL a82d
++//   tu6_emit_vs         PC_STEREO_RENDERING_CNTL 9b09, VFD_STEREO_RENDERING_CNTL a008, VPC_STEREO_RENDERING_CNTL
++//                       931a, VFD_CNTL_1 a001
++//   tu6_emit_vpc        SP_VS_OUTPUT_REG a803.., SP_VS_VPC_DEST_REG a813.., VPC_VS_CNTL 9300, VPC_VS_CLIP_CULL_CNTL
++//                       9307, GRAS_CL_VS_CLIP_CULL_DISTANCE 8201, PC_VS_CNTL 9b02, SP_VS_OUTPUT_CNTL a802,
++//                       VPC_VS_SIV_CNTL 930a, GRAS_SU_VS_SIV_CNTL 820e (no _V2 copies: CHIP <= A7XX only)
++// plus four registers our full immutable state already carries for every pass and that Turnip also has in BINNING
++// (rasterizer / streamout state, not FS state): VFD_CNTL_2..6 a002..a006, VPC_RAST_STREAM_CNTL 930d,
++// VPC_SO_OVERRIDE 9305, GRAS_SU_POINT_MINMAX 820a, GRAS_SU_POINT_SIZE 820b. Each value must equal the full SDS's
++// value for the same register (same pipeline, same formulas). Nothing FS-side may appear: SP_PS_* a980..a99f,
++// SP_REG_PROG_ID a9c8..a9cb, RB_* 8800..88ff, VPC varying modes 9200..9215, the _V2 copies 9311 / 9314 / 9317.
++// The program config (SP_xS_CONST_CONFIG / SP_xS_CONFIG, FS included) is the inline part and stays the full one, as
++// Turnip keeps it in BINNING; the batch case checks the inline part drops only SP_PS_INITIAL_TEX_LOAD_CNTL.
++struct BinvsBatchOut {
++    NmEmitStatus st = NM_EMIT_ERR_INVALID_ARGUMENT;
++    std::vector<uint32_t> ib1, ib2;
++};
++
++constexpr uint64_t kSdsVa = 0x0000000127000000ULL;
++
++// The test_vsc A840 case (scissored 3392x2400 GMEM pass, 20 draws, HW VSC on) with the pipeline bound from an SDS
++// segment at kSdsVa (`sds_dw` dwords, 0 = inline) and `bin_dw` binning-pass dwords packed after it.
++BinvsBatchOut binvs_batch(uint32_t sds_dw, uint32_t bin_dw) {
++    constexpr uint32_t kA840 = 0x44050a31u;
++    const Pass k{NM_RENDER_MODE_GMEM, 3392, 2400, 20, NM_LOAD_ACTION_LOAD};
++    std::vector<uint8_t> b = make_batch(k, true);
++    // Patch the bind in place: add the SDS buffer as a resource is not needed by the emitter (it takes the VA as an
++    // inline argument; the plan adds the reference), so only the inline arguments change.
++    auto *hdr = reinterpret_cast<NmCommandBatchHeader *>(b.data());
++    auto *cmds = reinterpret_cast<NmCommandRecord *>(b.data() + hdr->commands_offset);
++    for (uint32_t i = 0; i < hdr->command_count; ++i) {
++        if (cmds[i].opcode != NM_CMD_BIND_RENDER_PIPELINE) continue;
++        cmds[i].inline_args[2] = sds_dw ? kSdsVa : 0ULL;
++        cmds[i].inline_args[3] = sds_dw;
++        cmds[i].inline_args[4] = bin_dw;
++    }
++    hdr->checksum = 0;
++    const uint32_t crc = nm_command_batch_compute_checksum(b.data(), b.size());
++    std::memcpy(b.data() + offsetof(NmCommandBatchHeader, checksum), &crc, sizeof(crc));
++    NmPm4EmitConfig cfg = live_cfg(kA840);
++    cfg.vsc_bo_va = kVscVa;
++    cfg.vsc_bo_bytes = 8u * 1024u * 1024u;
++    NmPm4SegmentedResult r{};
++    BinvsBatchOut out;
++    out.st = nm_pm4_a8xx_emit_batch_inprocess(b.data(), b.size(), kAsGen, &cfg, &r);
++    if (out.st == NM_EMIT_OK) {
++        if (r.words) out.ib1.assign(r.words, r.words + r.word_count);
++        if (r.ib2_words && r.ib2_word_count > 0u) out.ib2.assign(r.ib2_words, r.ib2_words + r.ib2_word_count);
++    }
++    nm_pm4_a8xx_result_free(&r);
++    return out;
++}
++
++// CP_SET_DRAW_STATE packets naming `va`, and type-4 / CP_CONTEXT_REG_BUNCH writes of `reg`, in IB1 + IB2.
++unsigned count_draw_state(const BinvsBatchOut &o, uint64_t va) {
++    unsigned n = 0;
++    for (const auto *words : {&o.ib1, &o.ib2}) {
++        for (size_t i = 0; i < words->size();) {
++            const uint32_t w = (*words)[i];
++            if ((w >> 28) == 7u) {
++                const uint32_t count = w & 0x7FFFu;
++                if (((w >> 16) & 0x7Fu) == CP_SET_DRAW_STATE) {
++                    for (uint32_t j = 0; j + 2u < count + 0u && i + 3u + j < words->size() + 0u; j += 3u) {
++                        const uint64_t a = (*words)[i + 2u + j] | (static_cast<uint64_t>((*words)[i + 3u + j]) << 32);
++                        if (a == va) ++n;
++                    }
++                }
++                i += 1u + count;
++            } else if ((w >> 28) == 4u) {
++                i += 1u + (w & 0x7Fu);
++            } else {
++                i += 1u;
++            }
++        }
++    }
++    return n;
++}
++
++unsigned count_reg(const BinvsBatchOut &o, uint32_t reg) {
++    unsigned n = 0;
++    for (const auto *words : {&o.ib1, &o.ib2}) {
++        for (const auto &r : reg_writes(*words)) n += (r.first == reg) ? 1u : 0u;
++    }
++    return n;
++}
++
++void test_binvs(bool on) {
++    // 1. The precompiled segments.
++    Pipe p = blend_pipe();
++    uint32_t full[1024]{}, bin[1024]{};
++    uint32_t full_n = 0, bin_n = 0;
++    const NmEmitStatus fst =
++        nm_pm4_a8xx_compile_pso_draw_state(&p.pl, &p.mrt, &p.link, &p.ext2, full, 1024u, &full_n);
++    CHECK(fst == NM_EMIT_OK && full_n > 0u, "full SDS rc=%d n=%u", static_cast<int>(fst), full_n);
++    NmPm4BinvsStats s0{};
++    nm_pm4_a8xx_get_binvs_stats(&s0);
++    const NmEmitStatus bst =
++        nm_pm4_a8xx_compile_pso_draw_state_binning(&p.pl, &p.mrt, &p.link, &p.ext2, bin, 1024u, &bin_n);
++    NmPm4BinvsStats s1{};
++    nm_pm4_a8xx_get_binvs_stats(&s1);
++    CHECK(s1.enabled == (on ? 1u : 0u), "binvs stats enabled=%u want %u", s1.enabled, on ? 1u : 0u);
++    if (!on) {
++        CHECK(bst == NM_EMIT_ERR_UNSUPPORTED_FEATURE && bin_n == 0u && s1.compiled == s0.compiled,
++              "word off: binning segment refused (rc=%d n=%u)", static_cast<int>(bst), bin_n);
++    } else {
++        CHECK(bst == NM_EMIT_OK && bin_n > 0u && bin_n < full_n && s1.compiled == s0.compiled + 1u,
++              "word on: binning segment rc=%d n=%u (full %u)", static_cast<int>(bst), bin_n, full_n);
++        const std::vector<uint32_t> fw(full, full + full_n), bw(bin, bin + bin_n);
++        const auto fregs = reg_writes(fw), bregs = reg_writes(bw);
++        std::vector<uint32_t> want = {0xa800u, 0xa824u, 0xa81bu, 0xa81cu, 0xa81du, 0xa81eu, 0xa81fu, 0xa820u,
++                                      0xa821u, 0xa825u, 0xa82du,                             // tu6_emit_xs VS
++                                      0x9b09u, 0xa008u, 0x931au, 0xa001u,                    // tu6_emit_vs
++                                      0x9300u, 0x9307u, 0x8201u, 0x9b02u, 0xa802u, 0x930au, 0x820eu}; // tu6_emit_vpc
++        for (uint32_t i = 0; i < p.link.sp_out_reg_count; ++i) want.push_back(0xa803u + i);
++        for (uint32_t i = 0; i < p.link.sp_vpc_dst_count; ++i) want.push_back(0xa813u + i);
++        const std::vector<uint32_t> kept = {0xa002u, 0xa003u, 0xa004u, 0xa005u, 0xa006u,
++                                            0x930du, 0x9305u, 0x820au, 0x820bu};
++        std::vector<uint32_t> want_all = want;
++        want_all.insert(want_all.end(), kept.begin(), kept.end());
++        std::sort(want_all.begin(), want_all.end());
++        std::vector<uint32_t> got;
++        for (const auto &r : bregs) got.push_back(r.first);
++        std::sort(got.begin(), got.end());
++        const bool dup = std::adjacent_find(got.begin(), got.end()) != got.end();
++        CHECK(!dup && got == want_all, "binning register set: %u writes (dup=%d), want exactly %u",
++              static_cast<unsigned>(got.size()), dup ? 1 : 0, static_cast<unsigned>(want_all.size()));
++        for (uint32_t reg : want_all) {
++            if (std::find(got.begin(), got.end(), reg) == got.end()) CHECK(false, "binning segment lacks 0x%04x", reg);
++        }
++        for (uint32_t reg : got) {
++            if (std::find(want_all.begin(), want_all.end(), reg) == want_all.end())
++                CHECK(false, "binning segment writes 0x%04x (not in the Turnip VS_BINNING set)", reg);
++        }
++        unsigned same = 0;
++        for (const auto &br : bregs) {
++            bool found = false;
++            for (const auto &fr : fregs) {
++                if (fr.first != br.first) continue;
++                found = true;
++                CHECK(fr.second == br.second, "0x%04x: binning 0x%08x, full SDS 0x%08x", br.first, br.second, fr.second);
++                same += (fr.second == br.second) ? 1u : 0u;
++            }
++            CHECK(found, "0x%04x is not in the full SDS", br.first);
++            const uint32_t g = br.first;
++            const bool fs_side = (g >= 0xa980u && g <= 0xa99fu) || (g >= 0xa9c8u && g <= 0xa9cbu) ||
++                                 (g >= 0x8800u && g <= 0x88ffu) || (g >= 0x9200u && g <= 0x9215u) ||
++                                 g == 0x9311u || g == 0x9314u || g == 0x9317u;
++            CHECK(!fs_side, "binning segment writes FS-side / _V2 register 0x%04x", g);
++        }
++        std::printf("%-34s full=%u dwords (%u regs) binning=%u dwords (%u regs: %u Turnip VS_BINNING + %u kept), "
++                    "values equal to the full SDS: %u/%u\n",
++                    "A840 binning SDS (blend pipe)", full_n, static_cast<unsigned>(fregs.size()), bin_n,
++                    static_cast<unsigned>(bregs.size()), static_cast<unsigned>(want.size()),
++                    static_cast<unsigned>(kept.size()), same, static_cast<unsigned>(bregs.size()));
++    }
++
++    // 2. The binning pass of an A840 HW-VSC GMEM pass: SDS bind with and without a binning segment, and inline.
++    const uint32_t sds_dw = full_n, bin_dw = on ? bin_n : 40u;
++    const uint64_t bin_va = kSdsVa + static_cast<uint64_t>((sds_dw + 3u) & ~3u) * 4ULL;
++    NmPm4BinvsStats b0{};
++    nm_pm4_a8xx_get_binvs_stats(&b0);
++    const BinvsBatchOut plain = binvs_batch(sds_dw, 0u);
++    NmPm4BinvsStats b1{};
++    nm_pm4_a8xx_get_binvs_stats(&b1);
++    const BinvsBatchOut withbin = binvs_batch(sds_dw, bin_dw);
++    NmPm4BinvsStats b2{};
++    nm_pm4_a8xx_get_binvs_stats(&b2);
++    const BinvsBatchOut inl0 = binvs_batch(0u, 0u);
++    NmPm4BinvsStats b3{};
++    nm_pm4_a8xx_get_binvs_stats(&b3);
++    CHECK(plain.st == NM_EMIT_OK && withbin.st == NM_EMIT_OK && inl0.st == NM_EMIT_OK, "emit rc=%d/%d/%d [%s]",
++          static_cast<int>(plain.st), static_cast<int>(withbin.st), static_cast<int>(inl0.st),
++          nm_pm4_a8xx_last_error_detail());
++    const unsigned sds_binds_plain = count_draw_state(plain, kSdsVa);
++    const unsigned sds_binds_with = count_draw_state(withbin, kSdsVa);
++    const unsigned bin_binds = count_draw_state(withbin, bin_va);
++    const unsigned tex_plain = count_reg(plain, 0xa99eu), tex_with = count_reg(withbin, 0xa99eu);
++    const unsigned pscntl_sds = count_reg(plain, 0xa980u), pscntl_inl = count_reg(inl0, 0xa980u);
++    // Every full-state bind writes the FS prefetch once inline (plus one write outside the binds); the binning-pass
++    // form never does, so prefetch writes - full SDS binds is the same in both batches and both modes.
++    CHECK(tex_plain == sds_binds_plain + 1u && tex_with == sds_binds_with + 1u,
++          "prefetch writes plain=%u with=%u vs full SDS binds %u/%u (+1 outside the binds)", tex_plain, tex_with,
++          sds_binds_plain, sds_binds_with);
++    if (!on) {
++        // Word off: inline_args[4] is ignored, the stream is the same with or without it; no counter moves. The
++        // binning pass binds the full SDS like the tiles (one bind in the binning IB, one in the tile body).
++        CHECK(plain.ib1 == withbin.ib1 && plain.ib2 == withbin.ib2 && bin_binds == 0u,
++              "word off: binning dwords changed the stream (ib1 %zu/%zu ib2 %zu/%zu, bin binds %u)",
++              plain.ib1.size(), withbin.ib1.size(), plain.ib2.size(), withbin.ib2.size(), bin_binds);
++        CHECK(sds_binds_plain >= 2u, "word off: full SDS bound in the binning pass and the tiles (%u)", sds_binds_plain);
++        CHECK(b3.bin_sds_binds == b0.bin_sds_binds && b3.vs_only_binds == b0.vs_only_binds,
++              "word off: binvs counters moved");
++        std::printf("%-34s ib1=%zu ib2=%zu identical with inline_args[4]=%u: %d; full SDS binds %u; prefetch "
++                    "writes %u; inline-pipeline SP_PS_CNTL_0 writes %u (SDS case %u)\n",
++                    "A840 VSC pass, word off", plain.ib1.size(), plain.ib2.size(), bin_dw,
++                    (plain.ib1 == withbin.ib1 && plain.ib2 == withbin.ib2) ? 1 : 0, sds_binds_plain, tex_plain,
++                    pscntl_inl, pscntl_sds);
++        return;
++    }
++    // Word on. Without a binning segment the binning pass emits the binning-pass state inline (vs_only) instead of
++    // binding the full SDS; with one it binds that segment instead; the tiles keep the full SDS either way.
++    CHECK(bin_binds == 1u && sds_binds_with == sds_binds_plain && sds_binds_plain >= 1u,
++          "word on: binning pass binds the binning segment once (got %u); full SDS binds %u / %u (tiles only)",
++          bin_binds, sds_binds_with, sds_binds_plain);
++    CHECK(b1.vs_only_binds == b0.vs_only_binds + 1u && b1.bin_sds_binds == b0.bin_sds_binds,
++          "no binning segment: one vs_only bind (%llu -> %llu)", static_cast<unsigned long long>(b0.vs_only_binds),
++          static_cast<unsigned long long>(b1.vs_only_binds));
++    CHECK(b2.bin_sds_binds == b1.bin_sds_binds + 1u && b2.vs_only_binds == b1.vs_only_binds,
++          "with a binning segment: one bin_sds bind (%llu -> %llu)", static_cast<unsigned long long>(b1.bin_sds_binds),
++          static_cast<unsigned long long>(b2.bin_sds_binds));
++    CHECK(b3.vs_only_binds == b2.vs_only_binds + 1u, "inline pipeline: one vs_only bind in the binning pass");
++    std::printf("%-34s ib1=%zu ib2=%zu (with-bin ib2=%zu); full SDS binds %u/%u (tiles), binning-segment binds %u; "
++                "prefetch writes %u/%u; inline-pipeline SP_PS_CNTL_0 writes %u (SDS case %u)\n",
++                "A840 VSC pass, word on", plain.ib1.size(), plain.ib2.size(), withbin.ib2.size(), sds_binds_plain,
++                sds_binds_with, bin_binds, tex_plain, tex_with, pscntl_inl, pscntl_sds);
++}
++
+ int main(int argc, char **argv) {
+     static const char *const kModes[] = {"on",        "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
+                                          "fsync-on",  "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm",
+@@ -3599,14 +3825,15 @@ int main(int argc, char **argv) {
+                                          "hazard-on", "hazard-off", "scoped-on", "scoped-off",
+                                          "cleanonly-on", "cleanonly-off", "fastsub-on", "fastsub-off",
+                                          "present-on", "present-off", "profext-on", "profext-off",
+-                                         "ccuguard-on", "ccuguard-off", "genclear-on", "genclear-off"};
++                                         "ccuguard-on", "ccuguard-off", "genclear-on", "genclear-off",
++                                         "binvs-on", "binvs-off"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+         std::fprintf(stderr,
+                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+                      "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
+-                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off|ccuguard-on|ccuguard-off|genclear-on|genclear-off [batch-dir]\n",
++                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off|ccuguard-on|ccuguard-off|genclear-on|genclear-off|binvs-on|binvs-off [batch-dir]\n",
+                      argv[0]);
+         return 2;
+     }
+@@ -3894,6 +4121,22 @@ int main(int argc, char **argv) {
+         std::printf("PASS: A840 sysmem hardware generic clear %s\n", argv[1]);
+         return 0;
+     }
++    // W7 G28: binvs-on / binvs-off run only the binning-pass pipeline state cases (the caller sets
++    // NATIVE_METAL_BINVS_STRIP=1 for binvs-on; read once per process).
++    const bool binvs_on = std::strcmp(argv[1], "binvs-on") == 0;
++    if (binvs_on || std::strcmp(argv[1], "binvs-off") == 0) {
++        test_binvs(binvs_on);
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: A840 binning-pass pipeline state %s: %s\n", argv[1],
++                    binvs_on ? "binning segment = Turnip VS_BINNING register set (+ kept rasterizer regs), values "
++                               "equal to the full SDS; the binning pass binds it (or the inline form), tiles keep "
++                               "the full state"
++                             : "segment refused, inline_args[4] ignored, stream identical, counters unchanged");
++        return 0;
++    }
+     const bool ccuguard_on = std::strcmp(argv[1], "ccuguard-on") == 0;
+     const bool ccuguard_off = std::strcmp(argv[1], "ccuguard-off") == 0;
+     if (ccuguard_on || ccuguard_off) {
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 421fec6ebc2b..d8003ac38296 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3587,6 +3587,14 @@ __attribute__((constructor)) static void nm_v2_unlocked_submit_bridge(void) {
+     if (getenv("NATIVE_METAL_UNLOCKED_SUBMIT") == nullptr && nm_v2_boot_word_present("nm-unlocked-submit=1"))
+         setenv("NATIVE_METAL_UNLOCKED_SUBMIT", "1", 0);
+ }
++// W7 G28 binning-pass pipeline state on the A840 (UniXNU/NativeMetal PR #73 e82098e7 / ff59e207 + PR #74
++// cd6ba94c, methods; read by the A840 PM4 instance, the Rust device and the PSO producer). High risk, default
++// off until the tablet passes: on with the boot word nm-binvs-strip=1 -> NATIVE_METAL_BINVS_STRIP=1 at dylib
++// load, or that env var for one process.
++__attribute__((constructor)) static void nm_v2_binvs_strip_bridge(void) {
++    if (getenv("NATIVE_METAL_BINVS_STRIP") == nullptr && nm_v2_boot_word_present("nm-binvs-strip=1"))
++        setenv("NATIVE_METAL_BINVS_STRIP", "1", 0);
++}
+ // FPSPROG-2 (12 Dec 2026): device spellings for the two emitter switches of this lane, same bridge
+ // shape as above (the gesture lines fit the short boot words, not the exec_env spellings):
+ // nm-compositor-vsc=0 -> NM_A840_COMPOSITOR_VSC=0 (compositor VSC exception off, DESKFPS#2;
+@@ -8557,12 +8565,14 @@ nmv2_ios_root_unlocked:
+                                    nmxOn("NATIVE_METAL_DISABLE_CS_TPG"),
+                                    nm_v2_ws_offload_on() ? 1u : 0u);
+                             // W5 (patches 0161-): the state of each W5 word as this process sees it (log only).
+-                            // binvs_strip (G28) and concurrent_bin (G29) were not ported (no code, no boot word):
+-                            // always 0, kept so the line has the planned shape.
++                            // binvs_strip (G28, landed in W7) is NATIVE_METAL_BINVS_STRIP; concurrent_bin (G29)
++                            // is 0 until its patch lands. Kept so the line has the planned shape.
+                             {
+                                 const char *gcEnv = getenv("NATIVE_METAL_GENERIC_CLEAR");
++                                const char *bv5Env = getenv("NATIVE_METAL_BINVS_STRIP");
+                                 os_log(nm_v2_os_log(), "nmv2-w5 generic_clear=%u binvs_strip=%u concurrent_bin=%u",
+-                                       (gcEnv && gcEnv[0] == '1') ? 1u : 0u, 0u, 0u);
++                                       (gcEnv && gcEnv[0] == '1') ? 1u : 0u,
++                                       (bv5Env && bv5Env[0] == '1') ? 1u : 0u, 0u);
+                             }
+                             // W5 G27 path counter (lifetime): attachment aspects cleared by the A840 hardware
+                             // generic clear, and Clear aspects that kept the A2D clear while the word was on.
+@@ -8575,12 +8585,25 @@ nmv2_ios_root_unlocked:
+                             }
+                             // W6 (patches 0162-): the state of each W6 word as this process sees it (log only).
+                             // lockfree_prep (G15) and unlocked_submit (G14) are the Rust device's own
+-                            // switches; the other fields are 0 until their patches land.
++                            // switches; binvs_strip (G28) is NATIVE_METAL_BINVS_STRIP; concurrent_bin is 0
++                            // until its patch lands.
+                             {
+                                 uint64_t w6[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+                                 const int32_t w6n = nm_v2_device_get_w6_stats(self->_dev, w6, 9);
++                                const char *bvEnv = getenv("NATIVE_METAL_BINVS_STRIP");
+                                 os_log(nm_v2_os_log(), "nmv2-w6 lockfree_prep=%u unlocked_submit=%u binvs_strip=%u concurrent_bin=%u",
+-                                       (w6n >= 1 && w6[0]) ? 1u : 0u, (w6n >= 6 && w6[5]) ? 1u : 0u, 0u, 0u);
++                                       (w6n >= 1 && w6[0]) ? 1u : 0u, (w6n >= 6 && w6[5]) ? 1u : 0u,
++                                       (bvEnv && bvEnv[0] == '1') ? 1u : 0u, 0u);
++                                // W7 G28 path counter (lifetime): binning SDS segments compiled, binning-pass
++                                // pipeline binds with that segment, and binds that emitted it inline.
++                                if (statsGen8) {
++                                    NmPm4BinvsStats bvs{};
++                                    nm_pm4_a8xx_get_binvs_stats(&bvs);
++                                    os_log(nm_v2_os_log(), "nmv2-w7-binvs on=%u compiled=%llu bin_sds_binds=%llu vs_only_binds=%llu",
++                                           bvs.enabled, (unsigned long long)bvs.compiled,
++                                           (unsigned long long)bvs.bin_sds_binds,
++                                           (unsigned long long)bvs.vs_only_binds);
++                                }
+                                 // W6 G14 path counter (lifetime): submissions whose kernel call ran without the
+                                 // device lock, of those pinned at submit, and submissions kept locked (no tunnel).
+                                 if (w6n >= 9) {
+@@ -11028,6 +11051,7 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
+     uint64_t _sdsVa;
+     uint64_t _sdsEpoch;                  // #912 P1-4: matches NMV2DeviceState::_smallBufEpochAtomic
+     uint32_t _sdsDwords;
++    uint32_t _binSdsDwords;              // W7 G28: binning-pass segment after the SDS (nm-binvs-strip), 0 = none
+     NMV2TransientBO *_vsPvtMemBO;
+     NMV2TransientBO *_fsPvtMemBO;
+     NmV2RenderPipelineDesc _descTemplate;
+@@ -31016,6 +31040,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+                 nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_sdsSlab);
+                 bnd.sds_va = _pipeline->_sdsVa;
+                 bnd.sds_dwords = _pipeline->_sdsDwords;
++                bnd.bin_sds_dwords = _pipeline->_binSdsDwords;
+                 bnd.sds_bo_id = _pipeline->_sdsSlab->_res.token_id;
+                 bnd.sds_bo_gen = _pipeline->_sdsSlab->_res.token_generation;
+                 bnd.sds_bo_kind = _pipeline->_sdsSlab->_res.token_kind;
+@@ -39702,23 +39727,46 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+         sDisableSds = (env != nullptr && env[0] == '1');
+     });
+     if (!sDisableSds) {
+-        uint32_t sdsWords[512];
++        // W7 G28 (nm-binvs-strip; UniXNU/NativeMetal PR #73 e82098e7 producer, method): with the word on, the
++        // binning-pass segment is compiled into the same buffer after the full SDS (at the next 4-dword boundary)
++        // and uploaded with it. Off, the buffer, the compile call and the upload are the W6 ones.
++        static const bool sBinvs = []() {
++            const char *e = getenv("NATIVE_METAL_BINVS_STRIP");
++            return e != nullptr && e[0] == '1';
++        }();
++        uint32_t sdsWords[1024];
+         uint32_t sdsWritten = 0u;
+         if (nm_v2_compile_pso_draw_state(
+                 st->_dev, &pso->_descTemplate,
+                 pso->_hasMrtExt ? &pso->_mrtExt : nullptr,
+                 pso->_hasLinkageExt ? &pso->_linkageExt : nullptr,
+                 pso->_hasExt2 ? &pso->_ext2 : nullptr,
+-                sdsWords, (uint32_t)(sizeof(sdsWords) / sizeof(sdsWords[0])),
++                sdsWords, 512u,
+                 &sdsWritten) == NM_V2_OK &&
+             sdsWritten > 0u) {
++            uint32_t binWritten = 0u;
++            const uint32_t padDwords = (sdsWritten + 3u) & ~3u;
++            if (sBinvs && padDwords < 1024u) {
++                for (uint32_t p = sdsWritten; p < padDwords; ++p) sdsWords[p] = 0u;
++                if (nm_v2_compile_pso_draw_state_binning(
++                        st->_dev, &pso->_descTemplate,
++                        pso->_hasMrtExt ? &pso->_mrtExt : nullptr,
++                        pso->_hasLinkageExt ? &pso->_linkageExt : nullptr,
++                        pso->_hasExt2 ? &pso->_ext2 : nullptr,
++                        sdsWords + padDwords, 1024u - padDwords,
++                        &binWritten) != NM_V2_OK) {
++                    binWritten = 0u;
++                }
++            }
++            const uint32_t uploadDwords = (binWritten > 0u) ? (padDwords + binWritten) : sdsWritten;
+             NMV2StateSegmentSlab *sdsSlab = nil;
+             uint64_t sdsVa = 0ULL;
+-            if ([st _uploadPsoDrawStateWords:sdsWords count:sdsWritten outSlab:&sdsSlab outVa:&sdsVa] &&
++            if ([st _uploadPsoDrawStateWords:sdsWords count:uploadDwords outSlab:&sdsSlab outVa:&sdsVa] &&
+                 sdsSlab && sdsVa != 0ULL) {
+                 pso->_sdsSlab = sdsSlab;
+                 pso->_sdsVa = sdsVa;
+                 pso->_sdsDwords = sdsWritten;
++                pso->_binSdsDwords = binWritten;
+                 pso->_sdsEpoch = sdsSlab->_epoch;
+             }
+         }
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index 1174f196e4b3..d1cddcc551cf 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -906,7 +906,7 @@ typedef struct NmV2DrawBundle {
+     uint16_t fs_pvt_flags;
+     uint64_t sds_va;
+     uint32_t sds_dwords;
+-    uint32_t _pad_sds;
++    uint32_t bin_sds_dwords; /* W7 G28 (was _pad_sds): binning-pass segment after the SDS, 0 = none */
+     uint64_t sds_bo_id;
+     uint32_t sds_bo_gen;
+     uint16_t sds_bo_kind;
+@@ -1008,6 +1008,16 @@ int32_t nm_v2_compile_pso_draw_state(NmV2Device *dev,
+                                      uint32_t *out_dwords,
+                                      uint32_t max_dwords,
+                                      uint32_t *out_written_dwords);
++/* W7 G28 (nm-binvs-strip): the binning-pass immutable segment of the same pipeline (A840 only; NM_V2_ERR_UNSUPPORTED
++ * while the word is off). Upload it after the full SDS at the next 4-dword boundary, size in bin_sds_dwords. */
++int32_t nm_v2_compile_pso_draw_state_binning(NmV2Device *dev,
++                                             const NmV2RenderPipelineDesc *desc,
++                                             const NmV2RenderPipelineMrtExt *mrt_ext,
++                                             const NmV2RenderPipelineLinkageExt *linkage_ext,
++                                             const NmV2RenderPipelineExt2 *ext2,
++                                             uint32_t *out_dwords,
++                                             uint32_t max_dwords,
++                                             uint32_t *out_written_dwords);
+ enum {
+     NM_V2_COMPUTE_BUNDLE_BINDLESS   = 1u << 0,
+     NM_V2_COMPUTE_BUNDLE_CONSTS_UBO = 1u << 1,
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 8f961b356c82..8dd57d8a60c3 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -251,6 +251,9 @@ struct PlannedRenderPipeline {
+     sds_va: u64,
+     sds_dwords: u32,
+     sds_bo: Option<NmResourceToken>,
++    /// W7 G28: dwords of the binning-pass segment packed after the SDS (at the next 4-dword
++    /// boundary); 0 = none. Carried as BIND_RENDER_PIPELINE inline_args[4].
++    bin_sds_dwords: u32,
+ }
+ 
+ /// Compute-pipeline bind payload, kept out of line for the same reason.
+@@ -1436,6 +1439,27 @@ impl CommandPlan {
+         sds_va: u64,
+         sds_dwords: u32,
+         sds_bo: Option<NmResourceToken>,
++    ) -> Result<(), PlanError> {
++        self.bind_render_pipeline_sds_bin_slice(
++            pso, mrt_ext, linkage_ext, ext2, ext2_bos, fill_mode, sds_va, sds_dwords, sds_bo, 0,
++        )
++    }
++
++    /// W7 G28: `bind_render_pipeline_sds_slice` plus the binning-pass segment the producer packed
++    /// right after the SDS (`bin_sds_dwords` at `sds_va + align4(sds_dwords) * 4`, same BO).
++    #[allow(clippy::too_many_arguments)]
++    pub fn bind_render_pipeline_sds_bin_slice(
++        &mut self,
++        pso: RenderPipelineState,
++        mrt_ext: Option<RenderPipelineMrtExt>,
++        linkage_ext: Option<NmRenderPipelineLinkageExtPayload>,
++        ext2: Option<NmRenderPipelineExt2Payload>,
++        ext2_bos: &[NmResourceToken],
++        fill_mode: u32,
++        sds_va: u64,
++        sds_dwords: u32,
++        sds_bo: Option<NmResourceToken>,
++        bin_sds_dwords: u32,
+     ) -> Result<(), PlanError> {
+         if self.active_pass_id == 0 {
+             return Err(PlanError::PassNotOpen);
+@@ -1445,6 +1469,9 @@ impl CommandPlan {
+         {
+             return Err(EmitStatus::InvalidArgument.into());
+         }
++        if bin_sds_dwords > 0xFFFF || (bin_sds_dwords != 0 && sds_va == 0) {
++            return Err(EmitStatus::InvalidArgument.into());
++        }
+         self.explicit_leases.add(pso.vs_shader, ACCESS_EXEC);
+         self.explicit_leases.add(pso.fs_shader, ACCESS_EXEC);
+         for &tok in ext2_bos {
+@@ -1469,6 +1496,7 @@ impl CommandPlan {
+             sds_va,
+             sds_dwords,
+             sds_bo,
++            bin_sds_dwords,
+         });
+         self.ops.push(PlannedOp::BindRenderPipeline { pipeline });
+         Ok(())
+@@ -4997,6 +5025,7 @@ impl CommandPlan {
+                         sds_va,
+                         sds_dwords,
+                         sds_bo,
++                        bin_sds_dwords,
+                     } = arenas.render_pipelines[pipeline as usize];
+                     let ext2_bos = ext2_bos.of(&arenas.tokens);
+                     let vs_idx = ensure_res(pso.vs_shader, &mut resources, res_index_by_id)?;
+@@ -5010,7 +5039,12 @@ impl CommandPlan {
+                     }
+                     let mut sds_reloc: Option<(u32, u64, u64)> = None;
+                     if sds_va != 0 {
+-                        let sds_bytes = u64::from(sds_dwords) * 4;
++                        // W7 G28: the binning-pass segment sits after the SDS in the same BO.
++                        let sds_bytes = if bin_sds_dwords > 0 {
++                            u64::from((sds_dwords + 3) & !3) * 4 + u64::from(bin_sds_dwords) * 4
++                        } else {
++                            u64::from(sds_dwords) * 4
++                        };
+                         let Some(tok) = sds_bo.filter(|t| t.id != 0) else {
+                             return Err(EmitStatus::InvalidArgument.into());
+                         };
+@@ -5116,7 +5150,7 @@ impl CommandPlan {
+                         resource_count: 0,
+                         payload_offset: pay_off,
+                         payload_bytes: pay_len,
+-                        inline_args: [vs_va, fs_va, sds_va, u64::from(sds_dwords), 0],
++                        inline_args: [vs_va, fs_va, sds_va, u64::from(sds_dwords), u64::from(bin_sds_dwords)],
+                     });
+                     relocs.push(NmRelocEntry {
+                         command_index: cmd_idx,
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 3a57d1f1a5ba..4b6e2dc7cd63 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -288,6 +288,16 @@ unsafe extern "C" {
+         out_capacity_words: u32,
+         out_word_count: *mut u32,
+     ) -> i32;
++    // W7 G28 (nm-binvs-strip): the binning-pass immutable segment, A8XX instance only.
++    fn nm_pm4_a8xx_compile_pso_draw_state_binning(
++        pl: *const native_metal_schema::NmRenderPipelinePayload,
++        mrt_ext: *const native_metal_schema::NmRenderPipelineMrtExtPayload,
++        link_ext: *const native_metal_schema::NmRenderPipelineLinkageExtPayload,
++        ext2: *const native_metal_schema::NmRenderPipelineExt2Payload,
++        out_words: *mut u32,
++        out_capacity_words: u32,
++        out_word_count: *mut u32,
++    ) -> i32;
+     // NM-P1 (rank 7, PR #71 ff59e20): pass profiler arm/take on the A8XX instance only.
+     fn nm_pm4_a8xx_profile_arm(ts_bo_va: u64, max_slots: u32);
+     fn nm_pm4_a8xx_profile_take(
+@@ -3546,6 +3556,51 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
+     out_dwords: *mut u32,
+     max_dwords: u32,
+     out_written_dwords: *mut u32,
++) -> i32 {
++    compile_pso_draw_state_impl(
++        dev, desc, mrt_ext, linkage_ext, ext2, out_dwords, max_dwords, out_written_dwords, false,
++    )
++}
++
++/// W7 G28 (nm-binvs-strip; UniXNU/NativeMetal PR #73 `nm_v2_compile_pso_draw_state_binning`,
++/// method): the binning-pass immutable segment of the same pipeline (A840 only). The producer
++/// uploads it right after the full SDS at the next 4-dword boundary and passes its size as
++/// `NmV2DrawBundle::bin_sds_dwords`. `NM_V2_ERR_UNSUPPORTED` while the word is off or on A7XX.
++#[unsafe(no_mangle)]
++#[allow(clippy::too_many_arguments)]
++pub extern "C" fn nm_v2_compile_pso_draw_state_binning(
++    dev: *mut NmV2Device,
++    desc: *const NmV2RenderPipelineDesc,
++    mrt_ext: *const NmV2RenderPipelineMrtExt,
++    linkage_ext: *const NmV2RenderPipelineLinkageExt,
++    ext2: *const NmV2RenderPipelineExt2,
++    out_dwords: *mut u32,
++    max_dwords: u32,
++    out_written_dwords: *mut u32,
++) -> i32 {
++    compile_pso_draw_state_impl(
++        dev, desc, mrt_ext, linkage_ext, ext2, out_dwords, max_dwords, out_written_dwords, true,
++    )
++}
++
++/// W7 G28: NATIVE_METAL_BINVS_STRIP=1 (boot word nm-binvs-strip=1), the switch the A840 PM4
++/// instance reads; read once here for the host mock and the W6 stats line.
++fn binvs_strip_env() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("NATIVE_METAL_BINVS_STRIP").is_ok_and(|v| v.starts_with('1')))
++}
++
++#[allow(clippy::too_many_arguments)]
++fn compile_pso_draw_state_impl(
++    dev: *mut NmV2Device,
++    desc: *const NmV2RenderPipelineDesc,
++    mrt_ext: *const NmV2RenderPipelineMrtExt,
++    linkage_ext: *const NmV2RenderPipelineLinkageExt,
++    ext2: *const NmV2RenderPipelineExt2,
++    out_dwords: *mut u32,
++    max_dwords: u32,
++    out_written_dwords: *mut u32,
++    binning: bool,
+ ) -> i32 {
+     guard_ffi(|| {
+         if dev.is_null()
+@@ -3584,6 +3639,9 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
+         let mrt_pl = ext.map(|e| e.to_payload());
+         let route = pm4_route_for_chip(g.backend.device_info().chip_id);
+         drop(g);
++        if binning && (!binvs_strip_env() || !matches!(route, Pm4Route::A8xx)) {
++            return NM_V2_ERR_UNSUPPORTED;
++        }
+ 
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+         {
+@@ -3591,6 +3649,11 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
+             let link_p = link.as_ref().map_or(core::ptr::null(), |l| l as *const _);
+             let ext2_p = ext2_opt.as_ref().map_or(core::ptr::null(), |e| e as *const _);
+             let st = match route {
++                Pm4Route::A8xx if binning => unsafe {
++                    nm_pm4_a8xx_compile_pso_draw_state_binning(
++                        &pso_pl, mrt_p, link_p, ext2_p, out_dwords, max_dwords, out_written_dwords,
++                    )
++                },
+                 Pm4Route::A7xx => unsafe {
+                     nm_pm4_a740_compile_pso_draw_state(
+                         &pso_pl, mrt_p, link_p, ext2_p, out_dwords, max_dwords, out_written_dwords,
+@@ -3618,10 +3681,10 @@ pub extern "C" fn nm_v2_compile_pso_draw_state(
+                 return NM_V2_ERR_INVALID_ARG;
+             }
+             unsafe {
+-                *out_dwords.add(0) = 0x7010_0001;
++                *out_dwords.add(0) = if binning { 0x7010_0002 } else { 0x7010_0001 };
+                 *out_dwords.add(1) = vs_va as u32;
+                 *out_dwords.add(2) = fs_va as u32;
+-                *out_dwords.add(3) = 0x0000_A740;
++                *out_dwords.add(3) = if binning { 0x0000_A840 } else { 0x0000_A740 };
+                 *out_written_dwords = 4;
+             }
+             NM_V2_OK
+@@ -7508,7 +7571,9 @@ pub struct NmV2DrawBundle {
+     pub fs_pvt_flags: u16,
+     pub sds_va: u64,
+     pub sds_dwords: u32,
+-    pub _pad_sds: u32,
++    /// W7 G28 (was the `_pad_sds` padding word; same layout): dwords of the binning-pass segment
++    /// packed after the SDS at the next 4-dword boundary, 0 = none (always 0 with nm-binvs-strip off).
++    pub bin_sds_dwords: u32,
+     pub sds_bo_id: u64,
+     pub sds_bo_gen: u32,
+     pub sds_bo_kind: u16,
+@@ -8323,7 +8388,7 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
+                 } else {
+                     None
+                 };
+-                if p.bind_render_pipeline_sds_slice(
++                if p.bind_render_pipeline_sds_bin_slice(
+                     pso,
+                     ext,
+                     link,
+@@ -8333,6 +8398,7 @@ pub extern "C" fn nm_v2_batch_commit_draw_bundle(
+                     bnd.sds_va,
+                     bnd.sds_dwords,
+                     sds_bo,
++                    bnd.bin_sds_dwords,
+                 )
+                 .is_err()
+                 {
+@@ -16409,7 +16475,7 @@ mod tests {
+             fs_pvt_id: 0, fs_pvt_gen: 0, fs_pvt_kind: 0, fs_pvt_flags: 0,
+             sds_va,
+             sds_dwords: sds_written,
+-            _pad_sds: 0,
++            bin_sds_dwords: 0,
+             sds_bo_id: sds_bo.token_id,
+             sds_bo_gen: sds_bo.token_generation,
+             sds_bo_kind: sds_bo.token_kind,
+@@ -16551,6 +16617,76 @@ mod tests {
+         }
+         nm_v2_batch_destroy(b_tx);
+ 
++        // 5c. W7 G28: the binning-pass segment size rides the bind as inline_args[4] (0 without one), its bytes
++        //     after the SDS are covered by the SDS reloc range, and over-range sizes are refused. With the word
++        //     off the binning compile is refused.
++        let bind_args = |bnd: &NmV2DrawBundle| -> Result<[u64; 5], ()> {
++            let mut b: *mut NmV2CommandBatch = core::ptr::null_mut();
++            assert_eq!(nm_v2_batch_create(dev, &mut b), NM_V2_OK);
++            assert_eq!(nm_v2_batch_begin_render_pass_mrt_ex(b, &rp, core::ptr::null(), 0, 0), NM_V2_OK);
++            let rc = nm_v2_batch_commit_draw_bundle(b, bnd);
++            assert_eq!(nm_v2_batch_end_render_pass(b), NM_V2_OK);
++            let out = if rc != NM_V2_OK {
++                Err(())
++            } else {
++                let d = unsafe { &*dev };
++                let g = d.inner.lock().unwrap();
++                let mut p = unsafe { &*b }.plan.lock().unwrap();
++                let plan = core::mem::replace(&mut *p, CommandPlan::new(98, BackendKind::XnuAdreno, 0, 0));
++                let mut c = CacheOwnershipTracker::default();
++                match plan.freeze_to_batch_inprocess(&g.registry, &mut c, g.backend.address_space_generation()) {
++                    Ok(f) => {
++                        let bytes = &f.batch_bytes;
++                        let hdr: native_metal_schema::NmCommandBatchHeader =
++                            unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast()) };
++                        let rec = core::mem::size_of::<native_metal_schema::NmCommandRecord>();
++                        let mut args = None;
++                        for i in 0..hdr.command_count as usize {
++                            let off = hdr.commands_offset as usize + i * rec;
++                            let cmd: native_metal_schema::NmCommandRecord =
++                                unsafe { core::ptr::read_unaligned(bytes[off..].as_ptr().cast()) };
++                            if cmd.opcode == native_metal_schema::CommandOpcode::BindRenderPipeline as u16 {
++                                args = Some(cmd.inline_args);
++                            }
++                        }
++                        args.ok_or(())
++                    }
++                    Err(_) => Err(()),
++                }
++            };
++            nm_v2_batch_destroy(b);
++            out
++        };
++        let a0 = bind_args(&bundle).expect("bind without a binning segment");
++        assert_eq!((a0[2], a0[3], a0[4]), (sds_va, u64::from(sds_written), 0));
++        let mut bin_bundle = bundle;
++        bin_bundle.bin_sds_dwords = 24;
++        let a1 = bind_args(&bin_bundle).expect("bind with a binning segment");
++        assert_eq!((a1[2], a1[3], a1[4]), (sds_va, u64::from(sds_written), 24));
++        // 65536-byte SDS BO, SDS at +64: a 0xFFFF-dword segment runs past the BO end (refused at freeze).
++        bin_bundle.bin_sds_dwords = 0xFFFF;
++        assert!(bind_args(&bin_bundle).is_err(), "binning segment past the SDS BO end must be refused");
++        bin_bundle.bin_sds_dwords = 0x1_0000;
++        assert!(bind_args(&bin_bundle).is_err(), "binning segment over 0xFFFF dwords must be refused");
++        let mut no_sds = bundle;
++        no_sds.sds_va = 0;
++        no_sds.sds_dwords = 0;
++        no_sds.sds_bo_id = 0;
++        no_sds.bin_sds_dwords = 8;
++        assert!(bind_args(&no_sds).is_err(), "a binning segment without an SDS must be refused");
++        if !binvs_strip_env() {
++            let mut bw = [0u32; 64];
++            let mut bn = 7u32;
++            assert_eq!(
++                nm_v2_compile_pso_draw_state_binning(
++                    dev, &pso, core::ptr::null(), core::ptr::null(), core::ptr::null(),
++                    bw.as_mut_ptr(), bw.len() as u32, &mut bn,
++                ),
++                NM_V2_ERR_UNSUPPORTED
++            );
++            assert_eq!(bn, 0);
++        }
++
+         // 5. Commit a bundled batch and verify 0-trap `nm_v2_resource_try_retire_for_reuse` + `reset_ubwc_flags`!
+         let mut b_commit: *mut NmV2CommandBatch = core::ptr::null_mut();
+         assert_eq!(nm_v2_batch_create(dev, &mut b_commit), NM_V2_OK);
+-- 
+2.43.0
+

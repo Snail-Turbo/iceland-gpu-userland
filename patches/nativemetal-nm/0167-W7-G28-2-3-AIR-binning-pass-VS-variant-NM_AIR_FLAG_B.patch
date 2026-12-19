@@ -1,0 +1,235 @@
+From 9f78193e0c94e63c8740db42158cfbfb40139ba3 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 04:17:40 +0200
+Subject: [PATCH 167/168] W7 G28 2/3: AIR binning-pass VS variant
+ (NM_AIR_FLAG_BINNING_PASS, ir3 want_binning)
+
+Method of UniXNU/NativeMetal PR #74 commit cd6ba94c (air-to-nir
+air_to_nir_cabi.h / air_to_nir.hpp / air_to_nir_cabi.cpp / air_cache.cpp /
+air_to_nir.cpp / ir3_pipeline.cpp, SPDX BSD-2-Clause-Patent), on Mesa
+1b7dfc3d's ir3 binning variant: a vertex function compiled with
+NM_AIR_FLAG_BINNING_PASS returns ir3's binning-pass variant
+(ir3_shader_get_variant(..., binning_pass=true) = v->binning, compiled
+with ir3_nir.c lower_binning: only POS, PSIZ, CLIP_DIST0/1, VIEWPORT and
+LAYER stores are kept; consts and constlen are the full VS's).
+
+- Flag, LoweringOptions::binning_pass, the C ABI mapping, and the flag in
+  the shader-cache key mask (a binning variant never shares a cache entry
+  with the full VS).
+- want_binning on every ir3_shader_get_variant call of a VS: the main
+  compile, the spill retry, the LICM / wave candidates (W4 G22/G23) and
+  the safe-delay rebuild, so every fallback returns the same kind.
+- Reflection: output regids skip so->outputs[] entries without a register
+  (a zero-initialised entry reads as slot 0 = VARYING_SLOT_POS).
+- air_to_nir: in a binning-pass compile, position takes driver_location 0
+  and the other outputs follow, so lower_binning never leaves such a hole.
+
+Adaptation note (A840 / Mesa 1b7dfc3d):
+- Flag bit 11, not upstream's bit 10: our NM_AIR_FLAG_SAFE_CONSTLEN (W3)
+  already owns bit 10. A binning compile of a trimmed VS passes both.
+- The driver_location change is gated to binning-pass compiles; the full
+  VS's NIR and binary are unchanged (upstream changed every VS).
+- Checked at our pin: ir3_has_binning_vs() is true for our keys (no tess,
+  no GS); a7xx_gen3 load_shader_consts_via_preamble=True holds for the
+  A840, so the binning variant carries its own preamble immediates.
+- ir3 keeps every input the full VS reads but does not pin the binning
+  variant's input registers; Turnip emits the binning VS's own VFD state.
+  The producer (3/3) therefore uses the stripped VS only where its inputs
+  and vertex/instance-id registers equal the full VS's.
+- Shader-cache revision: the compiler revision is the build tag
+  (scripts/nm-build-tag.py hashes every patch), so it moves with this
+  patch; no hand bump.
+
+Nothing calls the flag in this patch: every compile the runtime makes is
+unchanged.
+
+Tests (PC, AIR compiler built against host Mesa 1b7dfc3d, chip A840,
+every vertex function of 398 metallibs from our macOS 26C5035r system
+volume): 745 vertex functions compile; their binaries and reflection are
+identical to the W6 compiler's. With the flag: 745 binning variants, no
+failure, every output in the binning slot set, position kept wherever the
+full VS writes it, psize / clip mask unchanged, constlen not above the
+full VS's; 350 are smaller than the full VS; 629 meet the producer's input
+rule, 116 fall back to the full VS.
+---
+ .../include/air_to_nir/air_to_nir.hpp         |  1 +
+ .../include/air_to_nir/air_to_nir_cabi.h      |  1 +
+ cpp/air-to-nir/src/air_cache.cpp              |  3 +-
+ cpp/air-to-nir/src/air_to_nir.cpp             | 15 ++++++--
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp        |  1 +
+ cpp/air-to-nir/src/ir3_pipeline.cpp           | 35 +++++++++++++------
+ 6 files changed, 43 insertions(+), 13 deletions(-)
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+index 3fbabbb04196..ce9aa1c6e70c 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir.hpp
+@@ -52,6 +52,7 @@ struct LoweringOptions {
+     bool capture_nir = false;
+     bool capture_disasm = false;
+     bool safe_constlen = false; // ir3_shader_key.safe_constlen (NM_AIR_FLAG_SAFE_CONSTLEN)
++    bool binning_pass = false;  // VS: ir3_shader_get_variant(..., binning_pass=true) (NM_AIR_FLAG_BINNING_PASS)
+     uint32_t raster_sample_count = 1u;
+     uint32_t local_size_override[3] = {0, 0, 0};
+     std::unordered_map<uint32_t, FuncConstBinding> func_constants;
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index 794738883cc2..e7959f719a61 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
++++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+@@ -63,6 +63,7 @@ enum NmAirCompileFlags {
+     NM_AIR_FLAG_SINGLE_SAMPLE    = 1u << 8, /* Lower texture2d_ms/MS fb-fetch/sample queries to 1x 2D */
+     NM_AIR_FLAG_TIER2_ARGBUF     = 1u << 9, /* Lower air.indirect_buffer pointers as Tier-2 64-bit GlobalAddr / desc_set 2&3 */
+     NM_AIR_FLAG_SAFE_CONSTLEN    = 1u << 10, /* ir3 key.safe_constlen: cap the stage's const file at max_const_safe (Mesa ir3_trim_constlen) */
++    NM_AIR_FLAG_BINNING_PASS     = 1u << 11, /* VS only: return ir3's binning-pass variant (v->binning: position / psize / clip outputs only) */
+ };
+ 
+ /* nm_air_link_trim_constlen() result bits: stages to recompile with NM_AIR_FLAG_SAFE_CONSTLEN. */
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index a541bb59be07..e963024db602 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -41,7 +41,8 @@ constexpr size_t kMaxCacheFileBytes = 64u * 1024u * 1024u;
+ constexpr uint32_t kSemanticCompileFlagsMask =
+     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
+     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
+-    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_SAFE_CONSTLEN;
++    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_SAFE_CONSTLEN |
++    NM_AIR_FLAG_BINNING_PASS;
+ 
+ std::atomic<uint64_t> g_tmp_seq{1};
+ 
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index cc27e09276bb..5df91b9fbf48 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -6257,19 +6257,29 @@ private:
+         uint32_t next_vvar = 0;
+         uint32_t next_fout = 0;
+         std::unordered_set<uint32_t> explicit_vvars;
++        // W7 G28: in a binning-pass compile (NM_AIR_FLAG_BINNING_PASS) position takes driver_location 0 and the
++        // other outputs follow, so ir3's binning variant (which keeps only position / psize / clip outputs) never
++        // keeps a zero-initialised so->outputs[] entry whose slot reads as VARYING_SLOT_POS (0). The normal VS
++        // keeps the dense source order (its NIR is unchanged by this patch).
++        bool binning_pos_first = false;
+         if (entry_.stage == AirStage::Vertex) {
+             for (const auto &om : outputs_list) {
+-                if (om.kind != AirOutputKind::VertexOutput) continue;
+                 if (om.fc_pred_global_val_id != UINT32_MAX) {
+                     uint32_t pv = 1;
+                     if (eval_static_global_u32(om.fc_pred_global_val_id, pv) && pv == 0u) continue;
+                 }
++                if (om.kind == AirOutputKind::Position) {
++                    if (opts_.binning_pass) binning_pos_first = true;
++                    continue;
++                }
++                if (om.kind != AirOutputKind::VertexOutput) continue;
+                 uint32_t locn = 0;
+                 if (parse_user_locn_tag(om.stage_io_tag, locn)) {
+                     explicit_vvars.insert(locn);
+                 }
+             }
+         }
++        if (binning_pos_first) next_vout = 1u;
+         std::vector<nir_def *> clip_dists;
+         std::vector<nir_def *> psize_vals;
+         uint32_t psize_tid = 0;
+@@ -6350,7 +6360,8 @@ private:
+                         idx.src_type = is_signed_int ? nir_type_int32 : nir_type_uint32;
+                     }
+                 }
+-                idx.base = static_cast<int>(next_vout++);
++                idx.base = (binning_pos_first && om.kind == AirOutputKind::Position) ? 0
++                                                                                      : static_cast<int>(next_vout++);
+                 if (om.kind == AirOutputKind::Position) {
+                     idx.io_semantics.location = VARYING_SLOT_POS;
+                 } else if (om.kind == AirOutputKind::PointSize) {
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 95194a134e84..fb19317a0078 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -1778,6 +1778,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+     lopts.capture_disasm = (req->flags & NM_AIR_FLAG_CAPTURE_DISASM) != 0;
+     lopts.capture_nir = (req->flags & NM_AIR_FLAG_CAPTURE_NIR) != 0;
+     lopts.safe_constlen = (req->flags & NM_AIR_FLAG_SAFE_CONSTLEN) != 0;
++    lopts.binning_pass = (req->flags & NM_AIR_FLAG_BINNING_PASS) != 0;
+     lopts.raster_sample_count = lopts.single_sample
+         ? 1u
+         : ((req->flags & NM_AIR_FLAG_RASTER_SAMPLES_4)
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index 5c25109ce023..1f42a35a11ce 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -1167,8 +1167,12 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     // Turnip tu_shader.cc: a stage that ir3_trim_constlen() trims is rebuilt with key.safe_constlen, which caps
+     // UBO push and preamble const space at max_const_safe (ir3_max_const / ir3_const_state_get_free_space).
+     key.safe_constlen = opts.safe_constlen ? 1u : 0u;
++    // W7 G28: NM_AIR_FLAG_BINNING_PASS returns ir3's binning-pass variant of a VS (Mesa ir3_shader_get_variant
++    // binning_pass=true: v->binning, compiled with lower_binning, inputs and consts shared with the full VS).
++    // Every variant below (spill retry, LICM / wave candidates, safe-delay rebuild) asks for the same kind.
++    const bool want_binning = (entry.stage == AirStage::Vertex && opts.binning_pass);
+     struct ir3_shader_variant *v =
+-        ir3_shader_get_variant(shader, &key, false, opts.capture_disasm, nullptr, nullptr);
++        ir3_shader_get_variant(shader, &key, want_binning, opts.capture_disasm, nullptr, nullptr);
+     if (!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) {
+         ir3_shader_destroy(shader);
+         if (spill_retry_nir) ralloc_free(spill_retry_nir);
+@@ -1188,7 +1192,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+             spill_retry_nir = nullptr;
+             if (s2) {
+                 struct ir3_shader_variant *v2 =
+-                    ir3_shader_get_variant(s2, &key, false, opts.capture_disasm, nullptr, nullptr);
++                    ir3_shader_get_variant(s2, &key, want_binning, opts.capture_disasm, nullptr, nullptr);
+                 if (v2 && v2->bin && v2->info.size > 0 && v2->info.sizedwords > 0 &&
+                     v2->pvtmem_size < v->pvtmem_size) {
+                     if (s_log_fs_spill && entry.stage == AirStage::Fragment) {
+@@ -1227,7 +1231,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+         nir_shader *cand_safe = (safe_delay_nir != nullptr) ? nir_shader_clone(nullptr, cand_nir) : nullptr;
+         struct ir3_shader *s_c = ir3_shader_from_nir(compiler, cand_nir, &final_sh_opts);
+         struct ir3_shader_variant *v_c =
+-            s_c ? ir3_shader_get_variant(s_c, &key, false, opts.capture_disasm, nullptr, nullptr) : nullptr;
++            s_c ? ir3_shader_get_variant(s_c, &key, want_binning, opts.capture_disasm, nullptr, nullptr) : nullptr;
+         const bool better =
+             s_c && v_c && v_c->bin && v_c->info.size > 0 && v_c->info.sizedwords > 0 &&
+             v_c->info.double_threadsize == v->info.double_threadsize && v_c->info.sizedwords <= max_dwords &&
+@@ -1298,7 +1302,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+             safe_delay_nir = nullptr;
+             if (s_safe) {
+                 struct ir3_shader_variant *v_safe =
+-                    ir3_shader_get_variant(s_safe, &key, false, opts.capture_disasm, nullptr, nullptr);
++                    ir3_shader_get_variant(s_safe, &key, want_binning, opts.capture_disasm, nullptr, nullptr);
+                 if (v_safe && v_safe->bin && v_safe->info.size > 0 && v_safe->info.sizedwords > 0) {
+                     ir3_shader_destroy(shader);
+                     shader = s_safe;
+@@ -1457,12 +1461,23 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
+     } else if (entry.stage == AirStage::Vertex) {
+         refl.vs_vertex_id_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_VERTEX_ID);
+         refl.vs_instance_id_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_INSTANCE_ID);
+-        refl.vs_pos_regid = ir3_find_output_regid(v, VARYING_SLOT_POS);
+-        refl.vs_psize_regid = ir3_find_output_regid(v, VARYING_SLOT_PSIZ);
+-        refl.vs_layer_regid = ir3_find_output_regid(v, VARYING_SLOT_LAYER);
+-        refl.vs_viewport_regid = ir3_find_output_regid(v, VARYING_SLOT_VIEWPORT);
+-        refl.vs_clip_dist0_regid = ir3_find_output_regid(v, VARYING_SLOT_CLIP_DIST0);
+-        refl.vs_clip_dist1_regid = ir3_find_output_regid(v, VARYING_SLOT_CLIP_DIST1);
++        // W7 G28: skip so->outputs[] entries with no register (a zero-initialised entry reads as slot 0 =
++        // VARYING_SLOT_POS, regid 0); for a full VS every output has a register, so this equals
++        // ir3_find_output_regid there.
++        auto find_valid_output_regid = [&](gl_varying_slot slot) -> uint32_t {
++            for (unsigned j = 0; j < v->outputs_count; ++j) {
++                if (v->outputs[j].slot == slot && VALIDREG(v->outputs[j].regid)) {
++                    return ir3_get_output_regid(&v->outputs[j]);
++                }
++            }
++            return INVALID_REG;
++        };
++        refl.vs_pos_regid = find_valid_output_regid(VARYING_SLOT_POS);
++        refl.vs_psize_regid = find_valid_output_regid(VARYING_SLOT_PSIZ);
++        refl.vs_layer_regid = find_valid_output_regid(VARYING_SLOT_LAYER);
++        refl.vs_viewport_regid = find_valid_output_regid(VARYING_SLOT_VIEWPORT);
++        refl.vs_clip_dist0_regid = find_valid_output_regid(VARYING_SLOT_CLIP_DIST0);
++        refl.vs_clip_dist1_regid = find_valid_output_regid(VARYING_SLOT_CLIP_DIST1);
+         uint32_t cmask = v->clip_mask;
+         if (cmask == 0u) {
+             if (VALIDREG(refl.vs_clip_dist0_regid)) {
+-- 
+2.43.0
+
