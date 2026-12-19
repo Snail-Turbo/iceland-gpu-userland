@@ -1,0 +1,746 @@
+From 93be25dd1c3eccb4f5a521c57b3be333a17d1026 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 02:56:31 +0200
+Subject: [PATCH 162/163] W6 G15 1/2: metal-plan fused resolve + pin,
+ pinned-lease snapshot, deferred cache step
+
+The metal-plan side of the lock-free prepare_batch. Nothing calls it yet
+(the FFI switch is patch 0163), so every stream and every FFI path is
+unchanged.
+
+- ResourceRegistry::pin_leases_in_place_with_scratch: validates the
+  batch's leases and expands the ancestor chain in place, exactly like
+  prepare_leases_in_place_with_scratch, then takes one active_leases pin
+  on every entry (all or nothing). While pinned, request_destroy only
+  marks an entry PendingDestroy, so its BO stays mapped.
+- unpin_leases: drops the pins of a batch that fails before its submit
+  and returns the deferred destroys that complete there.
+- record_pinned_leases_fence and BatchLifecycleManager::
+  prepare_submit_pinned / commit_prepared_pinned: the pin becomes the
+  in-flight lease that release_leases_on_completion drops. There is no
+  second increment, and liveness is not checked again (pinned entries
+  cannot have been freed).
+- snapshot_for_pinned_leases: a read-only registry holding copies of the
+  pinned entries, with the live registry's id, alias-domain epoch and
+  address-space generation. A lookup it cannot answer is counted
+  (snapshot_miss_count). A live registry never counts.
+- CommandPlan::prepare_inprocess_deferred_cache_with_scratch runs the
+  unchanged prepare_batch_impl against such a snapshot and leaves the
+  cache-ownership step to PreparedInProcessBatch::finish_cache_prep,
+  which is the same code (now apply_pending_cache_prep /
+  check_inprocess_bounds, shared with the locked path).
+- reopen_after_snapshot_miss / into_leases_and_vecs: hand a discarded
+  snapshot prepare back so the plan can be prepared under the lock.
+- CommandPlan::explicit_leases, ResourceLeaseSet::assign_from (pooled
+  copies).
+
+Source/Credit: UniXNU/NativeMetal PR #74 093bd685
+(resolve_and_pin_leases_with_scratch, pin_and_snapshot_with_scratch,
+ResolvedBatchMeta / RegistryView::Snap,
+prepare_inprocess_unlocked_with_scratch with pending_cache_prep,
+unpin_prepared_leases), BSD-2-Clause-Patent, method only.
+
+Adaptation:
+- Upstream threads a RegistryView enum (Live | Snap) through every
+  registry consumer in metal-plan (about 4000 changed lines). Ours keeps
+  every consumer on &ResourceRegistry. The snapshot is a ResourceRegistry
+  holding only the pinned entries, so prepare_batch_impl, the hazard
+  tracker and pass fusion run unchanged against it. A miss counter
+  replaces upstream's NeedsLiveRegistry error, so a lookup outside the
+  pinned set can never silently change the result: the caller discards
+  it and prepares under the lock.
+- Same answers as the live registry: the snapshot keeps the live
+  registry_id and domain_epoch, so the hazard tracker's alias-domain
+  cache stays valid across both. Pinned entries cannot be removed, and
+  their parent chain, alias domain and descriptor are fixed while they
+  live, so each answer equals the live answer at pin time (when today's
+  locked prepare reads it).
+- Pinned leases are a separate copy of the plan's leases. The plan's own
+  set is not expanded, so the wire batch's resource table and the PM4
+  stream are unchanged.
+- The cache-ownership step keeps C1-P1.2: it runs after the bounds
+  check, against the live tracker, under the lock.
+- Not ported: AtomicBloom128K and the view-root / gpu-dirty mirrors serve
+  upstream FFI queries this series does not have (batch_has_write_to*,
+  token_never_gpu_written*). Plan, wire-buffer, prepared-vector and
+  lease-set pools already exist here (R15-3).
+
+Tests: g15_pinned_snapshot_prepare_equals_locked_prepare (same wire
+bytes and cache actions as the locked prepare, heap aliasing and a
+host-import clean included; pins survive a destroy and retire at the
+fence), g15_unpin_frees_deferred_destroys_and_failed_pin_takes_nothing,
+g15_snapshot_miss_reopens_the_plan_for_the_locked_prepare.
+---
+ rust/metal-plan/src/batch_builder.rs | 230 +++++++++++++++++++++------
+ rust/metal-plan/src/lib.rs           | 168 +++++++++++++++++++
+ rust/metal-plan/src/resource.rs      | 151 ++++++++++++++++--
+ 3 files changed, 490 insertions(+), 59 deletions(-)
+
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 67447f6f83dc..623c02661b85 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -768,6 +768,11 @@ impl CommandPlan {
+     }
+ 
+     #[inline]
++    /// W6 G15: the plan's leases (read only), to pin them before an unlocked prepare.
++    pub fn explicit_leases(&self) -> &ResourceLeaseSet {
++        &self.explicit_leases
++    }
++
+     pub fn reserve_explicit_leases(&mut self, lease_cap: usize, undo_cap: usize) {
+         self.explicit_leases.reserve(lease_cap, undo_cap);
+     }
+@@ -2817,6 +2822,32 @@ impl CommandPlan {
+         self.prepare_batch_impl(registry, cache_tracker, min_fence_generation, true, scratch, vecs)
+     }
+ 
++    /// W6 G15 unlocked prepare (UniXNU/NativeMetal PR #74 093bd685
++    /// `prepare_inprocess_unlocked_with_scratch`, method): `prepare_inprocess_in_place_with_scratch`
++    /// against a pinned-lease snapshot (`ResourceRegistry::snapshot_for_pinned_leases`) with the
++    /// cache-ownership step left for `PreparedInProcessBatch::finish_cache_prep` under the lock.
++    /// If `registry.snapshot_miss_count()` is non-zero afterwards the result (Ok or Err) must be
++    /// discarded: `reopen_after_snapshot_miss` and prepare again against the live registry.
++    pub fn prepare_inprocess_deferred_cache_with_scratch(
++        &mut self,
++        registry: &ResourceRegistry,
++        min_fence_generation: u64,
++        scratch: &mut PrepareScratch,
++        vecs: PreparedVecs,
++    ) -> Result<PreparedInProcessBatch, PlanError> {
++        let mut unused = CacheOwnershipTracker::default();
++        self.prepare_batch_impl(registry, &mut unused, min_fence_generation, false, scratch, vecs)
++    }
++
++    /// W6 G15: makes a plan whose snapshot prepare was discarded preparable again, restoring the
++    /// leases a successful prepare took (`PreparedInProcessBatch::into_leases_and_vecs`).
++    pub fn reopen_after_snapshot_miss(&mut self, leases: Option<ResourceLeaseSet>) {
++        if let Some(l) = leases {
++            self.explicit_leases = l;
++        }
++        self.committed = false;
++    }
++
+     fn freeze_to_batch_opts(
+         &mut self,
+         registry: &ResourceRegistry,
+@@ -7455,56 +7486,15 @@ impl CommandPlan {
+         }
+ 
+         if commit_cache_now {
+-            // Pre-check all bounds that `serialize_command_batch_inprocess` enforces before
+-            // mutating `cache_tracker` (`C1-P1.2`), so Phase 2 unlocked serialization cannot fail.
+-            if u32::try_from(commands.len()).is_err()
+-                || u32::try_from(resources.len()).is_err()
+-                || u32::try_from(relocs.len()).is_err()
+-                || u32::try_from(fences.len()).is_err()
+-                || u32::try_from(payload.len()).is_err()
+-            {
+-                return Err(PlanError::Emit(EmitStatus::OutOfCapacity));
+-            }
+-            for (desc, access) in pending_cache_prep.drain(..) {
+-                let is_managed_nocopy = if scratch.managed_root_ids.is_empty() {
+-                    false
+-                } else if scratch.managed_root_ids.contains(&desc.token.id) {
+-                    true
+-                } else {
+-                    let mut cur = desc.token;
+-                    let mut found = false;
+-                    for _ in 0..8 {
+-                        if let Ok(meta) = registry.get_live(cur) {
+-                            if let Some(p) = meta.parent_token {
+-                                if scratch.managed_root_ids.contains(&p.id) {
+-                                    found = true;
+-                                    break;
+-                                }
+-                                cur = p;
+-                                continue;
+-                            }
+-                        }
+-                        break;
+-                    }
+-                    found
+-                };
+-                let act = cache_tracker.prepare_for_gpu_with_managed(&desc, access, is_managed_nocopy);
+-                match act {
+-                    CacheAction::MakeGpuVisible(_) => {
+-                        telemetry.cache_clean_calls += 1;
+-                        telemetry.cache_clean_bytes =
+-                            telemetry.cache_clean_bytes.saturating_add(desc.gpu_addr.size_bytes);
+-                        cache_actions.push(act);
+-                    }
+-                    CacheAction::MakeCpuVisible(_) => {
+-                        telemetry.cache_invalidate_calls += 1;
+-                        telemetry.cache_invalidate_bytes =
+-                            telemetry.cache_invalidate_bytes.saturating_add(desc.gpu_addr.size_bytes);
+-                        cache_actions.push(act);
+-                    }
+-                    CacheAction::None => {}
+-                }
+-            }
++            check_inprocess_bounds(&commands, &resources, &relocs, &fences, &payload)?;
++            apply_pending_cache_prep(
++                &mut pending_cache_prep,
++                registry,
++                cache_tracker,
++                &scratch.managed_root_ids,
++                &mut telemetry,
++                &mut cache_actions,
++            );
+         }
+ 
+         Ok(PreparedInProcessBatch {
+@@ -7526,6 +7516,79 @@ impl CommandPlan {
+     }
+ }
+ 
++// Pre-check all bounds that `serialize_command_batch_inprocess` enforces before mutating
++// `cache_tracker` (`C1-P1.2`), so Phase 2 unlocked serialization cannot fail.
++fn check_inprocess_bounds(
++    commands: &[NmCommandRecord],
++    resources: &[NmResourceDescriptor],
++    relocs: &[NmRelocEntry],
++    fences: &[NmFenceDependency],
++    payload: &[u8],
++) -> Result<(), PlanError> {
++    if u32::try_from(commands.len()).is_err()
++        || u32::try_from(resources.len()).is_err()
++        || u32::try_from(relocs.len()).is_err()
++        || u32::try_from(fences.len()).is_err()
++        || u32::try_from(payload.len()).is_err()
++    {
++        return Err(PlanError::Emit(EmitStatus::OutOfCapacity));
++    }
++    Ok(())
++}
++
++// Cache-ownership transitions of a prepared batch (`CacheOwnershipTracker::prepare_for_gpu`),
++// the last step of `prepare_batch_impl` with `commit_cache_now`, or of
++// `PreparedInProcessBatch::finish_cache_prep` when the prepare ran without the device lock.
++fn apply_pending_cache_prep(
++    pending_cache_prep: &mut Vec<(NmResourceDescriptor, u32)>,
++    registry: &ResourceRegistry,
++    cache_tracker: &mut CacheOwnershipTracker,
++    managed_root_ids: &crate::FxHashSet<u64>,
++    telemetry: &mut BatchTelemetryStats,
++    cache_actions: &mut Vec<CacheAction>,
++) {
++    for (desc, access) in pending_cache_prep.drain(..) {
++        let is_managed_nocopy = if managed_root_ids.is_empty() {
++            false
++        } else if managed_root_ids.contains(&desc.token.id) {
++            true
++        } else {
++            let mut cur = desc.token;
++            let mut found = false;
++            for _ in 0..8 {
++                if let Ok(meta) = registry.get_live(cur) {
++                    if let Some(p) = meta.parent_token {
++                        if managed_root_ids.contains(&p.id) {
++                            found = true;
++                            break;
++                        }
++                        cur = p;
++                        continue;
++                    }
++                }
++                break;
++            }
++            found
++        };
++        let act = cache_tracker.prepare_for_gpu_with_managed(&desc, access, is_managed_nocopy);
++        match act {
++            CacheAction::MakeGpuVisible(_) => {
++                telemetry.cache_clean_calls += 1;
++                telemetry.cache_clean_bytes =
++                    telemetry.cache_clean_bytes.saturating_add(desc.gpu_addr.size_bytes);
++                cache_actions.push(act);
++            }
++            CacheAction::MakeCpuVisible(_) => {
++                telemetry.cache_invalidate_calls += 1;
++                telemetry.cache_invalidate_bytes =
++                    telemetry.cache_invalidate_bytes.saturating_add(desc.gpu_addr.size_bytes);
++                cache_actions.push(act);
++            }
++            CacheAction::None => {}
++        }
++    }
++}
++
+ /// Unserialized in-process batch produced in Phase 1 (locked) and serialized unlocked in Phase 2.
+ #[derive(Debug)]
+ pub struct PreparedInProcessBatch {
+@@ -7821,6 +7884,44 @@ impl PreparedVecs {
+ }
+ 
+ impl PreparedInProcessBatch {
++    /// W6 G15: the cache-ownership step of a prepare that ran against a pinned-lease snapshot
++    /// without the device lock (`CommandPlan::prepare_inprocess_deferred_cache_with_scratch`).
++    /// Call under the lock with the live registry and tracker; afterwards the batch is exactly
++    /// what `prepare_inprocess_in_place_with_scratch` would have returned.
++    pub fn finish_cache_prep(
++        &mut self,
++        registry: &ResourceRegistry,
++        cache_tracker: &mut CacheOwnershipTracker,
++        managed_root_ids: &crate::FxHashSet<u64>,
++    ) -> Result<(), PlanError> {
++        check_inprocess_bounds(&self.commands, &self.resources, &self.relocs, &self.fences, &self.payload)?;
++        apply_pending_cache_prep(
++            &mut self.pending_cache_prep,
++            registry,
++            cache_tracker,
++            managed_root_ids,
++            &mut self.telemetry,
++            &mut self.required_cache_actions,
++        );
++        Ok(())
++    }
++
++    /// W6 G15: hands back the leases and the pooled vectors of a prepare that is discarded (a
++    /// pinned-lease snapshot could not answer a lookup), so the plan can be prepared again.
++    pub fn into_leases_and_vecs(self) -> (ResourceLeaseSet, PreparedVecs) {
++        (
++            self.leases,
++            PreparedVecs {
++                resources: self.resources,
++                pending_cache_prep: self.pending_cache_prep,
++                commands: self.commands,
++                relocs: self.relocs,
++                fences: self.fences,
++                payload: self.payload,
++            },
++        )
++    }
++
+     pub fn serialize_inprocess(self) -> Result<FrozenBatch, PlanError> {
+         let (frozen, _) = self.serialize_inprocess_into(Vec::new())?;
+         Ok(frozen)
+@@ -9286,6 +9387,35 @@ impl BatchLifecycleManager {
+         });
+     }
+ 
++    /// W6 G15: the in-flight slot check of `prepare_submit_in_place_with_scratch` for leases that
++    /// `ResourceRegistry::pin_leases_in_place_with_scratch` already validated, expanded and pinned
++    /// (they cannot have been freed since, so liveness is not checked again).
++    pub fn prepare_submit_pinned(
++        &self,
++        batch_id: u64,
++        pinned: ResourceLeaseSet,
++    ) -> Result<PreparedSubmit, (PlanError, ResourceLeaseSet)> {
++        if self.inflight.len() >= self.max_inflight {
++            return Err((PlanError::InflightLimitExceeded(self.max_inflight), pinned));
++        }
++        Ok(PreparedSubmit { batch_id, leases: pinned })
++    }
++
++    /// W6 G15: `commit_prepared` for pinned leases: the pin becomes the in-flight lease.
++    pub fn commit_prepared_pinned(
++        &mut self,
++        registry: &mut ResourceRegistry,
++        prepared: PreparedSubmit,
++        fence: NmFenceToken,
++    ) {
++        registry.record_pinned_leases_fence(&prepared.leases, fence);
++        self.inflight.push_back(InflightBatch {
++            batch_id: prepared.batch_id,
++            fence,
++            leases: prepared.leases,
++        });
++    }
++
+     pub fn track_submitted(
+         &mut self,
+         registry: &mut ResourceRegistry,
+diff --git a/rust/metal-plan/src/lib.rs b/rust/metal-plan/src/lib.rs
+index 27ae7b7618a4..3403f43c905a 100644
+--- a/rust/metal-plan/src/lib.rs
++++ b/rust/metal-plan/src/lib.rs
+@@ -223,6 +223,174 @@ mod tests {
+         assert_eq!(mgr.inflight_count(), 0);
+     }
+ 
++    // W6 G15: registry with a heap, two aliasing heap sub-buffers, a host-import buffer and an
++    // owned buffer; `build` records the same plan on every call.
++    fn g15_registry() -> (ResourceRegistry, [NmResourceToken; 5]) {
++        let mut reg = ResourceRegistry::new(3, MemoryLimits::default());
++        let heap_desc = NmResourceDescriptor {
++            token: NmResourceToken { id: 200, generation: 1, kind: ResourceKind::Heap as u16, flags: 0 },
++            ..make_buffer_desc(200, ADRENO740_VA_START, 65536, 3, CoherencyMode::OwnedCoherent)
++        };
++        let heap = reg.register_resource(heap_desc, None, None).unwrap();
++        let sub = |reg: &mut ResourceRegistry, id: u64, off: u64| {
++            reg.create_heap_subresource(
++                heap,
++                NmResourceToken { id, generation: 1, kind: ResourceKind::Buffer as u16, flags: 0 },
++                off,
++                8192,
++                4096,
++                ImageLayout::Linear,
++                PixelFormat::None as u16,
++                8192,
++                1,
++                8192,
++            )
++            .unwrap()
++        };
++        let a = sub(&mut reg, 201, 0);
++        let b = sub(&mut reg, 202, 4096);
++        let imp = reg
++            .register_resource(
++                make_buffer_desc(203, ADRENO740_VA_START + 0x10_0000, 4096, 3, CoherencyMode::HostImportExplicitMaint),
++                None,
++                None,
++            )
++            .unwrap();
++        let own = reg
++            .register_resource(
++                make_buffer_desc(204, ADRENO740_VA_START + 0x20_0000, 4096, 3, CoherencyMode::OwnedCoherent),
++                None,
++                None,
++            )
++            .unwrap();
++        (reg, [heap, a, b, imp, own])
++    }
++
++    fn g15_plan(t: &[NmResourceToken; 5]) -> CommandPlan {
++        let mut plan = CommandPlan::new(7, BackendKind::XnuAdreno, 0, 0);
++        plan.blit_fill_buffer(t[1], 0, 4096, 0xAAAA);
++        plan.blit_fill_buffer(t[2], 0, 4096, 0xBBBB);
++        plan.blit_copy_buffer(t[3], 0, t[4], 0, 1024);
++        plan.blit_copy_buffer(t[4], 0, t[1], 0, 1024);
++        plan
++    }
++
++    #[test]
++    fn g15_pinned_snapshot_prepare_equals_locked_prepare() {
++        // Locked (today's) prepare.
++        let (reg_a, t) = g15_registry();
++        let mut cache_a = CacheOwnershipTracker::default();
++        cache_a.mark_cpu_written(t[3]);
++        let mut plan_a = g15_plan(&t);
++        let mut scratch_a = PrepareScratch::default();
++        let prep_a = plan_a
++            .prepare_inprocess_in_place_with_scratch(&reg_a, &mut cache_a, 3, &mut scratch_a, PreparedVecs::default())
++            .unwrap();
++        let actions_a = prep_a.required_cache_actions.clone();
++        let frozen_a = prep_a.serialize_inprocess().unwrap();
++
++        // Pin + snapshot (locked), prepare against the snapshot (unlocked), cache step (locked).
++        let (mut reg_b, t_b) = g15_registry();
++        assert_eq!(t, t_b);
++        let mut cache_b = CacheOwnershipTracker::default();
++        cache_b.mark_cpu_written(t[3]);
++        let mut plan_b = g15_plan(&t);
++        let mut pinned = ResourceLeaseSet::default();
++        pinned.assign_from(plan_b.explicit_leases());
++        let mut anc = Vec::new();
++        reg_b.pin_leases_in_place_with_scratch(&mut pinned, &mut anc).unwrap();
++        // The heap (ancestor of both sub-buffers) is pinned too.
++        assert_eq!(pinned.len(), 5);
++        assert_eq!(reg_b.accounting().inflight_bytes, 65536 + 4096 + 4096);
++        let snap = reg_b.snapshot_for_pinned_leases(&pinned);
++        let mut scratch_b = PrepareScratch::default();
++        let mut prep_b = plan_b
++            .prepare_inprocess_deferred_cache_with_scratch(&snap, 3, &mut scratch_b, PreparedVecs::default())
++            .unwrap();
++        assert_eq!(snap.snapshot_miss_count(), 0);
++        assert!(prep_b.required_cache_actions.is_empty());
++        prep_b
++            .finish_cache_prep(&reg_b, &mut cache_b, &crate::FxHashSet::default())
++            .unwrap();
++        assert_eq!(prep_b.required_cache_actions, actions_a);
++        assert_eq!(actions_a, vec![CacheAction::MakeGpuVisible(t[3])]);
++        let frozen_b = prep_b.serialize_inprocess().unwrap();
++        assert_eq!(frozen_a.batch_bytes, frozen_b.batch_bytes, "same wire batch");
++        assert_eq!(frozen_a.command_count, frozen_b.command_count);
++        // 4 blits plus at least the a/b alias barrier.
++        assert!(frozen_b.command_count >= 5);
++
++        // The pins hold across a destroy; the fence binds them and retirement frees.
++        let mut mgr = BatchLifecycleManager::new(8);
++        assert_eq!(reg_b.request_destroy(t[4]).unwrap(), false, "pinned: destroy defers");
++        let ps = mgr.prepare_submit_pinned(7, pinned).unwrap();
++        let f = NmFenceToken::new(BackendKind::XnuAdreno as u32, 0, 3, 1);
++        mgr.commit_prepared_pinned(&mut reg_b, ps, f);
++        assert_eq!(reg_b.accounting().inflight_bytes, 65536 + 4096 + 4096);
++        let freed = mgr.on_gpu_completion(&mut reg_b, f);
++        assert_eq!(freed, vec![t[4]]);
++        assert_eq!(reg_b.accounting().inflight_bytes, 0);
++        assert_eq!(reg_b.get_live(t[3]).unwrap().active_leases, 0);
++    }
++
++    #[test]
++    fn g15_unpin_frees_deferred_destroys_and_failed_pin_takes_nothing() {
++        let (mut reg, t) = g15_registry();
++        let plan = g15_plan(&t);
++        let mut pinned = ResourceLeaseSet::default();
++        pinned.assign_from(plan.explicit_leases());
++        let mut anc = Vec::new();
++        reg.pin_leases_in_place_with_scratch(&mut pinned, &mut anc).unwrap();
++        assert_eq!(reg.request_destroy(t[1]).unwrap(), false);
++        assert_eq!(reg.request_destroy(t[4]).unwrap(), false);
++        // A batch that fails before its submit drops its pins; the deferred destroys complete.
++        let mut freed = reg.unpin_leases(&pinned);
++        freed.sort_by_key(|x| x.id);
++        assert_eq!(freed, vec![t[1], t[4]]);
++        assert_eq!(reg.accounting().inflight_bytes, 0);
++        assert_eq!(reg.get_live(t[0]).unwrap().active_leases, 0);
++
++        // Pinning a set with a dead token fails and pins nothing.
++        let mut bad = ResourceLeaseSet::default();
++        bad.assign_from(plan.explicit_leases()); // still names t[1] and t[4], now freed
++        assert!(reg.pin_leases_in_place_with_scratch(&mut bad, &mut anc).is_err());
++        assert_eq!(reg.get_live(t[3]).unwrap().active_leases, 0);
++        assert_eq!(reg.get_live(t[2]).unwrap().active_leases, 0);
++    }
++
++    #[test]
++    fn g15_snapshot_miss_reopens_the_plan_for_the_locked_prepare() {
++        let (mut reg, t) = g15_registry();
++        let mut cache = CacheOwnershipTracker::default();
++        let mut plan = g15_plan(&t);
++        // A snapshot that lacks one leased token (not what pinning builds) must report a miss.
++        let mut partial = ResourceLeaseSet::default();
++        partial.assign_from(plan.explicit_leases());
++        let mut anc = Vec::new();
++        reg.pin_leases_in_place_with_scratch(&mut partial, &mut anc).unwrap();
++        let mut short = ResourceLeaseSet::default();
++        for (tok, acc) in partial.iter() {
++            if tok != t[4] {
++                short.insert_no_tx(tok, acc);
++            }
++        }
++        let snap = reg.snapshot_for_pinned_leases(&short);
++        let mut scratch = PrepareScratch::default();
++        let res = plan.prepare_inprocess_deferred_cache_with_scratch(&snap, 3, &mut scratch, PreparedVecs::default());
++        assert!(snap.snapshot_miss_count() > 0);
++        let leases_back = match res {
++            Ok(p) => Some(p.into_leases_and_vecs().0),
++            Err(_) => None,
++        };
++        plan.reopen_after_snapshot_miss(leases_back);
++        let prep = plan
++            .prepare_inprocess_in_place_with_scratch(&reg, &mut cache, 3, &mut scratch, PreparedVecs::default())
++            .unwrap();
++        assert_eq!(reg.snapshot_miss_count(), 0, "a live registry never counts misses");
++        assert!(prep.serialize_inprocess().unwrap().command_count >= 5);
++        let _ = reg.unpin_leases(&partial);
++    }
++
+     #[test]
+     fn rule2_bindless_descriptor_not_reused_before_fence_completion() {
+         let mut pool = BindlessDescriptorPool::new(1);
+diff --git a/rust/metal-plan/src/resource.rs b/rust/metal-plan/src/resource.rs
+index a6bec5dd76aa..1a13b8fc68dd 100644
+--- a/rust/metal-plan/src/resource.rs
++++ b/rust/metal-plan/src/resource.rs
+@@ -2,7 +2,7 @@
+ //! `useResource`/`useHeap` residency leases, completion-gated retirement, and bounded memory pools.
+ 
+ use std::collections::{BTreeSet, VecDeque};
+-use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+ 
+ use crate::FxHashMap;
+ 
+@@ -398,6 +398,12 @@ impl ResourceLeaseSet {
+     }
+ 
+     /// Drops every lease and any open transaction, keeping the undo log's capacity.
++    /// W6 G15: makes `self` a copy of `other`'s leases, keeping `self`'s allocation (pooled sets).
++    pub fn assign_from(&mut self, other: &ResourceLeaseSet) {
++        self.clear();
++        self.leases.extend(other.leases.iter().map(|(k, v)| (*k, *v)));
++    }
++
+     pub fn clear(&mut self) {
+         self.leases.clear();
+         self.tx_active = false;
+@@ -459,6 +465,11 @@ pub struct ResourceRegistry {
+     descriptors: BindlessDescriptorPool,
+     retired_total: u64,
+     owned_resident_bytes: u64,
++    /// W6 G15: true for a pinned-lease snapshot (`snapshot_for_pinned_leases`); every lookup of a
++    /// token the snapshot does not hold counts in `snapshot_misses`, and the caller then redoes the
++    /// prepare against the live registry. Always false (and the counter untouched) on a live registry.
++    snapshot: bool,
++    snapshot_misses: AtomicU32,
+ }
+ 
+ impl ResourceRegistry {
+@@ -475,9 +486,55 @@ impl ResourceRegistry {
+             descriptors: BindlessDescriptorPool::new(desc_cap),
+             retired_total: 0,
+             owned_resident_bytes: 0,
++            snapshot: false,
++            snapshot_misses: AtomicU32::new(0),
+         }
+     }
+ 
++    #[inline]
++    fn note_lookup_miss(&self) {
++        if self.snapshot {
++            self.snapshot_misses.fetch_add(1, Ordering::Relaxed);
++        }
++    }
++
++    /// W6 G15 (UniXNU/NativeMetal PR #74 093bd685 `ResolvedBatchMeta` / `RegistryView::Snap`, method):
++    /// a read-only copy of the registry entries of `pinned` (already expanded to every ancestor and
++    /// pinned by `pin_leases_in_place_with_scratch`), with this registry's id, alias-domain epoch and
++    /// address-space generation, so `CommandPlan::prepare_*` can run against it without the device
++    /// lock. Pinned entries cannot be removed while the copy is in use and their ancestry, alias
++    /// domains and descriptors are the ones the live registry had when they were pinned, so every
++    /// lookup the copy answers equals the live answer at pin time. A lookup it cannot answer is
++    /// counted (`snapshot_misses`); the caller then discards the result and prepares again under
++    /// the lock against the live registry.
++    pub fn snapshot_for_pinned_leases(&self, pinned: &ResourceLeaseSet) -> ResourceRegistry {
++        let mut resources =
++            FxHashMap::with_capacity_and_hasher(pinned.len(), Default::default());
++        for (token, _) in pinned.iter() {
++            if let Some(res) = self.resources.get(&token.id) {
++                resources.insert(token.id, res.clone());
++            }
++        }
++        ResourceRegistry {
++            registry_id: self.registry_id,
++            domain_epoch: self.domain_epoch,
++            address_space_generation: self.address_space_generation,
++            limits: self.limits,
++            resources,
++            pending_retire_records: VecDeque::new(),
++            descriptors: BindlessDescriptorPool::new(0),
++            retired_total: 0,
++            owned_resident_bytes: 0,
++            snapshot: true,
++            snapshot_misses: AtomicU32::new(0),
++        }
++    }
++
++    /// W6 G15: lookups a snapshot could not answer (0 on a live registry).
++    pub fn snapshot_miss_count(&self) -> u32 {
++        self.snapshot_misses.load(Ordering::Relaxed)
++    }
++
+     #[inline]
+     pub const fn registry_id(&self) -> u64 {
+         self.registry_id
+@@ -771,10 +828,10 @@ impl ResourceRegistry {
+ 
+     #[inline]
+     pub fn get_live(&self, token: NmResourceToken) -> Result<&ManagedResource, ResourceError> {
+-        let res = self
+-            .resources
+-            .get(&token.id)
+-            .ok_or(ResourceError::InvalidToken)?;
++        let Some(res) = self.resources.get(&token.id) else {
++            self.note_lookup_miss();
++            return Err(ResourceError::InvalidToken);
++        };
+         if res.descriptor.token != token || res.state != ResourceLifecycleState::Live {
+             return Err(ResourceError::ResourceNotLive(token));
+         }
+@@ -789,13 +846,19 @@ impl ResourceRegistry {
+ 
+     #[inline]
+     pub fn get_any(&self, token: NmResourceToken) -> Option<&ManagedResource> {
+-        self.resources
+-            .get(&token.id)
+-            .filter(|r| r.descriptor.token == token)
++        let r = self.resources.get(&token.id);
++        if r.is_none() {
++            self.note_lookup_miss();
++        }
++        r.filter(|r| r.descriptor.token == token)
+     }
+ 
+     pub fn get_any_by_id(&self, token_id: u64) -> Option<&ManagedResource> {
+-        self.resources.get(&token_id)
++        let r = self.resources.get(&token_id);
++        if r.is_none() {
++            self.note_lookup_miss();
++        }
++        r
+     }
+ 
+     fn fence_domain_key(f: &NmFenceToken) -> u64 {
+@@ -978,6 +1041,76 @@ impl ResourceRegistry {
+         }
+     }
+ 
++    /// W6 G15 fused resolve + pin (UniXNU/NativeMetal PR #74 093bd685
++    /// `resolve_and_pin_leases_with_scratch`, method): validates `leases` and expands the ancestor
++    /// chain in place exactly like `prepare_leases_in_place_with_scratch`, then takes one
++    /// `active_leases` pin on every entry. All or nothing: nothing is pinned when validation
++    /// fails. While pinned, `request_destroy` of any entry only marks it `PendingDestroy`, so its
++    /// backing BO stays mapped until `unpin_leases` or the fence recorded by
++    /// `record_pinned_leases_fence` retires it.
++    pub fn pin_leases_in_place_with_scratch(
++        &mut self,
++        leases: &mut ResourceLeaseSet,
++        ancestors: &mut Vec<(NmResourceToken, u32)>,
++    ) -> Result<(), ResourceError> {
++        self.prepare_leases_in_place_with_scratch(leases, ancestors)?;
++        for (token, _) in leases.iter() {
++            if let Some(entry) = self.resources.get_mut(&token.id) {
++                entry.active_leases = entry.active_leases.saturating_add(1);
++            }
++        }
++        Ok(())
++    }
++
++    /// W6 G15: drops the pins `pin_leases_in_place_with_scratch` took (a batch that fails before
++    /// its kernel submit). Returns the tokens whose deferred destroy completes here (pending
++    /// destroy, no pins left, no unreached fence); the caller frees their backing BOs.
++    pub fn unpin_leases(&mut self, leases: &ResourceLeaseSet) -> Vec<NmResourceToken> {
++        let mut freed = Vec::new();
++        for (token, _) in leases.iter() {
++            let mut should_remove = false;
++            if let Some(entry) = self.resources.get_mut(&token.id) {
++                if entry.descriptor.token == token {
++                    entry.active_leases = entry.active_leases.saturating_sub(1);
++                    if entry.state == ResourceLifecycleState::PendingDestroy
++                        && entry.active_leases == 0
++                        && entry.last_use_fences.is_empty()
++                    {
++                        entry.state = ResourceLifecycleState::Destroyed;
++                        should_remove = true;
++                    }
++                }
++            }
++            if should_remove {
++                if let Some(removed) = self.resources.remove(&token.id) {
++                    self.domain_epoch = self.domain_epoch.wrapping_add(1);
++                    if Self::charges_owned_quota(&removed.descriptor, removed.parent_token, removed.heap_range) {
++                        self.owned_resident_bytes = self
++                            .owned_resident_bytes
++                            .saturating_sub(removed.descriptor.gpu_addr.size_bytes);
++                    }
++                }
++                self.retired_total += 1;
++                freed.push(token);
++            }
++        }
++        freed
++    }
++
++    /// W6 G15: binds pinned leases to their submit fence. The pin taken by
++    /// `pin_leases_in_place_with_scratch` becomes the in-flight lease that
++    /// `release_leases_on_completion` drops (no second increment, unlike `commit_prepared_leases`).
++    pub fn record_pinned_leases_fence(&mut self, pinned: &ResourceLeaseSet, submit_fence: NmFenceToken) {
++        let dkey = Self::fence_domain_key(&submit_fence);
++        for (token, _) in pinned.iter() {
++            if let Some(entry) = self.resources.get_mut(&token.id) {
++                if entry.descriptor.token == token {
++                    entry.last_use_fences.record(dkey, submit_fence);
++                }
++            }
++        }
++    }
++
+     pub fn acquire_leases(
+         &mut self,
+         requested: &ResourceLeaseSet,
+-- 
+2.43.0
+

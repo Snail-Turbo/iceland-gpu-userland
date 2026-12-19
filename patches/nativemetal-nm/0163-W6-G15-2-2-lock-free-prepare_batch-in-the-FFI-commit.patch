@@ -1,0 +1,910 @@
+From ca2f45fac12be4c89d9ff8dcfd73ab1b612d7b0a Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 03:13:02 +0200
+Subject: [PATCH 163/163] W6 G15 2/2: lock-free prepare_batch in the FFI commit
+ (nm-lockfree-prep, default 0)
+
+batch_commit_impl gets a second Phase 1, used only while the switch is on:
+
+- Phase 1a (device lock): drain, empty-batch elision (unchanged), then
+  pin a copy of the batch's leases: one pass validates every token,
+  expands the parent chain (views, heap sub-resources) and takes an
+  active_leases pin on each entry. Then it copies the pinned registry
+  entries into a snapshot registry, and the lock is released.
+- Phase 1b (no lock): the full prepare (hazards, barriers, pass routing,
+  GMEM fusion, wire tables) against the snapshot.
+- Phase 1c (device lock): the cache-ownership step (finish_cache_prep,
+  same code and order as the locked prepare), then the existing LRZ /
+  VSC / border / profiler allocations, unchanged. If the snapshot could
+  not answer a lookup, the plan is reopened and prepared again here
+  against the live registry, exactly as today (counted as a fallback).
+- Phase 2: unchanged.
+- Phase 3 (device lock): if the pinned set covers the prepared batch's
+  leases, the in-flight slot is checked and the batch submits with the
+  pinned set. Liveness needs no re-check: no pinned entry can have been
+  freed. The pins become the in-flight leases at the fence bind
+  (commit_prepared_pinned, no second increment). If the set does not
+  cover them, the pins are dropped and today's path runs: full
+  re-validation of the batch's own leases.
+- Any exit between pin and fence bind (prepare error, LRZ/VSC
+  allocation error, failed kernel submit, poisoned lock) drops the pins
+  through LeasePin. It is declared before every device-lock guard, so
+  it always runs after the guard is released. Deferred destroys that
+  complete there have their BOs freed (finish_retired_tokens). After a
+  device reset (address-space generation moved), the registry has
+  already dropped every lease, so nothing is unpinned and the batch
+  fails with NM_V2_ERR_PLAN.
+
+The gap this closes (found while porting, and the base for G14):
+today no lease is held between the Phase 1 prepare and the Phase 3
+fence bind. A destroy in Phase 2 frees the BO at once. Phase 3
+re-validation then fails the batch cleanly (NM_V2_ERR_PLAN), so the
+locked submit is safe. But anything that moves the submit off the
+device lock (G14) would submit a freed BO. With the pins, a destroy
+from Phase 1a until the fence bind only marks the entry PendingDestroy.
+The BO stays allocated until the fence retires (or until the pins are
+dropped on a failure path).
+
+Switch: NATIVE_METAL_LOCKFREE_PREP=1, read once per process and copied
+into each device at creation. Boot word nm-lockfree-prep=1 (bridged at
+dylib load). Code default 0 (O4: high risk until the tablet passes a
+1 h soak with the word on). With the word off, no new code runs on the
+commit path (one relaxed atomic load).
+
+Logging (WindowServer, 10 s stats block, next to nmv2-w5):
+  nmv2-w6 lockfree_prep=%u unlocked_submit=%u binvs_strip=%u concurrent_bin=%u
+  nmv2-w6-prep on=%u lockfree=%llu fallback=%llu unpinned=%llu uncovered=%llu
+from the new nm_v2_device_get_w6_stats (lock-free read).
+unlocked_submit, binvs_strip and concurrent_bin stay 0 until their
+patches land.
+
+Source/Credit: UniXNU/NativeMetal PR #74 093bd685
+(prepare_batch_impl Phase 1a/1b/1c split, pin_and_snapshot_with_scratch,
+unpin_prepared_leases on every error path, commit_prepared for pinned
+leases), BSD-2-Clause-Patent, method only.
+
+Adaptation (A840 / our tree):
+- Upstream keeps the pinned leases in the plan's own set. Ours pins a
+  separate copy, so the wire batch's resource table (and the PM4 stream
+  built from it) is byte-identical with the word on or off. The host
+  test compares the frozen wire batch with the word on and off.
+- Chip routing of patches 0004/0007/0010 untouched. Phase 1c (LRZ
+  scratch, VSC, border table, profiler BO) and Phase 2 (A740 / A830 /
+  A8XX PM4 instance by chip id) are the same code for both paths.
+- LRZ: 0105/0106 semantics unchanged. LrzCommitPin still holds our 4
+  LRZ slots from Phase 1c to the fence bind and unpins them on every
+  error path. LeasePin is independent of it (separate guard, same
+  drop-after-unlock rule). VSC: our VSC BO has no commit pin (it is
+  freed only on an address-space generation change, which also fails
+  the pinned batch), so nothing is unpinned for it.
+- Upstream's AtomicBloom128K, view-root / gpu-dirty mirrors and
+  Phase 1/3 elision refinements are not ported: the mirrors serve FFI
+  queries we do not have. Our empty-batch elision runs before any pin
+  (a batch with no leases pins nothing). The pinned set comes from
+  our lease_set_pool (R15-3). The snapshot is one small allocation per
+  batch (the pinned entries only), not pooled. Upstream's zero-alloc
+  pooling is not ported in this patch.
+- Lock order kept: inner, then the leaf locks (batch_pools,
+  pending_destroys). LeasePin takes only inner, never while holding it.
+
+Tests (host-mock):
+- test_g15_lockfree_prep_same_wire_batch_and_counters: same wire batch
+  with the word off and on (view of a buffer, so the ancestor pin runs);
+  counters; a destroy while pinned is deferred, and the BO is freed at
+  retirement.
+- test_g15_threaded_stress_lockfree_prep_{on,off}: 4 committer threads
+  record fill/copy/fill batches over a shared pool of buffers and buffer
+  views, while 2 threads destroy pool entries (parents included) and
+  allocate new ones. Commits may fail cleanly (ERR_PLAN / INVALID_ARG),
+  never otherwise. Host builds count every submit whose lease is
+  unregistered or whose root BO is freed, and the test requires 0. At
+  the end no pin, lease or resource is left. NM_G15_STRESS_SECS turns it
+  into a timed run, NM_G15_STRESS_ITERS shortens it for Miri.
+  Mutation check: with pins disabled, the test fails on every run
+  (69-101 dead-lease submits).
+---
+ .../NativeAdrenoMetalV2.mm                    |  24 +
+ objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h   |   4 +
+ rust/metal-plan/src/batch_builder.rs          |   6 +
+ rust/metal-plan/src/resource.rs               |   7 +
+ rust/native-metal-v2-ffi/src/lib.rs           | 585 +++++++++++++++++-
+ 5 files changed, 617 insertions(+), 9 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index d0aeaebb1405..5b6051b68811 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3573,6 +3573,13 @@ __attribute__((constructor)) static void nm_v2_generic_clear_bridge(void) {
+     if (getenv("NATIVE_METAL_GENERIC_CLEAR") == nullptr && nm_v2_boot_word_present("nm-generic-clear=1"))
+         setenv("NATIVE_METAL_GENERIC_CLEAR", "1", 0);
+ }
++// W6 G15 lock-free prepare_batch (UniXNU/NativeMetal PR #74 093bd685, BSD-2-Clause-Patent; read by
++// the Rust device at creation). High risk, default off until the tablet passes: on with the boot
++// word nm-lockfree-prep=1 -> NATIVE_METAL_LOCKFREE_PREP=1 at dylib load, or that env var for one process.
++__attribute__((constructor)) static void nm_v2_lockfree_prep_bridge(void) {
++    if (getenv("NATIVE_METAL_LOCKFREE_PREP") == nullptr && nm_v2_boot_word_present("nm-lockfree-prep=1"))
++        setenv("NATIVE_METAL_LOCKFREE_PREP", "1", 0);
++}
+ // FPSPROG-2 (12 Dec 2026): device spellings for the two emitter switches of this lane, same bridge
+ // shape as above (the gesture lines fit the short boot words, not the exec_env spellings):
+ // nm-compositor-vsc=0 -> NM_A840_COMPOSITOR_VSC=0 (compositor VSC exception off, DESKFPS#2;
+@@ -8559,6 +8566,23 @@ nmv2_ios_root_unlocked:
+                                        gcs.enabled, (unsigned long long)gcs.hw_clears,
+                                        (unsigned long long)gcs.fallback_clears);
+                             }
++                            // W6 (patches 0162-): the state of each W6 word as this process sees it (log only).
++                            // lockfree_prep is the Rust device's own switch (G15, patches 0162-0163); the
++                            // other fields are 0 until their patches land.
++                            {
++                                uint64_t w6[5] = {0, 0, 0, 0, 0};
++                                const int32_t w6n = nm_v2_device_get_w6_stats(self->_dev, w6, 5);
++                                os_log(nm_v2_os_log(), "nmv2-w6 lockfree_prep=%u unlocked_submit=%u binvs_strip=%u concurrent_bin=%u",
++                                       (w6n >= 1 && w6[0]) ? 1u : 0u, 0u, 0u, 0u);
++                                // W6 G15 path counter (lifetime): batches prepared without the device lock,
++                                // of those redone under it (snapshot miss), and pins dropped without a submit
++                                // (of those, not covering the prepared leases).
++                                if (w6n >= 5) {
++                                    os_log(nm_v2_os_log(), "nmv2-w6-prep on=%u lockfree=%llu fallback=%llu unpinned=%llu uncovered=%llu",
++                                           w6[0] ? 1u : 0u, (unsigned long long)w6[1], (unsigned long long)w6[2],
++                                           (unsigned long long)w6[3], (unsigned long long)w6[4]);
++                                }
++                            }
+                         }
+                     }
+                 }
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index b226b0e401c2..5512f53f939a 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -140,6 +140,10 @@ uint64_t nm_v2_cpu_ns_to_gpu_ticks(uint64_t cpu_ns);
+ int32_t nm_v2_device_border_table(NmV2Device *dev, NmV2ResourceInfo *out_res);
+ int32_t nm_v2_device_memory_stats(NmV2Device *dev, NmV2MemoryStats *out_stats);
+ int32_t nm_v2_device_get_telemetry(NmV2Device *dev, NmV2TelemetrySnapshot *out_snap);
++/* W6 path counters (lock-free read). Writes up to cap values, returns the count or < 0:
++ * [0] nm-lockfree-prep on, [1] lock-free prepares, [2] snapshot-miss fallbacks,
++ * [3] pins dropped without a submit, [4] of those, not covering the prepared leases. */
++int32_t nm_v2_device_get_w6_stats(NmV2Device *dev, uint64_t *out, uint32_t cap);
+ int32_t nm_v2_device_reset_telemetry(NmV2Device *dev);
+ int32_t nm_v2_device_wait_idle(NmV2Device *dev, uint64_t timeout_ns);
+ int32_t nm_v2_device_set_priority(NmV2Device *dev, uint32_t foreground, uint32_t background);
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 623c02661b85..8f961b356c82 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -9318,6 +9318,12 @@ impl PreparedSubmit {
+     pub fn leases(&self) -> &ResourceLeaseSet {
+         &self.leases
+     }
++
++    /// W6 G15: the checked in-flight slot with the batch's pinned leases (the pinned set stays
++    /// with its owner until the fence binds it, so a failed submit can still drop the pins).
++    pub fn with_leases(self, leases: ResourceLeaseSet) -> PreparedSubmit {
++        PreparedSubmit { batch_id: self.batch_id, leases }
++    }
+ }
+ 
+ impl BatchLifecycleManager {
+diff --git a/rust/metal-plan/src/resource.rs b/rust/metal-plan/src/resource.rs
+index 1a13b8fc68dd..50d3d0f85759 100644
+--- a/rust/metal-plan/src/resource.rs
++++ b/rust/metal-plan/src/resource.rs
+@@ -404,6 +404,13 @@ impl ResourceLeaseSet {
+         self.leases.extend(other.leases.iter().map(|(k, v)| (*k, *v)));
+     }
+ 
++    /// W6 G15: every lease of `other` (token and access) is also in `self`.
++    pub fn covers(&self, other: &ResourceLeaseSet) -> bool {
++        other.leases.iter().all(|(k, (_, acc))| {
++            matches!(self.leases.get(k), Some((_, mine)) if mine & acc == *acc)
++        })
++    }
++
+     pub fn clear(&mut self) {
+         self.leases.clear();
+         self.tx_active = false;
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 064fbdb563a2..b7bbbca98ff4 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -856,6 +856,25 @@ impl NmV2Device {
+             }
+         }
+     }
++
++    /// W6 G15: a pooled lease set for the pinned copy of a batch's leases.
++    fn checkout_lease_set(&self) -> metal_plan::ResourceLeaseSet {
++        match self.batch_pools.lock() {
++            Ok(mut bp) => bp.lease_set_pool.pop().unwrap_or_default(),
++            Err(_) => metal_plan::ResourceLeaseSet::default(),
++        }
++    }
++
++    fn checkin_lease_set(&self, mut leases: metal_plan::ResourceLeaseSet) {
++        if leases.capacity() <= 2048 {
++            leases.clear();
++            if let Ok(mut bp) = self.batch_pools.lock() {
++                if bp.lease_set_pool.len() < MAX_POOLED_PLANS {
++                    bp.lease_set_pool.push(leases);
++                }
++            }
++        }
++    }
+ }
+ 
+ impl DeviceInner {
+@@ -1153,9 +1172,38 @@ pub struct NmV2Device {
+     /// Cross-pass persistent Hardware LRZ slot tracker (acquired ONLY unlocked in Phase 2).
+     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+     lrz_tracker: Mutex<NmPm4LrzTracker>,
++    /// W6 path counters (lifetime), read by `nm_v2_device_get_w6_stats`.
++    w6_stats: W6Stats,
+     inner: Mutex<DeviceInner>,
+ }
+ 
++/// W6 G15 switch `NATIVE_METAL_LOCKFREE_PREP` ("1" on; the ObjC boot word nm-lockfree-prep=1
++/// sets it at dylib load). Default off (O4 high risk until the tablet passes). Read once per
++/// process; each device copies it at creation into `W6Stats::lockfree_prep_on` (host tests set
++/// that per device).
++fn lockfree_prep_env() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("NATIVE_METAL_LOCKFREE_PREP").as_deref() == Ok("1"))
++}
++
++/// W6 path counters, kept outside `inner` so the unlocked phases can count.
++#[derive(Default)]
++struct W6Stats {
++    /// G15 switch of this device (`lockfree_prep_env` at creation).
++    lockfree_prep_on: AtomicBool,
++    /// G15: batches prepared against a pinned-lease snapshot without `inner`.
++    lockfree_prep: AtomicU64,
++    /// G15: of those, prepares redone under `inner` (the snapshot missed a lookup).
++    lockfree_fallback: AtomicU64,
++    /// G15: batches whose pins were dropped without a submit (failure, or not covering).
++    lockfree_unpinned: AtomicU64,
++    /// G15: of those, batches whose prepared leases were not all pinned (today's path then).
++    lockfree_uncovered: AtomicU64,
++    /// Host builds only: leases found dead (unregistered or BO freed) right before a submit.
++    #[cfg(any(test, feature = "host-mock"))]
++    host_dead_lease_submits: AtomicU64,
++}
++
+ impl NmV2Device {
+     fn drain_pending_destroys(&self, g: &mut DeviceInner) {
+         if !self.pending_destroys_nonempty.load(Ordering::Acquire) {
+@@ -1314,6 +1362,10 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+         batch_pools: Arc::clone(&batch_pools),
+         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+         lrz_tracker: Mutex::new(NmPm4LrzTracker::default()),
++        w6_stats: W6Stats {
++            lockfree_prep_on: AtomicBool::new(lockfree_prep_env()),
++            ..W6Stats::default()
++        },
+         inner: Mutex::new(DeviceInner {
+             backend,
+             registry,
+@@ -1628,6 +1680,33 @@ pub extern "C" fn nm_v2_device_memory_stats(
+     })
+ }
+ 
++/// W6 path counters: writes up to `cap` u64s to `out` and returns how many were written, or a
++/// negative error. Order: [0] G15 switch (0/1), [1] lock-free prepares, [2] snapshot-miss
++/// fallbacks, [3] pins dropped without a submit, [4] of those, not covering the prepared leases.
++/// Lock-free: never takes the device lock.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_device_get_w6_stats(dev: *mut NmV2Device, out: *mut u64, cap: u32) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() || out.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let d = unsafe { &*dev };
++        let s = &d.w6_stats;
++        let vals = [
++            u64::from(s.lockfree_prep_on.load(Ordering::Relaxed)),
++            s.lockfree_prep.load(Ordering::Relaxed),
++            s.lockfree_fallback.load(Ordering::Relaxed),
++            s.lockfree_unpinned.load(Ordering::Relaxed),
++            s.lockfree_uncovered.load(Ordering::Relaxed),
++        ];
++        let n = vals.len().min(cap as usize);
++        for (i, v) in vals.iter().take(n).enumerate() {
++            unsafe { *out.add(i) = *v };
++        }
++        n as i32
++    })
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_device_get_telemetry(
+     dev: *mut NmV2Device,
+@@ -8841,6 +8920,41 @@ fn empty_batch_elide_disabled() -> bool {
+     }
+ }
+ 
++/// W6 G15: the lease pins of one lock-free prepare (`ResourceRegistry::pin_leases_in_place_with_scratch`).
++/// Phase 3 takes `leases` and binds them to the submit fence; any other exit drops the pins
++/// (and frees the BOs whose deferred destroy completes there) under `inner`. After a device
++/// reset (`as_gen` changed) the registry has already dropped every lease, so nothing is unpinned.
++struct LeasePin<'a> {
++    inner: &'a Mutex<DeviceInner>,
++    stats: &'a W6Stats,
++    leases: Option<metal_plan::ResourceLeaseSet>,
++    as_gen: u64,
++}
++
++impl LeasePin<'_> {
++    fn release_locked(&mut self, g: &mut DeviceInner) {
++        if let Some(l) = self.leases.take() {
++            self.stats.lockfree_unpinned.fetch_add(1, Ordering::Relaxed);
++            if g.registry.address_space_generation() == self.as_gen {
++                let freed = g.registry.unpin_leases(&l);
++                if !freed.is_empty() {
++                    g.finish_retired_tokens(freed);
++                }
++            }
++        }
++    }
++}
++
++impl Drop for LeasePin<'_> {
++    fn drop(&mut self) {
++        if self.leases.is_some() {
++            if let Ok(mut g) = self.inner.lock() {
++                self.release_locked(&mut g);
++            }
++        }
++    }
++}
++
+ fn batch_commit_impl(
+     dev: *mut NmV2Device,
+     batch: *mut NmV2CommandBatch,
+@@ -8894,6 +9008,18 @@ fn batch_commit_impl(
+         let prepared_vecs = d.checkout_prepared_vecs();
+         let wire_buf_pre = d.checkout_wire_buf();
+ 
++        // W6 G15: the pins of a lock-free prepare live here from Phase 1a until Phase 3 binds them
++        // to the submit fence. Declared before every `d.inner` guard of this function, so on any
++        // early return the guard is released first and `LeasePin::drop` can take the lock to
++        // drop the pins.
++        let lockfree_prep = d.w6_stats.lockfree_prep_on.load(Ordering::Relaxed);
++        let mut lease_pin = LeasePin {
++            inner: &d.inner,
++            stats: &d.w6_stats,
++            leases: None,
++            as_gen: 0,
++        };
++
+         // Phase 1 (locked): drain queued CPU writes / deferred destroys, resolve registry/hazards/
+         // cache ownership (deferring wire `Vec<u8>` serialization copies to unlocked Phase 2!),
+         // drain freed-BO LRZ invalidations, and lazily allocate the LRZ & VSC BOs.
+@@ -8935,7 +9061,110 @@ fn batch_commit_impl(
+                 return NM_V2_OK;
+             }
+             let as_gen = g.backend.address_space_generation();
+-            let prepared_res = {
++            let prepared_res = if lockfree_prep {
++                // W6 G15 Phase 1a (locked, one pass over the leases): validate, expand the ancestor
++                // chain and pin every lease (fused resolve + pin), then copy the pinned registry
++                // entries. Phase 1b (unlocked): the full prepare against that copy. Phase 1c
++                // (locked): the cache-ownership step, or the whole prepare again if the copy
++                // could not answer a lookup.
++                let mut pinned = d.checkout_lease_set();
++                pinned.assign_from(taken_plan.explicit_leases());
++                let pin_res = {
++                    let DeviceInner {
++                        ref mut registry,
++                        ref mut lease_ancestors_scratch,
++                        ..
++                    } = *g;
++                    registry.pin_leases_in_place_with_scratch(&mut pinned, lease_ancestors_scratch)
++                };
++                match pin_res {
++                    Err(e) => {
++                        d.checkin_lease_set(pinned);
++                        d.checkin_prepared_vecs(prepared_vecs);
++                        Err(metal_plan::PlanError::from(e))
++                    }
++                    Ok(()) => {
++                        let snapshot = g.registry.snapshot_for_pinned_leases(&pinned);
++                        lease_pin.as_gen = g.registry.address_space_generation();
++                        lease_pin.leases = Some(pinned);
++                        let mut scratch = core::mem::take(&mut g.prepare_scratch);
++                        drop(g);
++
++                        scratch.managed_root_ids.clear();
++                        for entry in import_seeds {
++                            if entry.reserved == NM_V2_IMPORT_SEED_FLAG_MANAGED_NOCOPY && entry.token_id != 0 {
++                                scratch.managed_root_ids.insert(entry.token_id);
++                            }
++                        }
++                        let _ = metal_plan::take_last_reject_detail();
++                        let res = taken_plan.prepare_inprocess_deferred_cache_with_scratch(
++                            &snapshot,
++                            as_gen,
++                            &mut scratch,
++                            prepared_vecs,
++                        );
++                        let missed = snapshot.snapshot_miss_count() != 0;
++                        drop(snapshot);
++                        d.w6_stats.lockfree_prep.fetch_add(1, Ordering::Relaxed);
++
++                        g = match d.inner.lock() {
++                            Ok(x) => x,
++                            Err(_) => {
++                                d.checkin_plan(taken_plan);
++                                d.checkin_wire_buf(wire_buf_pre);
++                                return NM_V2_ERR_FAULT;
++                            }
++                        };
++                        let res = if g.registry.address_space_generation() != lease_pin.as_gen {
++                            // A device reset dropped every lease while this batch prepared.
++                            Err(metal_plan::PlanError::from(metal_plan::ResourceError::StaleGeneration {
++                                expected: g.registry.address_space_generation(),
++                                got: lease_pin.as_gen,
++                            }))
++                        } else if missed {
++                            d.w6_stats.lockfree_fallback.fetch_add(1, Ordering::Relaxed);
++                            let back = match res {
++                                Ok(p) => {
++                                    let (l, v) = p.into_leases_and_vecs();
++                                    d.checkin_prepared_vecs(v);
++                                    Some(l)
++                                }
++                                Err(_) => None,
++                            };
++                            taken_plan.reopen_after_snapshot_miss(back);
++                            let _ = metal_plan::take_last_reject_detail();
++                            let DeviceInner {
++                                ref registry,
++                                ref mut cache,
++                                ..
++                            } = *g;
++                            taken_plan.prepare_inprocess_in_place_with_scratch(
++                                registry,
++                                cache,
++                                as_gen,
++                                &mut scratch,
++                                metal_plan::PreparedVecs::default(),
++                            )
++                        } else {
++                            match res {
++                                Ok(mut p) => {
++                                    let DeviceInner {
++                                        ref registry,
++                                        ref mut cache,
++                                        ..
++                                    } = *g;
++                                    p.finish_cache_prep(registry, cache, &scratch.managed_root_ids)
++                                        .map(|()| p)
++                                }
++                                Err(e) => Err(e),
++                            }
++                        };
++                        scratch.managed_root_ids.clear();
++                        g.prepare_scratch = scratch;
++                        res
++                    }
++                }
++            } else {
+                 let DeviceInner {
+                     ref registry,
+                     ref mut cache,
+@@ -9670,7 +9899,30 @@ fn batch_commit_impl(
+ 
+         // P0 Fix / R15-3 / R16-4: Pre-validate inflight slot capacity and resource/ancestor lease
+         // liveness IN PLACE on `frozen.leases` reusing `lease_ancestors_scratch` (zero heap allocs!).
+-        let prepared_submit = {
++        // W6 G15: leases pinned in Phase 1a were validated and expanded there and cannot have been
++        // freed since; only the in-flight slot is checked (the pin itself is the lease).
++        // The pins stay in `lease_pin` until the fence binds them, so every early return below
++        // (failed submit included) drops them through `LeasePin::drop` after `g` is released.
++        if lease_pin.leases.is_some() {
++            if g.registry.address_space_generation() != lease_pin.as_gen {
++                g.last_error = "lock-free prepare: device reset during the batch".into();
++                return NM_V2_ERR_PLAN;
++            }
++            // The pinned set must hold every lease the prepared batch carries. A prepare that
++            // added one outside it (or the snapshot-miss fallback) drops the pins here and takes
++            // today's path: full liveness re-validation of the batch's own leases below.
++            let covered = lease_pin.leases.as_ref().is_some_and(|p| p.covers(&frozen.leases));
++            if !covered {
++                d.w6_stats.lockfree_uncovered.fetch_add(1, Ordering::Relaxed);
++                lease_pin.release_locked(&mut g);
++            }
++        }
++        let prepared_submit = if lease_pin.leases.is_some() {
++            d.checkin_lease_set(core::mem::take(&mut frozen.leases));
++            g.lifecycle
++                .prepare_submit_pinned(frozen.batch_id, metal_plan::ResourceLeaseSet::default())
++                .map_err(|(e, _)| e)
++        } else {
+             let DeviceInner {
+                 ref lifecycle,
+                 ref registry,
+@@ -9695,6 +9947,21 @@ fn batch_commit_impl(
+                 return NM_V2_ERR_PLAN;
+             }
+         };
++        // The batch's (expanded) leases: the pinned set on the lock-free path. `g` is held from
++        // here to the fence bind, so nothing can retire or destroy them in between.
++        let submit_leases: &metal_plan::ResourceLeaseSet = match lease_pin.leases.as_ref() {
++            Some(l) => l,
++            None => prepared_submit.leases(),
++        };
++        // Host builds: every lease of a batch about to be submitted must still be registered and
++        // its root BO still allocated (a use-after-free otherwise). Counted for the stress tests.
++        #[cfg(any(test, feature = "host-mock"))]
++        for (tok, _) in submit_leases.iter() {
++            let root = g.root_bo_token(tok);
++            if g.registry.get_any(tok).is_none() || g.backend.bo_descriptor(root).is_none() {
++                d.w6_stats.host_dead_lease_submits.fetch_add(1, Ordering::Relaxed);
++            }
++        }
+ 
+         // Helper: build non-zero `P0-B1` `cpu_tag` strictly from commit-time `IOSurfaceGetSeed()`
+         // combined with per-root-BO in-process CPU write generation. Any non-IOSurface import
+@@ -9724,8 +9991,8 @@ fn batch_commit_impl(
+         // `SubmitManifest` (`OPT-A1` + `P0-B1`) / A750 scoped-import maintenance.
+         let mut scoped_imports = core::mem::take(&mut g.scoped_imports_scratch);
+         scoped_imports.clear();
+-        if prepared_submit.leases().len() <= 16 {
+-            for (tok, access) in prepared_submit.leases().iter() {
++        if submit_leases.len() <= 16 {
++            for (tok, access) in submit_leases.iter() {
+                 let root_tok = g.root_bo_token(tok);
+                 let is_write = (access & metal_plan::ACCESS_WRITE) != 0;
+                 if let Some(existing) = scoped_imports.iter_mut().find(|e| e.token.id == root_tok.id)
+@@ -9743,7 +10010,7 @@ fn batch_commit_impl(
+         } else {
+             let mut idx_by_id = core::mem::take(&mut g.scoped_idx_scratch);
+             idx_by_id.clear();
+-            for (tok, access) in prepared_submit.leases().iter() {
++            for (tok, access) in submit_leases.iter() {
+                 let root_tok = g.root_bo_token(tok);
+                 let is_write = (access & metal_plan::ACCESS_WRITE) != 0;
+                 if let Some(&idx) = idx_by_id.get(&root_tok.id) {
+@@ -9876,14 +10143,14 @@ fn batch_commit_impl(
+                             let txt_path = format!("{}/batch_{:04}.txt", dir, next_id);
+                             let mut info = format!(
+                                 "batch_id={} cmds={} leases={} words={} segs={} scoped_imports={} has_compute={} has_render={} gmem={} sysmem={}\n",
+-                                next_id, frozen.command_count, prepared_submit.leases().len(), all_words.len(), slices.len(),
++                                next_id, frozen.command_count, submit_leases.len(), all_words.len(), slices.len(),
+                                 scoped_imports.len(), has_compute, has_render,
+                                 frozen.telemetry.gmem_pass_count, frozen.telemetry.sysmem_pass_count
+                             );
+                             for (si, seg) in segs.iter().enumerate() {
+                                 info.push_str(&format!("seg[{}]: start={} count={} flags=0x{:x}\n", si, seg.word_offset, seg.word_count, seg.flags));
+                             }
+-                            for (tok, acc) in prepared_submit.leases().iter() {
++                            for (tok, acc) in submit_leases.iter() {
+                                 if let Ok(meta) = g.registry.get_live(tok) {
+                                     let res = meta.descriptor;
+                                     info.push_str(&format!(
+@@ -9997,7 +10264,7 @@ fn batch_commit_impl(
+         // R15-1: Mark GPU-written Managed NoCopy views & roots `GpuDirty` strictly AFTER
+         // kernel submit succeeds (so aborted Phase 2 or failed submit never leaves stale `GpuDirty`).
+         if !g.managed_roots_phase3.is_empty() {
+-            for (tok, access) in prepared_submit.leases().iter() {
++            for (tok, access) in submit_leases.iter() {
+                 if (access & metal_plan::ACCESS_WRITE) != 0 {
+                     let root_tok = g.root_bo_token(tok);
+                     if g.managed_roots_phase3.contains(&root_tok.id) {
+@@ -10017,7 +10284,12 @@ fn batch_commit_impl(
+                 ref mut lifecycle,
+                 ..
+             } = *g;
+-            lifecycle.commit_prepared(registry, prepared_submit, fence);
++            if let Some(pinned) = lease_pin.leases.take() {
++                // W6 G15: the pins become this batch's in-flight leases (no second increment).
++                lifecycle.commit_prepared_pinned(registry, prepared_submit.with_leases(pinned), fence);
++            } else {
++                lifecycle.commit_prepared(registry, prepared_submit, fence);
++            }
+         }
+         g.submitted_fences.insert(fence.value, fence);
+         // STUT-N1: stamp this submit for its class bucket (submit ns on the
+@@ -18680,6 +18952,301 @@ mod tests {
+         nm_v2_device_destroy(dev);
+     }
+ 
++    // W6 G15 host tests (nm-lockfree-prep).
++
++    fn g15_w6_stats(dev: *mut NmV2Device) -> [u64; 5] {
++        let mut s = [0u64; 5];
++        assert_eq!(nm_v2_device_get_w6_stats(dev, s.as_mut_ptr(), 5), 5);
++        s
++    }
++
++    /// The token fields of an `NmV2ResourceInfo` (that one holds a CPU pointer, not `Send`).
++    #[derive(Clone, Copy)]
++    struct G15Tok {
++        token_id: u64,
++        token_generation: u32,
++        token_kind: u16,
++        token_flags: u16,
++    }
++
++    impl G15Tok {
++        fn of(r: &NmV2ResourceInfo) -> Self {
++            Self {
++                token_id: r.token_id,
++                token_generation: r.token_generation,
++                token_kind: r.token_kind,
++                token_flags: r.token_flags,
++            }
++        }
++    }
++
++    fn g15_set(dev: *mut NmV2Device, on: bool) {
++        unsafe { &*dev }.w6_stats.lockfree_prep_on.store(on, Ordering::Relaxed);
++    }
++
++    fn g15_alloc(dev: *mut NmV2Device) -> NmV2ResourceInfo {
++        let mut r = NmV2ResourceInfo::default();
++        assert_eq!(
++            nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 8192, 4096, 0, 8192, 1, 8192, 0, &mut r),
++            NM_V2_OK
++        );
++        r
++    }
++
++    fn g15_view(dev: *mut NmV2Device, p: &NmV2ResourceInfo) -> Option<NmV2ResourceInfo> {
++        let mut v = NmV2ResourceInfo::default();
++        (nm_v2_resource_create_view(
++            dev,
++            p.token_id,
++            p.token_generation,
++            p.token_kind,
++            p.token_flags,
++            ResourceKind::Buffer as u16,
++            4096,
++            4096,
++            0,
++            4096,
++            1,
++            4096,
++            &mut v,
++        ) == NM_V2_OK)
++            .then_some(v)
++    }
++
++    fn g15_destroy(dev: *mut NmV2Device, r: &G15Tok) -> i32 {
++        nm_v2_resource_destroy(dev, r.token_id, r.token_generation, r.token_kind, r.token_flags)
++    }
++
++    /// Records fill(a) + copy(a -> b) + fill(b) and commits; returns the commit status.
++    fn g15_commit_pair(dev: *mut NmV2Device, a: &G15Tok, b: &G15Tok, out_fence: &mut u64) -> i32 {
++        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
++        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
++        let mut rc = nm_v2_batch_blit_fill_buffer(batch, a.token_id, a.token_generation, a.token_kind, a.token_flags, 0, 256, 0x5a5a_5a5a);
++        if rc == NM_V2_OK {
++            rc = nm_v2_batch_blit_copy_buffer(
++                batch, a.token_id, a.token_generation, a.token_kind, a.token_flags, 0, b.token_id, b.token_generation,
++                b.token_kind, b.token_flags, 0, 256,
++            );
++        }
++        if rc == NM_V2_OK {
++            rc = nm_v2_batch_blit_fill_buffer(batch, b.token_id, b.token_generation, b.token_kind, b.token_flags, 512, 256, 0x0f0f_0f0f);
++        }
++        if rc == NM_V2_OK {
++            rc = nm_v2_batch_commit(dev, batch, out_fence);
++        }
++        nm_v2_batch_destroy(batch);
++        rc
++    }
++
++    #[test]
++    fn test_g15_lockfree_prep_same_wire_batch_and_counters() {
++        let mut dev: *mut NmV2Device = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++        // Code default 0: the device starts with the switch off unless the env asked for it.
++        assert_eq!(g15_w6_stats(dev)[0], u64::from(lockfree_prep_env()));
++        let a = G15Tok::of(&g15_alloc(dev));
++        let b_info = g15_alloc(dev);
++        let b = G15Tok::of(&b_info);
++        let v = G15Tok::of(&g15_view(dev, &b_info).expect("buffer view"));
++        let mut bytes = [Vec::new(), Vec::new()];
++        for (i, on) in [false, true].into_iter().enumerate() {
++            g15_set(dev, on);
++            let mut fence = 0u64;
++            assert_eq!(g15_commit_pair(dev, &a, &v, &mut fence), NM_V2_OK);
++            assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000_000), NM_V2_OK);
++            let mut buf = vec![0u8; 1 << 20];
++            let (mut len, mut as_g) = (0usize, 0u64);
++            assert_eq!(
++                nm_v2_host_test_copy_last_frozen_batch(dev, buf.as_mut_ptr(), buf.len(), &mut len, &mut as_g),
++                NM_V2_OK
++            );
++            buf.truncate(len);
++            bytes[i] = buf;
++        }
++        // Batch ids differ per commit (one header field); everything else on the wire must match.
++        let h = core::mem::size_of::<native_metal_schema::NmCommandBatchHeader>();
++        assert_eq!(bytes[0].len(), bytes[1].len());
++        assert!(bytes[0].len() > h);
++        assert_eq!(bytes[0][h..], bytes[1][h..], "word on: same commands, resources, relocs");
++        let diff: Vec<usize> = (0..h).filter(|&i| bytes[0][i] != bytes[1][i]).collect();
++        assert!(diff.len() <= 8 && diff.last().unwrap_or(&0) - diff.first().unwrap_or(&0) < 8, "header differs only in the batch id: {diff:?}");
++        let s = g15_w6_stats(dev);
++        assert_eq!((s[0], s[1], s[2], s[3]), (1, 1, 0, 0), "one lock-free prepare, no fallback, no dropped pins");
++
++        // Destroy while pinned is deferred, not lost: the batch still submits and the BO is
++        // freed at retirement.
++        let c = G15Tok::of(&g15_alloc(dev));
++        let mut fence = 0u64;
++        assert_eq!(g15_commit_pair(dev, &c, &a, &mut fence), NM_V2_OK);
++        assert_eq!(g15_destroy(dev, &c), NM_V2_OK);
++        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000_000), NM_V2_OK);
++        for r in [&v, &a, &b] {
++            assert_eq!(g15_destroy(dev, r), NM_V2_OK);
++        }
++        assert_eq!(nm_v2_device_wait_idle(dev, 1_000_000_000), NM_V2_OK);
++        let mut stats = NmV2MemoryStats::default();
++        assert_eq!(nm_v2_device_memory_stats(dev, &mut stats), NM_V2_OK);
++        assert_eq!((stats.active_resources, stats.inflight_bytes), (0, 0));
++        nm_v2_device_destroy(dev);
++    }
++
++    /// Threaded stress: committers record batches over a shared pool of buffers and buffer
++    /// views while other threads destroy pool entries (views and their parents) and allocate
++    /// new ones. A commit may fail cleanly (NM_V2_ERR_PLAN / INVALID_ARG: a resource died
++    /// before the batch pinned it) but never NM_V2_ERR_BACKEND: the host mock rejects a submit
++    /// whose manifest names a freed BO, so a use-after-free shows up there. At the end every
++    /// pin is returned and nothing leaks. `NM_G15_STRESS_SECS` turns it into a timed run.
++    fn g15_stress(on: bool, secs: u64) {
++        use std::sync::atomic::AtomicBool;
++        use std::sync::{Arc, Mutex};
++        let mut dev: *mut NmV2Device = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++        g15_set(dev, on);
++        let dev_addr = dev as usize;
++        let pool: Arc<Mutex<Vec<G15Tok>>> = Arc::new(Mutex::new(Vec::new()));
++        for _ in 0..24 {
++            let p = g15_alloc(dev);
++            let v = g15_view(dev, &p);
++            let mut pl = pool.lock().unwrap();
++            pl.push(G15Tok::of(&p));
++            pl.extend(v.as_ref().map(G15Tok::of));
++        }
++        let stop = Arc::new(AtomicBool::new(false));
++        let ok = Arc::new(AtomicU64::new(0));
++        let clean_fail = Arc::new(AtomicU64::new(0));
++        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
++        // NM_G15_STRESS_ITERS: a short count for Miri runs.
++        let iters: u64 = if secs == 0 {
++            std::env::var("NM_G15_STRESS_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(400)
++        } else {
++            u64::MAX
++        };
++        let mut hs = Vec::new();
++        for t in 0..6u64 {
++            let (pool, stop, ok, clean_fail) = (pool.clone(), stop.clone(), ok.clone(), clean_fail.clone());
++            hs.push(std::thread::spawn(move || {
++                let dev = dev_addr as *mut NmV2Device;
++                let mut x = 0x9e37_79b9_7f4a_7c15u64 ^ (t + 1);
++                let mut rnd = move || {
++                    x ^= x << 13;
++                    x ^= x >> 7;
++                    x ^= x << 17;
++                    x
++                };
++                let mut i = 0u64;
++                while i < iters && !stop.load(Ordering::Relaxed) {
++                    i += 1;
++                    if secs != 0 && std::time::Instant::now() >= deadline {
++                        break;
++                    }
++                    if t < 4 {
++                        // Committer.
++                        let pick = {
++                            let pl = pool.lock().unwrap();
++                            if pl.len() < 2 {
++                                None
++                            } else {
++                                let n = pl.len() as u64;
++                                Some((pl[(rnd() % n) as usize], pl[(rnd() % n) as usize]))
++                            }
++                        };
++                        let Some((a, b)) = pick else { continue };
++                        let mut fence = 0u64;
++                        let rc = g15_commit_pair(dev, &a, &b, &mut fence);
++                        match rc {
++                            NM_V2_OK => {
++                                ok.fetch_add(1, Ordering::Relaxed);
++                                if rnd() % 4 == 0 {
++                                    assert_eq!(nm_v2_wait_fence(dev, fence, 2_000_000_000), NM_V2_OK);
++                                }
++                            }
++                            NM_V2_ERR_PLAN | NM_V2_ERR_INVALID_ARG => {
++                                clean_fail.fetch_add(1, Ordering::Relaxed);
++                            }
++                            other => {
++                                stop.store(true, Ordering::Relaxed);
++                                panic!("commit returned {other} (UAF or fault): on={on}");
++                            }
++                        }
++                    } else {
++                        // Destroyer + allocator.
++                        let victim = {
++                            let mut pl = pool.lock().unwrap();
++                            if pl.len() > 8 {
++                                let n = pl.len() as u64;
++                                Some(pl.swap_remove((rnd() % n) as usize))
++                            } else {
++                                None
++                            }
++                        };
++                        if let Some(r) = victim {
++                            let _ = g15_destroy(dev, &r);
++                        }
++                        if rnd() % 2 == 0 {
++                            let p = g15_alloc(dev);
++                            let v = g15_view(dev, &p);
++                            let mut pl = pool.lock().unwrap();
++                            pl.push(G15Tok::of(&p));
++                            pl.extend(v.as_ref().map(G15Tok::of));
++                        }
++                    }
++                }
++            }));
++        }
++        for h in hs {
++            h.join().expect("G15 stress thread must finish without a deadlock or panic");
++        }
++        let rest: Vec<G15Tok> = core::mem::take(&mut *pool.lock().unwrap());
++        // Views first, then their parents.
++        for r in rest.iter().rev() {
++            let _ = g15_destroy(dev, r);
++        }
++        assert_eq!(nm_v2_device_wait_idle(dev, 2_000_000_000), NM_V2_OK);
++        let mut stats = NmV2MemoryStats::default();
++        assert_eq!(nm_v2_device_memory_stats(dev, &mut stats), NM_V2_OK);
++        let s = g15_w6_stats(dev);
++        eprintln!(
++            "g15 stress on={on} secs={secs}: ok={} clean_fail={} lockfree={} fallback={} unpinned={} uncovered={} \
++             active={} inflight_bytes={} inflight_batches={}",
++            ok.load(Ordering::Relaxed),
++            clean_fail.load(Ordering::Relaxed),
++            s[1],
++            s[2],
++            s[3],
++            s[4],
++            stats.active_resources,
++            stats.inflight_bytes,
++            stats.inflight_batches
++        );
++        let dead = unsafe { &*dev }.w6_stats.host_dead_lease_submits.load(Ordering::Relaxed);
++        eprintln!("g15 stress on={on}: dead-lease submits={dead}");
++        assert_eq!(dead, 0, "a batch was submitted with a freed resource (use-after-free)");
++        assert!(ok.load(Ordering::Relaxed) > 0);
++        assert_eq!(stats.inflight_batches, 0);
++        assert_eq!(stats.inflight_bytes, 0, "every pin and lease returned");
++        assert_eq!(stats.active_resources, 0, "no leaked resource");
++        if on {
++            assert!(s[1] > 0);
++        } else {
++            assert_eq!(s[1], 0, "word off: the lock-free path never runs");
++        }
++        nm_v2_device_destroy(dev);
++    }
++
++    fn g15_stress_secs() -> u64 {
++        std::env::var("NM_G15_STRESS_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
++    }
++
++    #[test]
++    fn test_g15_threaded_stress_lockfree_prep_on() {
++        g15_stress(true, g15_stress_secs());
++    }
++
++    #[test]
++    fn test_g15_threaded_stress_lockfree_prep_off() {
++        g15_stress(false, g15_stress_secs());
++    }
++
+     // STUT-N1 host tests (log-only GPU time attribution).
+ 
+     fn gpu_class_input(f: GpuClassFeatures) -> GpuClassInput {
+-- 
+2.43.0
+

@@ -220,6 +220,19 @@ port plan has no row for it. G29: at the pinned Mesa commit concurrent binning i
 `tu_allow_concurrent_binning`, off by default for every chip, and no a8xx_gen2 property turns it on; it also
 depends on G15, which is not ported.
 
+## W6 patches 0162- (19 Dec 2026, from UniXNU/NativeMetal pull request 74)
+
+Basis `NOTICE` item 30: commit 093bd685 (#74). The files used (`rust/metal-plan/src/resource.rs`,
+`rust/metal-plan/src/batch_builder.rs`, `rust/native-metal-v2-ffi/src/lib.rs`) carry an SPDX
+`BSD-2-Clause-Patent` line at that commit, and the workspace `Cargo.toml` there declares
+`license = "BSD-2-Clause-Patent"`. They are used under BSD-2-Clause-Patent, methods only. Our base files keep
+their MIT terms. No GPL code is used.
+
+| Patch | Files | Basis |
+|---|---|---|
+| 0162 G15 1/2 | `rust/metal-plan/src/resource.rs`, `batch_builder.rs`, `lib.rs` (tests) | `resolve_and_pin_leases_with_scratch`, `pin_and_snapshot_with_scratch`, `RegistryView::Snap`, `pending_cache_prep`, `unpin_prepared_leases` of 093bd685 (method; ours is a snapshot `ResourceRegistry`, not a view enum) |
+| 0163 G15 2/2 | `rust/native-metal-v2-ffi/src/lib.rs`, `rust/metal-plan/src/{resource,batch_builder}.rs`, `objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h`, `.mm` | Phase 1a/1b/1c split of `prepare_batch_impl` and pinned commit of 093bd685 (method); default off |
+
 ## UniXNU/NativeMetal at f884d7ea60
 
 - No `LICENSE` file in the repository.
