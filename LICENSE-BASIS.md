@@ -253,6 +253,15 @@ All of it is methods only. Our base files keep their MIT terms. No GPL code is u
 | 0167 G28 2/3 | `cpp/air-to-nir/include/air_to_nir/{air_to_nir_cabi.h,air_to_nir.hpp}`, `cpp/air-to-nir/src/{air_to_nir_cabi,air_cache,air_to_nir,ir3_pipeline}.cpp` | `NM_AIR_FLAG_BINNING_PASS`, `want_binning`, `find_valid_output_regid` and the position driver_location of cd6ba94c (BSD-2-Clause-Patent, method); flag on bit 11; unused until 0168 |
 | 0168 G28 3/3 | `.mm`, `rust/native-metal-v2-ffi/src/lib.rs`, `cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp` | the stripped binning VS producer of cd6ba94c / 093bd685 (BSD-2-Clause-Patent, method), with this project's rule for when it may replace the full VS; default off |
 
+## WB patches 0169- (20 Dec 2026, from the AdrenoMetal fork family and onepluspad-2pro-macos)
+
+Basis `NOTICE` items 33 and 34. All of it is methods only, from sources whose files carry SPDX `MIT`; the code is
+written fresh. No GPL code is used.
+
+| Patch | Files | Basis |
+|---|---|---|
+| 0169 WB U7 | `.mm` (SPDX MIT) | the methods of AdrenoMetal f3f63b6 / 8f6a2eb / b51b7f8 (MIT): the encode thread adopts the POSIX policy and priority of the first command-buffer thread; queue priorities are counted per queue and the device gets the most urgent one; written fresh, default off (`nm-encode-sched=1`) |
+
 ## UniXNU/NativeMetal at f884d7ea60
 
 - No `LICENSE` file in the repository.

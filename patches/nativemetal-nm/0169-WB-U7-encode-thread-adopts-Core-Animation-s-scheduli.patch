@@ -1,0 +1,377 @@
+From 9efa18ca1ce75dee64f75a15a35aa2e4697538c4 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 03:25:51 +0200
+Subject: [PATCH] WB U7: encode thread adopts Core Animation's scheduling,
+ per-queue priority forwarding (nm-encode-sched, default 0)
+
+Methods of AdrenoMetal f3f63b6 (run the encoding thread at CoreAnimation's
+render thread priority), 8f6a2eb and b51b7f8 (queue priorities tracked
+and obsolete boosts released), all MIT. The code is written fresh for
+NativeAdrenoMetalV2.mm and the A840 render server.
+
+1. WindowServer's rt-submit executor is a user-interactive timeshare
+   thread, so its priority decays under its own load. With the word on,
+   the first thread of the process that makes a command buffer is the
+   reference: its pthread_getschedparam() policy and priority are
+   published once from that thread (up to 8 probes), and the executor
+   applies them with pthread_setschedparam() before its next block. A
+   timeshare reference, or one that holds a Mach time-constraint policy
+   (the executors' existing Mach adoption covers that), publishes
+   nothing, so the thread stays as it is.
+2. Each queue's request is counted, and the device gets the most urgent
+   request of every live queue (order 5, 4, 0, 1, 2, 3). A queue that
+   lowers its request or is destroyed releases its share, which the
+   last-setter-wins forward never did. A new queue is counted at creation.
+
+Default off: boot word nm-encode-sched=1 -> NATIVE_METAL_ENCODE_SCHED=1 at
+dylib load, or that env var for one process. Off, no code path changes.
+Logs: nmv2-wb-sched (reference / adopt, at most 16 a process), nmv2-wb-qprio
+(first 8 forwards, then every 256th), and the periodic nmv2-wb line
+(encode_sched, ref_policy, ref_prio, adopted, refused, qprio_forwards).
+
+Checked on the PC: the aggregator and the reference logic compile
+unchanged in a Linux host test (ASan/UBSan, -Werror); the .mm needs the
+macOS SDK, so its build is the runner's.
+---
+ .../NativeAdrenoMetalV2.mm                    | 216 ++++++++++++++++--
+ 1 file changed, 203 insertions(+), 13 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 738e9d7..5b32e1b 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -224,6 +224,61 @@ static bool applyToCurrentThread(const ThreadRtPolicy &p) noexcept {
+     return false;
+ }
+ 
++// WB U7 (AdrenoMetal f3f63b6, MIT; method only, written fresh): the submit executor of a render server does the
++// frame work of Core Animation's render thread, so it should run at that thread's POSIX scheduling policy and
++// priority. Created at user-interactive QoS it is a timeshare thread, and a timeshare thread's priority decays
++// under its own load. The first thread of the process that makes a command buffer is the reference; its
++// pthread_getschedparam() is published (policy, priority, a sequence number) from that thread alone, and the
++// executor applies it with pthread_setschedparam() before its next block once the sequence moved. A reference that
++// stays SCHED_OTHER, or that holds a Mach time-constraint policy (the executors' Mach adoption above covers it),
++// publishes nothing. Off unless nm-encode-sched=1 (NATIVE_METAL_ENCODE_SCHED=1, read once).
++struct EncodeSchedRef {
++    std::atomic<uint64_t> tid{0};      // thread id of the reference thread, 0 = not chosen yet
++    std::atomic<int32_t> policy{-1};   // SCHED_* of the reference, -1 = none published
++    std::atomic<int32_t> priority{0};
++    std::atomic<uint32_t> seq{0};      // bumped by every publish
++    std::atomic<uint32_t> probes{0};
++    std::atomic<bool> settled{false};
++    std::atomic<uint32_t> adopted{0};  // executor applications that succeeded
++    std::atomic<uint32_t> refused{0};  // executor applications that failed
++};
++static EncodeSchedRef gEncodeSchedRef;
++static bool encodeSchedOn() noexcept {
++    static const bool on = []() {
++        const char *e = getenv("NATIVE_METAL_ENCODE_SCHED");
++        return e && e[0] == '1';
++    }();
++    return on;
++}
++}  // namespace nm_v2_rt_sync
++static void nm_v2_encode_sched_log(const char *what, const char *who, int policy, int priority, int rc, int effective);
++namespace nm_v2_rt_sync {
++// Called on a thread that makes a command buffer (WindowServer only; the caller checks the process and the switch).
++static void encodeSchedNoteCommandBuffer() noexcept {
++    if (gEncodeSchedRef.settled.load(std::memory_order_relaxed)) return;
++    uint64_t me = 0;
++    (void)pthread_threadid_np(nullptr, &me);
++    uint64_t none = 0;
++    if (!gEncodeSchedRef.tid.compare_exchange_strong(none, me, std::memory_order_acq_rel) && none != me) return;
++    // This is the reference thread. Up to 8 probes: a thread may take its policy a little after its first buffer.
++    int policy = SCHED_OTHER;
++    sched_param param{};
++    if (pthread_getschedparam(pthread_self(), &policy, &param) == 0 && policy != SCHED_OTHER &&
++        currentThreadRtPolicy().kind != ThreadRtPolicy::kTimeConstraint) {
++        gEncodeSchedRef.policy.store(policy, std::memory_order_relaxed);
++        gEncodeSchedRef.priority.store(param.sched_priority, std::memory_order_relaxed);
++        gEncodeSchedRef.seq.fetch_add(1u, std::memory_order_release);
++        gEncodeSchedRef.settled.store(true, std::memory_order_relaxed);
++        nm_v2_encode_sched_log("reference", pthread_main_np() ? "main" : "other", policy, param.sched_priority, 0, 0);
++        return;
++    }
++    if (gEncodeSchedRef.probes.fetch_add(1u, std::memory_order_relaxed) + 1u >= 8u) {
++        gEncodeSchedRef.settled.store(true, std::memory_order_relaxed);
++        nm_v2_encode_sched_log("reference-kept-timeshare", pthread_main_np() ? "main" : "other", policy,
++                               param.sched_priority, 0, 0);
++    }
++}
++
+ // FIFO executor on its own pthread (started at QOS_CLASS_USER_INTERACTIVE). The first time a thread with a
+ // stronger real-time policy than the executor has enqueues work, the executor thread switches to that
+ // policy before it runs its next block, so blocks enqueued by WindowServer's compositor run at the
+@@ -301,7 +356,10 @@ private:
+         : name_(name ? name : "nmv2-realtime-executor"),
+           adoptRtPolicy_(adoptRtPolicy),
+           qos_(qos),
+-          fixedImportance_(fixedImportance) {}
++          fixedImportance_(fixedImportance) {
++        // WB U7: only the submit executor of a render server (adopting executor) follows the reference thread.
++        adoptSched_ = adoptRtPolicy && encodeSchedOn() && name_.find("rt-submit") != std::string::npos;
++    }
+ 
+     bool start() {
+         pthread_attr_t attr;
+@@ -364,6 +422,7 @@ private:
+                 attemptedKind = toApply.kind;
+                 if (applyToCurrentThread(toApply)) adoptedKind_.store(toApply.kind, std::memory_order_release);
+             }
++            if (adoptSched_) adoptSchedRef();
+             @autoreleasepool {
+                 task();
+                 task = nil;
+@@ -371,10 +430,31 @@ private:
+         }
+     }
+ 
++    // WB U7: apply the reference thread's POSIX policy and priority once its sequence number moved (this thread only).
++    void adoptSchedRef() {
++        const uint32_t seq = gEncodeSchedRef.seq.load(std::memory_order_acquire);
++        if (seq == schedSeq_) return;
++        schedSeq_ = seq;
++        if (adoptedKind_.load(std::memory_order_acquire) == ThreadRtPolicy::kTimeConstraint) return;
++        const int policy = gEncodeSchedRef.policy.load(std::memory_order_relaxed);
++        if (policy < 0) return;
++        sched_param param{};
++        param.sched_priority = gEncodeSchedRef.priority.load(std::memory_order_relaxed);
++        const int rc = pthread_setschedparam(pthread_self(), policy, &param);
++        int effective = -1;
++        int effectivePolicy = 0;
++        sched_param got{};
++        if (rc == 0 && pthread_getschedparam(pthread_self(), &effectivePolicy, &got) == 0) effective = got.sched_priority;
++        (rc == 0 ? gEncodeSchedRef.adopted : gEncodeSchedRef.refused).fetch_add(1u, std::memory_order_relaxed);
++        nm_v2_encode_sched_log("adopt", name_.c_str(), policy, param.sched_priority, rc, effective);
++    }
++
+     std::string name_;
+     bool adoptRtPolicy_{true};
+     qos_class_t qos_{QOS_CLASS_USER_INTERACTIVE};
+     int32_t fixedImportance_{-1};  // W12 G16: >= 0 -> fixed priority base 31 + this (max 32)
++    bool adoptSched_{false};       // WB U7: follow gEncodeSchedRef (rt-submit executor, switch on)
++    uint32_t schedSeq_{0};         // WB U7: last gEncodeSchedRef.seq applied (executor thread only)
+     pthread_t thread_{};
+     NMV2Lock lock_{};
+     std::deque<dispatch_block_t> tasks_;
+@@ -1492,6 +1572,63 @@ static void nm_v2_oslog_err(const char *fmt, ...) {
+     os_log(nm_v2_os_log(), "nmv2-err #%u: %{public}s", seq, msg);
+ }
+ 
++// WB U7 proof lines (at most 16 a process): the reference thread's policy, and each executor's application of it.
++static void nm_v2_encode_sched_log(const char *what, const char *who, int policy, int priority, int rc, int effective) {
++    static std::atomic<uint32_t> sCount{0};
++    if (sCount.fetch_add(1u, std::memory_order_relaxed) >= 16u) return;
++    os_log(nm_v2_os_log(), "nmv2-wb-sched %{public}s %{public}s policy=%d prio=%d rc=%d effective=%d", what, who, policy,
++           priority, rc, effective);
++}
++static bool nm_v2_encode_sched_on(void) { return nm_v2_rt_sync::encodeSchedOn(); }
++static std::atomic<uint32_t> g_nmv2_wb_qprio_forwards{0};
++// WB U7 per-queue priority forwarding (AdrenoMetal b51b7f8, MIT; method only, written fresh): the Metal queues of a
++// process share one hardware priority, so the device is given the most urgent request of every live queue, counting
++// each queue's defaults, and a queue that lowers its request or is destroyed releases its share. The order of
++// urgency is the Metal one (5, 4, 0, 1, 2, then 3); 3 is not a foreground priority. Without the switch the last
++// setter wins, as before. Host-tested by the markers below.
++// BEGIN nm-queue-prio-agg
++struct NMV2QueuePrioAgg {
++    struct Request {
++        uint32_t fg = 2u;
++        uint32_t bg = 3u;
++    };
++    static bool valid(uint32_t p, bool background) { return p < 6u && (background || p != 3u); }
++    void add(Request r) {
++        ++counts_[0][r.fg];
++        ++counts_[1][r.bg];
++    }
++    void remove(Request r) {
++        if (counts_[0][r.fg]) --counts_[0][r.fg];
++        if (counts_[1][r.bg]) --counts_[1][r.bg];
++    }
++    Request aggregate() const {
++        static const uint32_t order[] = {5u, 4u, 0u, 1u, 2u, 3u};
++        Request out;
++        for (uint32_t p : order)
++            if (counts_[0][p]) {
++                out.fg = p;
++                break;
++            }
++        for (uint32_t p : order)
++            if (counts_[1][p]) {
++                out.bg = p;
++                break;
++            }
++        return out;
++    }
++    uint32_t queues() const {
++        uint32_t n = 0;
++        for (uint32_t p = 0; p < 6u; ++p) n += counts_[0][p];
++        return n;
++    }
++
++private:
++    uint32_t counts_[2][6]{};
++};
++// END nm-queue-prio-agg
++static NMV2QueuePrioAgg gNMV2QueuePrioAgg;
++static std::mutex gNMV2QueuePrioLock;
++
+ // iceland NMNEXT 0017: after a fence wait that failed or timed out, ask the kernel what happened to the GPU and say it
+ // once in the unified log (at most 32 lines a process). The poll runs the FFI's reset when a restart failed (the
+ // registry follows the new address-space generation, in-flight batches are abandoned), so the next command buffer
+@@ -3595,6 +3732,13 @@ __attribute__((constructor)) static void nm_v2_binvs_strip_bridge(void) {
+     if (getenv("NATIVE_METAL_BINVS_STRIP") == nullptr && nm_v2_boot_word_present("nm-binvs-strip=1"))
+         setenv("NATIVE_METAL_BINVS_STRIP", "1", 0);
+ }
++// WB U7 encode thread adopts Core Animation's render-thread scheduling, and the per-queue priority forwarding
++// (AdrenoMetal f3f63b6 / b51b7f8, MIT, methods). Default off until the tablet passes: on with the boot word
++// nm-encode-sched=1 -> NATIVE_METAL_ENCODE_SCHED=1 at dylib load, or that env var for one process.
++__attribute__((constructor)) static void nm_v2_encode_sched_bridge(void) {
++    if (getenv("NATIVE_METAL_ENCODE_SCHED") == nullptr && nm_v2_boot_word_present("nm-encode-sched=1"))
++        setenv("NATIVE_METAL_ENCODE_SCHED", "1", 0);
++}
+ // W7 G28 3/3 (word on only): render pipelines whose binning pass runs ir3's stripped binning VS, those that keep
+ // the full VS there (the stripped variant failed the producer's rule), and binning compiles that failed.
+ static std::atomic<uint64_t> g_nm_v2_binvs_strip_used{0};
+@@ -8569,6 +8713,15 @@ nmv2_ios_root_unlocked:
+                                    nmxOn("NATIVE_METAL_DISABLE_AIR_WAVE"),
+                                    nmxOn("NATIVE_METAL_DISABLE_CS_TPG"),
+                                    nm_v2_ws_offload_on() ? 1u : 0u);
++                            // WB (patches 0169-): the state of each WB word as this process sees it (log only).
++                            os_log(nm_v2_os_log(),
++                                   "nmv2-wb encode_sched=%u ref_policy=%d ref_prio=%d adopted=%u refused=%u qprio_forwards=%u",
++                                   nm_v2_encode_sched_on() ? 1u : 0u,
++                                   (int)nm_v2_rt_sync::gEncodeSchedRef.policy.load(std::memory_order_relaxed),
++                                   (int)nm_v2_rt_sync::gEncodeSchedRef.priority.load(std::memory_order_relaxed),
++                                   nm_v2_rt_sync::gEncodeSchedRef.adopted.load(std::memory_order_relaxed),
++                                   nm_v2_rt_sync::gEncodeSchedRef.refused.load(std::memory_order_relaxed),
++                                   g_nmv2_wb_qprio_forwards.load(std::memory_order_relaxed));
+                             // W5 (patches 0161-): the state of each W5 word as this process sees it (log only).
+                             // binvs_strip (G28, landed in W7) is NATIVE_METAL_BINVS_STRIP; concurrent_bin (G29)
+                             // is 0 until its patch lands. Kept so the line has the planned shape.
+@@ -11701,6 +11854,8 @@ struct NMV2ThreadPtrScope {
+     NSUInteger _maxCommandBufferCount;
+     NSUInteger _gpuPriority;
+     NSUInteger _bgPriority;
++    NMV2QueuePrioAgg::Request _prioReq;   // WB U7: what this queue has counted in gNMV2QueuePrioAgg
++    BOOL _prioRegistered;                 // WB U7
+     pid_t _responsiblePid;
+     int _backgroundTrackingPID;
+     BOOL _isOpenGLQueue;
+@@ -11727,6 +11882,8 @@ struct NMV2ThreadPtrScope {
+ - (BOOL)setBackgroundGPUPriority:(NSUInteger)priority;
+ - (BOOL)setBackgroundGPUPriority:(NSUInteger)priority offset:(unsigned short)offset;
+ - (NSUInteger)getBackgroundGPUPriority;
++- (void)_forwardPriority;                         // WB U7: the queue's priority to the device (aggregated with the switch)
++- (void)_prioSyncUnregister:(BOOL)unregister;     // WB U7
+ - (BOOL)_setGPUPriority:(NSUInteger)priority backgroundPriority:(NSUInteger)bgPriority;
+ - (void)setResponsibleProcess:(pid_t)pid;
+ - (void)setCompletionQueue:(dispatch_queue_t)queue;
+@@ -21209,6 +21366,7 @@ static id nm_v2_iosurface_listener_for(MTLSharedEventListener *listener, dispatc
+ - (void)dealloc {
+     if (_rtSubmitExecutor) _rtSubmitExecutor->stop();
+     if (_rtCallbackExecutor) _rtCallbackExecutor->stop();
++    [self _prioSyncUnregister:YES];   // WB U7 (no-op without the switch)
+ }
+ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
+ - (NMV2TransientBO *)_takeQueueOqScratchBo {
+@@ -21510,6 +21668,43 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
+ - (void)removeInternalResidencySets:(const id<MTLResidencySet> __nonnull [__nonnull])residencySets count:(NSUInteger)count {
+     [self removeResidencySets:residencySets count:count];
+ }
++// WB U7: with nm-encode-sched=1 the device gets the aggregate of every live queue; otherwise this queue's request.
++- (void)_forwardPriority {
++    if (nm_v2_encode_sched_on()) {
++        [self _prioSyncUnregister:NO];
++        return;
++    }
++    NMV2DeviceState *st = nm_v2_state(_device);
++    if (st && st->_dev) {
++        nm_v2_device_set_priority(st->_dev, (uint32_t)_gpuPriority, (uint32_t)_bgPriority);
++    }
++}
++- (void)_prioSyncUnregister:(BOOL)unregister {
++    if (!nm_v2_encode_sched_on()) return;
++    NMV2DeviceState *st = nm_v2_state(_device);   // weak: nil when the device is gone, then only the count is released
++    NMV2QueuePrioAgg::Request effective;
++    uint32_t live = 0;
++    {
++        std::lock_guard<std::mutex> lk(gNMV2QueuePrioLock);
++        if (_prioRegistered) gNMV2QueuePrioAgg.remove(_prioReq);
++        _prioRegistered = NO;
++        if (!unregister) {
++            _prioReq.fg = (uint32_t)_gpuPriority;
++            _prioReq.bg = (uint32_t)_bgPriority;
++            gNMV2QueuePrioAgg.add(_prioReq);
++            _prioRegistered = YES;
++        }
++        effective = gNMV2QueuePrioAgg.aggregate();
++        live = gNMV2QueuePrioAgg.queues();
++        if (!st || !st->_dev) return;
++        (void)nm_v2_device_set_priority(st->_dev, effective.fg, effective.bg);
++    }
++    const uint32_t n = g_nmv2_wb_qprio_forwards.fetch_add(1u, std::memory_order_relaxed) + 1u;
++    if (n <= 8u || (n & 255u) == 0u) {
++        os_log(nm_v2_os_log(), "nmv2-wb-qprio forward #%u fg=%u bg=%u queues=%u%{public}s", n, effective.fg, effective.bg, live,
++               unregister ? " (queue released)" : "");
++    }
++}
+ - (BOOL)setGPUPriority:(NSUInteger)priority {
+     return [self setGPUPriority:priority offset:0];
+ }
+@@ -21517,10 +21712,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
+     (void)offset;
+     if (priority == 3 || priority > 5) return NO;
+     _gpuPriority = priority;
+-    NMV2DeviceState *st = nm_v2_state(_device);
+-    if (st && st->_dev) {
+-        nm_v2_device_set_priority(st->_dev, (uint32_t)_gpuPriority, (uint32_t)_bgPriority);
+-    }
++    [self _forwardPriority];
+     return YES;
+ }
+ - (NSUInteger)getGPUPriority { return _gpuPriority; }
+@@ -21531,10 +21723,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
+     (void)offset;
+     if (priority > 5) return NO;
+     _bgPriority = priority;
+-    NMV2DeviceState *st = nm_v2_state(_device);
+-    if (st && st->_dev) {
+-        nm_v2_device_set_priority(st->_dev, (uint32_t)_gpuPriority, (uint32_t)_bgPriority);
+-    }
++    [self _forwardPriority];
+     return YES;
+ }
+ - (NSUInteger)getBackgroundGPUPriority { return _bgPriority; }
+@@ -21542,10 +21731,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
+     if (priority == 3 || priority > 5 || bgPriority > 5) return NO;
+     _gpuPriority = priority;
+     _bgPriority = bgPriority;
+-    NMV2DeviceState *st = nm_v2_state(_device);
+-    if (st && st->_dev) {
+-        nm_v2_device_set_priority(st->_dev, (uint32_t)_gpuPriority, (uint32_t)_bgPriority);
+-    }
++    [self _forwardPriority];
+     return YES;
+ }
+ - (pid_t)responsibleProcess { return _responsiblePid; }
+@@ -21765,6 +21951,9 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
+     }
+ }
+ - (id<MTLCommandBuffer>)commandBuffer {
++    // WB U7: the first thread of WindowServer that makes a command buffer is the encode thread's scheduling reference.
++    if (__builtin_expect(nm_v2_encode_sched_on(), 0) && nm_v2_is_window_server_proc())
++        nm_v2_rt_sync::encodeSchedNoteCommandBuffer();
+     NMV2DeviceState *st = nm_v2_state(_device);
+     if (!st || !st->_dev) return nil;
+     NMV2CommandBuffer *cb = [[NMV2CommandBuffer alloc] init];
+@@ -36247,6 +36436,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+         q->_gpuPriority = 2; // Normal client apps default to Ring 1
+         q->_bgPriority = 3;
+     }
++    [q _prioSyncUnregister:NO];   // WB U7: counts this queue's request (no-op without nm-encode-sched=1)
+     return q;
+ }
+ 
+-- 
+2.43.0
+
