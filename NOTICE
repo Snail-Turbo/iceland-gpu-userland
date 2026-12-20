@@ -362,6 +362,13 @@ LICENSE-BASIS.md.
     (nm-unbound-mrt=1). No text is copied.
     Copyright (c) 2026, UniXNU contributors.
 
+37. Patch 0173 (T1 R3a) takes the methods of UniXNU/NativeMetal commits f00ab65 and 24d1597 and pull request 89
+    (BSD-2-Clause-Patent, text below): commit and commitAndWaitUntilSubmitted wait, for a bounded time, for
+    encoders another thread still has open, and the Rust FFI refuses to take a plan with a render pass open.
+    Written fresh (no Objective-C exception handling: the open count is released by a scope guard); default off
+    (nm-commit-wait=1). No text is copied.
+    Copyright (c) 2026, UniXNU contributors.
+
 Changes in patches/nativemetal-nm/0001-0059 (no 0013 and 0023 since 8 Dec 2026) are by the iceland project,
 except patch 0036, which is the commit of item 14 by its own author (patch 0001 imports item 2; patch 0025
 ports item 6; patches 0048-0050 restore item 20's code of item 1), and are offered

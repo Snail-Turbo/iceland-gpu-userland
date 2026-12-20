@@ -1,0 +1,421 @@
+From ec09a77bfe98d53d356b65967d662a3d69dec446 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:35:18 +0200
+Subject: [PATCH 173/175] T1 R3a: commit waits for encoders open on other
+ threads, the FFI refuses a plan with an open pass (nm-commit-wait, default 0)
+
+Methods of UniXNU/NativeMetal f00ab65 and 24d1597 (BSD-2-Clause-Patent),
+written fresh for NativeAdrenoMetalV2.mm and the Rust FFI.
+
+A command buffer committed while another thread still has a render or
+parallel render encoder open froze its plan under that encoder, and the
+FFI's batch commit took the plan with its open pass and dropped both. With
+the word on:
+
+1. Each command buffer counts its encoders from creation to endEncoding
+   (render encoders; a parallel encoder until its replay has finished, on
+   every path out of its endEncoding). commit and commitAndWaitUntilSubmitted
+   wait, at most 250 ms, for the encoders another thread still has open. A
+   thread that commits with its own encoder open does not wait for itself
+   (the first open encoder of each kind remembers its thread).
+2. The FFI's batch commit leaves a plan with a render pass still open where
+   it is and returns NM_V2_ERR_PLAN, so the owner can still end the pass.
+
+Default off: boot word nm-commit-wait=1 -> NATIVE_METAL_COMMIT_WAIT=1 at
+dylib load, or that env var for one process. Off, nothing is counted and
+nothing waits.
+
+Logs (subsystem org.unixnu.nativemetal): the periodic nmv2-t1-r3a line
+(commit_wait, waits, wait_ms, timeouts, open_pass_refused) and, on a
+timeout, nmv2-t1-r3a commit gave up after 250 ms (first, then every 64th).
+New FFI nm_v2_get_t1_stats, Rust test (refusal keeps the pass, end then
+commit succeeds), runtime test test_t1_r3a_commit_waits_for_open_encoder.
+---
+ .../NativeAdrenoMetalV2.mm                    | 122 ++++++++++++++++++
+ objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h   |   2 +
+ .../tests/nmv2_objc_runtime_test.mm           |  39 ++++++
+ rust/metal-plan/src/batch_builder.rs          |   6 +
+ rust/native-metal-v2-ffi/src/lib.rs           |  61 +++++++++
+ 5 files changed, 230 insertions(+)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index ed9ebda..bd30c19 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1705,6 +1705,23 @@ static void nm_v2_we1_first_problem(const char *domain, long code, const char *t
+            (unsigned long long)tid, domain ? domain : "?", code, text ? text : "(no message)");
+ }
+ 
++// T1 R3a commit waits for encoders still open on other threads (methods of UniXNU/NativeMetal f00ab65 / 24d1597,
++// BSD-2-Clause-Patent; written fresh). A command buffer's encoders are counted from creation to endEncoding; commit and
++// commitAndWaitUntilSubmitted wait (at most 250 ms) for those another thread still has open, so the plan is not
++// frozen under it, and the FFI refuses a plan with a pass still open (rust native-metal-v2-ffi, same word). A thread that
++// commits with its own encoder open does not wait for itself. Default off: boot word nm-commit-wait=1 ->
++// NATIVE_METAL_COMMIT_WAIT=1 at dylib load, or that env var for one process.
++namespace nm_v2_t1 {
++static std::atomic<uint64_t> gCommitWaits{0}, gCommitWaitTimeouts{0}, gCommitWaitNs{0};
++}  // namespace nm_v2_t1
++static bool nm_v2_commit_wait_on(void) {
++    static const bool on = []() {
++        const char *e = getenv("NATIVE_METAL_COMMIT_WAIT");
++        return e && e[0] == '1';
++    }();
++    return on;
++}
++
+ // iceland NMNEXT 0017: after a fence wait that failed or timed out, ask the kernel what happened to the GPU and say it
+ // once in the unified log (at most 32 lines a process). The poll runs the FFI's reset when a restart failed (the
+ // registry follows the new address-space generation, in-flight batches are abandoned), so the next command buffer
+@@ -3831,6 +3848,13 @@ __attribute__((constructor)) static void nm_v2_unbound_mrt_bridge(void) {
+     if (getenv("NATIVE_METAL_UNBOUND_MRT") == nullptr && nm_v2_boot_word_present("nm-unbound-mrt=1"))
+         setenv("NATIVE_METAL_UNBOUND_MRT", "1", 0);
+ }
++// T1 R3a commit waits for open encoders and the FFI refuses a plan with an open pass (UniXNU/NativeMetal f00ab65 / 24d1597,
++// BSD-2-Clause-Patent, methods; read here and by the Rust device). Default off until the tablet passes: on with the boot word
++// nm-commit-wait=1 -> NATIVE_METAL_COMMIT_WAIT=1 at dylib load, or that env var for one process.
++__attribute__((constructor)) static void nm_v2_commit_wait_bridge(void) {
++    if (getenv("NATIVE_METAL_COMMIT_WAIT") == nullptr && nm_v2_boot_word_present("nm-commit-wait=1"))
++        setenv("NATIVE_METAL_COMMIT_WAIT", "1", 0);
++}
+ // WB U8 scheduled-on-submit and the display hold (OnePlus Pad 2 Pro a372044 / aa226c1 and AdrenoMetal 6973c34, MIT,
+ // methods; our kernel's own selector, inbox/inst18wb/U8-SELECTOR.md). Default off until the tablet passes: on with the
+ // boot word nm-displayhold=1 -> NATIVE_METAL_DISPLAYHOLD=1 at dylib load, or that env var for one process. Needs the
+@@ -8854,6 +8878,20 @@ nmv2_ios_root_unlocked:
+                                            " (pid=%d)", (int)getpid());
+                                 }
+                             }
++                            // T1 R3a: commit waits for open encoders (log only). waits = commits that had to wait for an
++                            // encoder open on another thread, wait_ms their total, timeouts = those that gave up after 250 ms,
++                            // open_pass_refused = plans the FFI refused to take because a pass was still open.
++                            {
++                                uint64_t t1v[2] = {0, 0};
++                                const int32_t t1n = nm_v2_get_t1_stats(t1v, 2);
++                                os_log(nm_v2_os_log(),
++                                       "nmv2-t1-r3a commit_wait=%u waits=%llu wait_ms=%llu timeouts=%llu open_pass_refused=%llu",
++                                       nm_v2_commit_wait_on() ? 1u : 0u,
++                                       (unsigned long long)nm_v2_t1::gCommitWaits.load(std::memory_order_relaxed),
++                                       (unsigned long long)(nm_v2_t1::gCommitWaitNs.load(std::memory_order_relaxed) / 1000000ULL),
++                                       (unsigned long long)nm_v2_t1::gCommitWaitTimeouts.load(std::memory_order_relaxed),
++                                       (unsigned long long)((t1n >= 2) ? t1v[1] : 0ULL));
++                            }
+                             // W5 (patches 0161-): the state of each W5 word as this process sees it (log only).
+                             // binvs_strip (G28, landed in W7) is NATIVE_METAL_BINVS_STRIP; concurrent_bin (G29)
+                             // is 0 until its patch lands. Kept so the line has the planned shape.
+@@ -12229,6 +12267,15 @@ struct NMV2RenderSlotTable {
+     BOOL _submitDone;
+     std::atomic<bool> _submitDoneAtomic;
+     uint32_t _waitCondWaiters;
++    // T1 R3a: encoders of this command buffer created and not yet ended (counts guarded by _waitCond; the atomic is the
++    // lock-free "none open" check of commit). Only counted with nm-commit-wait=1.
++    std::atomic<uint32_t> _t1OpenEncoders;
++    uint32_t _t1OpenRender;
++    uint32_t _t1OpenParallel;
++    BOOL _t1RenderOwnerValid;
++    BOOL _t1ParallelOwnerValid;
++    pthread_t _t1RenderOwner;
++    pthread_t _t1ParallelOwner;
+     BOOL _gpuFenceRetired;            // #510 F1: GPU fence + direct lease retired on _completionQueue
+     BOOL _completionStatePublished;
+     BOOL _scheduledHandlersDone;
+@@ -12318,6 +12365,9 @@ struct NMV2RenderSlotTable {
+ - (void)_displayHoldPace;                        // WB U8
+ - (void)_displayHoldRelease:(BOOL)submitted;     // WB U8: end (submitted) or abandon an open ticket
+ - (void)_runCommitTimeUboCopies;
++- (void)_t1EncoderBegan:(BOOL)parallel;      // T1 R3a
++- (void)_t1EncoderEnded:(BOOL)parallel;      // T1 R3a
++- (void)_t1WaitForOpenEncoders;              // T1 R3a
+ - (void)_applyResidencySetsBeforeCommit:(NSArray<NMV2ResidencySet *> *)queueSets;
+ - (void)_useResidencySetNow:(NMV2ResidencySet *)rs;
+ - (void)_completeWithWaitCode:(int32_t)wrc
+@@ -24859,8 +24909,69 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         }
+     }
+ }
++// T1 R3a: an encoder of this command buffer was created (parallel: NO = render) / ended. The first open encoder of a kind
++// remembers its thread, so a commit made from that very thread (a client that commits with its own encoder open) does not
++// wait for itself.
++- (void)_t1EncoderBegan:(BOOL)parallel {
++    if (!_waitCond) return;
++    [_waitCond lock];
++    if (parallel) {
++        if (_t1OpenParallel++ == 0u) {
++            _t1ParallelOwner = pthread_self();
++            _t1ParallelOwnerValid = YES;
++        }
++    } else {
++        if (_t1OpenRender++ == 0u) {
++            _t1RenderOwner = pthread_self();
++            _t1RenderOwnerValid = YES;
++        }
++    }
++    _t1OpenEncoders.store(_t1OpenRender + _t1OpenParallel, std::memory_order_release);
++    [_waitCond unlock];
++}
++- (void)_t1EncoderEnded:(BOOL)parallel {
++    if (!_waitCond) return;
++    [_waitCond lock];
++    uint32_t &count = parallel ? _t1OpenParallel : _t1OpenRender;
++    if (count > 0u) count -= 1u;
++    if (count == 0u) (parallel ? _t1ParallelOwnerValid : _t1RenderOwnerValid) = NO;
++    const uint32_t total = _t1OpenRender + _t1OpenParallel;
++    _t1OpenEncoders.store(total, std::memory_order_release);
++    if (total == 0u) [_waitCond broadcast];
++    [_waitCond unlock];
++}
++- (void)_t1WaitForOpenEncoders {
++    if (__builtin_expect(_t1OpenEncoders.load(std::memory_order_acquire) == 0u, 1) || !_waitCond) return;
++    const pthread_t me = pthread_self();
++    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:0.25];
++    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    BOOL waited = NO, timedOut = NO;
++    [_waitCond lock];
++    for (;;) {
++        const BOOL renderBlocks = _t1OpenRender > 0u && !(_t1RenderOwnerValid && pthread_equal(_t1RenderOwner, me));
++        const BOOL parallelBlocks = _t1OpenParallel > 0u && !(_t1ParallelOwnerValid && pthread_equal(_t1ParallelOwner, me));
++        if (!renderBlocks && !parallelBlocks) break;
++        waited = YES;
++        if (![_waitCond waitUntilDate:deadline]) {
++            timedOut = YES;
++            break;
++        }
++    }
++    [_waitCond unlock];
++    if (!waited) return;
++    nm_v2_t1::gCommitWaits.fetch_add(1u, std::memory_order_relaxed);
++    nm_v2_t1::gCommitWaitNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_relaxed);
++    if (timedOut) {
++        const uint64_t n = nm_v2_t1::gCommitWaitTimeouts.fetch_add(1u, std::memory_order_relaxed) + 1u;
++        if (n == 1u || (n & 63u) == 0u) {
++            os_log(nm_v2_os_log(), "nmv2-t1-r3a commit gave up after 250 ms: an encoder is still open on another thread (#%llu)",
++                   (unsigned long long)n);
++        }
++    }
++}
+ - (void)commit {
+     NM_CPUPROF_SCOPE(kNmProfCommit);
++    if (__builtin_expect(nm_v2_commit_wait_on(), 0)) [self _t1WaitForOpenEncoders];
+     if (_queue) {
+         static dispatch_once_t inlineCommitOnce;
+         static BOOL inlineCommitEnabled = YES;
+@@ -25024,6 +25135,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     }
+ }
+ - (BOOL)commitAndWaitUntilSubmitted {
++    if (__builtin_expect(nm_v2_commit_wait_on(), 0)) [self _t1WaitForOpenEncoders];
+     [self _markScheduledOnSubmit];
+     if (__builtin_expect(nm_v2_dh_on(), 0) && [self _displayHoldTake]) {
+         // Return before the submission: the ticket keeps the display's swap behind it. A commit that fails to reach the
+@@ -25251,6 +25363,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     penc->_descriptor = [desc copy];
+     penc->_subEncoders = [[NSMutableArray alloc] init];
+     penc->_ended = NO;
++    if (__builtin_expect(nm_v2_commit_wait_on(), 0)) [self _t1EncoderBegan:YES];   // T1 R3a: open until its endEncoding
+     return (id<MTLParallelRenderCommandEncoder>)penc;
+ }
+ - (id<MTLParallelRenderCommandEncoder>)sampledParallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor
+@@ -26457,6 +26570,7 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+     }
+     _hasGpuCommands = YES;
+     _inRenderPass = YES;
++    if (__builtin_expect(nm_v2_commit_wait_on(), 0)) [self _t1EncoderBegan:NO];   // T1 R3a
+     NMV2_LOCK(self) {
+         _gpuUboStageCacheCount = 0u;  // W3 G13: the pre-pass UBO copy cache belongs to one render pass
+     }
+@@ -32907,6 +33021,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+     memset(_useMemo, 0, sizeof(_useMemo));
+     if (_cmdBuf) {
+         _cmdBuf->_inRenderPass = NO;
++        if (__builtin_expect(nm_v2_commit_wait_on(), 0)) [_cmdBuf _t1EncoderEnded:NO];   // T1 R3a
+     }
+     const uint32_t pendingCopyCount = _singleSampleResolveCount;
+     _singleSampleResolveCount = 0u;
+@@ -33916,6 +34031,13 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
+         desc = _descriptor;
+         cb = _cmdBuf;
+     }
++    // T1 R3a: the parallel encoder counts as open until every path out of here, the replay included, has finished.
++    struct T1ParallelEnd {
++        NMV2CommandBuffer *cb;
++        ~T1ParallelEnd() {
++            if (cb && __builtin_expect(nm_v2_commit_wait_on(), 0)) [cb _t1EncoderEnded:YES];
++        }
++    } t1ParallelEnd{cb};
+     if (!cb || !desc) return;
+     NMV2RenderCommandEncoder *realEnc = (NMV2RenderCommandEncoder *)[cb renderCommandEncoderWithDescriptor:desc];
+     if (!realEnc) return;
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index 5451758..db1b763 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -146,6 +146,8 @@ int32_t nm_v2_device_get_telemetry(NmV2Device *dev, NmV2TelemetrySnapshot *out_s
+  * [5] nm-unlocked-submit on, [6] submissions sent without the device lock, [7] of those, pinned
+  * at submit (nm-lockfree-prep off), [8] submissions kept locked (no submit tunnel). */
+ int32_t nm_v2_device_get_w6_stats(NmV2Device *dev, uint64_t *out, uint32_t cap);
++/* T1 path counters (lifetime, process wide): [0] NATIVE_METAL_COMMIT_WAIT on, [1] commits refused with a render pass open. */
++int32_t nm_v2_get_t1_stats(uint64_t *out, uint32_t cap);
+ int32_t nm_v2_device_reset_telemetry(NmV2Device *dev);
+ int32_t nm_v2_device_wait_idle(NmV2Device *dev, uint64_t timeout_ns);
+ int32_t nm_v2_device_set_priority(NmV2Device *dev, uint32_t foreground, uint32_t background);
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index e1e3ac2..565ad90 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -3836,6 +3836,44 @@ static void test_we1_u2_refusing_render_encoder(id<MTLDevice> dev) {
+     printf("PASS: test_we1_u2_refusing_render_encoder (on: non-nil encoder, command buffer error)\n");
+ }
+ 
++// T1 R3a (patch 0173): with NATIVE_METAL_COMMIT_WAIT=1 a commit made while another thread still has a render encoder open
++// waits for that encoder (at most 250 ms) instead of freezing the plan under it; the command buffer then completes
++// without an error. Off, nothing is asserted about the wait (the old behaviour).
++static void test_t1_r3a_commit_waits_for_open_encoder(id<MTLDevice> dev) {
++    const char *e = getenv("NATIVE_METAL_COMMIT_WAIT");
++    const bool on = e && e[0] == '1';
++    id<MTLCommandQueue> q = [dev newCommandQueue];
++    id<MTLTexture> rt = make_private_rgba8_64(dev);
++    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++    rp.colorAttachments[0].texture = rt;
++    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
++    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++    id<MTLCommandBuffer> cb = [q commandBuffer];
++    dispatch_semaphore_t opened = dispatch_semaphore_create(0);
++    dispatch_semaphore_t mayEnd = dispatch_semaphore_create(0);
++    dispatch_queue_t other = dispatch_queue_create("nmv2.t1.r3a.encoder", DISPATCH_QUEUE_SERIAL);
++    dispatch_async(other, ^{
++        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
++        dispatch_semaphore_signal(opened);
++        dispatch_semaphore_wait(mayEnd, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
++        [enc endEncoding];
++    });
++    assert(dispatch_semaphore_wait(opened, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC), other, ^{ dispatch_semaphore_signal(mayEnd); });
++    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    [cb commit];
++    const uint64_t ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000ULL;
++    [cb waitUntilCompleted];
++    if (!on) {
++        printf("PASS: test_t1_r3a_commit_waits_for_open_encoder (off: commit returned after %llu ms)\n", (unsigned long long)ms);
++        return;
++    }
++    assert(ms >= 40u);
++    assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
++    printf("PASS: test_t1_r3a_commit_waits_for_open_encoder (on: commit waited %llu ms, completed without error)\n",
++           (unsigned long long)ms);
++}
++
+ #if !defined(NM_V2_NO_AIR_COMPILER)
+ static void test_r9_air_compiler_idle_teardown(void) {
+     const char *origEnv = getenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS");
+@@ -5445,6 +5483,7 @@ int main() {
+         NMV2_RUN_TEST(test_a7w_mid_cb_signal_fifo, dev);
+         NMV2_RUN_TEST(test_sched_scheduled_present_defaults, dev);
+         NMV2_RUN_TEST(test_we1_u2_refusing_render_encoder, dev);
++        NMV2_RUN_TEST(test_t1_r3a_commit_waits_for_open_encoder, dev);
+ #if !defined(NM_V2_NO_AIR_COMPILER)
+         NMV2_RUN_TEST(test_r9_air_compiler_idle_teardown);
+ #endif
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 8dd57d8..81033c3 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -828,6 +828,12 @@ impl CommandPlan {
+             && self.active_pass_desc.is_none()
+     }
+ 
++    /// Id of the render pass this plan has open (0 when none).
++    #[inline]
++    pub fn active_pass_id(&self) -> u32 {
++        self.active_pass_id
++    }
++
+     /// STUT-N1 (log-only GPU time attribution, 13 Dec 2026): read-only scan of the
+     /// recorded ops/descriptors for the FFI layer's per-submit class bucketing.
+     /// Pure projection of data already in the plan (op variants, pass descriptors,
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 35541e8..89ce63f 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -3627,6 +3627,43 @@ pub extern "C" fn nm_v2_compile_pso_draw_state_binning(
+     )
+ }
+ 
++/// T1 R3a: NATIVE_METAL_COMMIT_WAIT=1 (boot word nm-commit-wait=1; the ObjC runtime also makes a command buffer's commit
++/// wait for encoders still open on other threads). With it, committing a batch whose plan still has a render pass open is
++/// refused (`NM_V2_ERR_PLAN`) and the plan is left as it was, instead of being taken and dropped with the pass. Read once.
++fn commit_wait_env() -> bool {
++    #[cfg(test)]
++    if T1_COMMIT_WAIT_TEST.with(|c| c.get()) {
++        return true;
++    }
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("NATIVE_METAL_COMMIT_WAIT").as_deref() == Ok("1"))
++}
++
++#[cfg(test)]
++thread_local! {
++    static T1_COMMIT_WAIT_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// T1 R3a counter (lifetime, never reset): commits refused because the plan had a render pass open.
++static T1_OPEN_PASS_REFUSED: AtomicU64 = AtomicU64::new(0);
++
++/// T1 path counters (lifetime), for the ObjC periodic log. Writes up to `cap` values, returns how many:
++/// [0] = 1 when NATIVE_METAL_COMMIT_WAIT is on, [1] = commits refused with a render pass open.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_get_t1_stats(out: *mut u64, cap: u32) -> i32 {
++    guard_ffi(|| {
++        if out.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let vals = [u64::from(commit_wait_env()), T1_OPEN_PASS_REFUSED.load(Ordering::Relaxed)];
++        let n = vals.len().min(cap as usize);
++        for (i, v) in vals.iter().take(n).enumerate() {
++            unsafe { *out.add(i) = *v };
++        }
++        n as i32
++    })
++}
++
+ /// W7 G28: NATIVE_METAL_BINVS_STRIP=1 (boot word nm-binvs-strip=1), the switch the A840 PM4
+ /// instance reads; read once here for the host mock and the W6 stats line.
+ fn binvs_strip_env() -> bool {
+@@ -9192,6 +9229,12 @@ fn batch_commit_impl(
+             let Ok(mut p) = b.plan.lock() else {
+                 return NM_V2_ERR_FAULT;
+             };
++            // T1 R3a (nm-commit-wait): a plan with a render pass still open is not taken. Taking it would drop the pass
++            // (the freeze below fails) and everything recorded in it; leave the plan alone so the owner can end the pass.
++            if p.active_pass_id() != 0 && commit_wait_env() {
++                T1_OPEN_PASS_REFUSED.fetch_add(1, Ordering::Relaxed);
++                return NM_V2_ERR_PLAN;
++            }
+             core::mem::replace(&mut *p, replacement)
+         };
+ 
+@@ -16946,6 +16989,24 @@ mod tests {
+         assert_eq!(nm_v2_batch_commit(dev, open_pass, &mut fence), NM_V2_ERR_PLAN);
+         nm_v2_batch_destroy(open_pass);
+         assert_eq!(pool_len(dev), 1);
++
++        // 3b. T1 R3a: with the word on, committing with an open pass is refused and counted, and the plan keeps the
++        //     pass: ending it and committing again succeeds (without the word the first commit has dropped the plan).
++        let mut open_pass2: *mut NmV2CommandBatch = core::ptr::null_mut();
++        assert_eq!(nm_v2_batch_create(dev, &mut open_pass2), NM_V2_OK);
++        assert_eq!(nm_v2_batch_begin_render_pass_mrt_ex(open_pass2, &rp, core::ptr::null(), 0, 0), NM_V2_OK);
++        T1_COMMIT_WAIT_TEST.with(|c| c.set(true));
++        let refused_before = T1_OPEN_PASS_REFUSED.load(Ordering::Relaxed);
++        assert_eq!(nm_v2_batch_commit(dev, open_pass2, &mut fence), NM_V2_ERR_PLAN);
++        assert_eq!(T1_OPEN_PASS_REFUSED.load(Ordering::Relaxed), refused_before + 1);
++        assert_eq!(nm_v2_batch_end_render_pass(open_pass2), NM_V2_OK);
++        assert_eq!(nm_v2_batch_commit(dev, open_pass2, &mut fence), NM_V2_OK);
++        let mut t1 = [0u64; 2];
++        assert_eq!(nm_v2_get_t1_stats(t1.as_mut_ptr(), 2), 2);
++        assert_eq!(t1[0], 1);
++        assert!(t1[1] > refused_before);
++        T1_COMMIT_WAIT_TEST.with(|c| c.set(false));
++        nm_v2_batch_destroy(open_pass2);
+         assert_eq!(nm_v2_device_purge_pools(dev), NM_V2_OK);
+         assert_eq!(pool_len(dev), 0);
+         nm_v2_device_destroy(dev);
+-- 
+2.43.0
+

@@ -273,6 +273,7 @@ used. Register and descriptor words come from this project's pinned Mesa (MIT).
 |---|---|---|
 | 0171 WE1 U2 | `.mm`, `tests/nmv2_objc_runtime_test.mm` (SPDX MIT) | the methods of AdrenoMetal ce5e19e / 4281728 / 3ef2bea (MIT): a refusing, already ended render encoder instead of nil, the first problem of the process in the log, a draw without a pipeline skipped and counted; written fresh, default off (`nm-refuse-enc=1`) |
 | 0172 T1 R1 | `cpp/pm4-a740/src/{emitter,sysmem_3d}.cpp`, `ib_writer.hpp`, `cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h`, `.mm`, `cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp` (SPDX MIT) | the method of UniXNU/NativeMetal pull request 92 (BSD-2-Clause-Patent, `LICENSE` since e5173ec): nil colour attachments emitted as no format; written fresh, A840 only, default off (`nm-unbound-mrt=1`) |
+| 0173 T1 R3a | `.mm`, `NativeMetalV2FFI.h`, `rust/metal-plan/src/batch_builder.rs`, `rust/native-metal-v2-ffi/src/lib.rs`, `tests/nmv2_objc_runtime_test.mm` (SPDX MIT / crate licence MIT) | the methods of UniXNU/NativeMetal f00ab65, 24d1597 and pull request 89 (BSD-2-Clause-Patent): commit waits for encoders open on other threads (250 ms), the FFI refuses a plan with an open pass; written fresh, default off (`nm-commit-wait=1`) |
 
 ## UniXNU/NativeMetal at f884d7ea60
 
