@@ -1,0 +1,734 @@
+From 1b6579bde93c6aee23e6e4d472378373388f576c Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:45:14 +0200
+Subject: [PATCH 175/175] T1 R2: bindless safety, a wrong or empty bindless
+ slot is harmless (nm-bindless-safe, default 0)
+
+Methods of UniXNU/NativeMetal dc1a084, 6790a6d and PR #83 (BSD-2-Clause-Patent),
+written fresh; descriptor words from our Mesa pin, the A8XX layout for the A840.
+One word for the parts that make a wrong or empty bindless slot harmless:
+
+- a texture's gpuHandle answers its resource id (the Tier-2 heap slot) instead of
+  its address;
+- the Tier-2 texture and sampler heaps hold a legal empty buffer texture (8_8_8_8,
+  zero extent, base 0, every channel swizzled to zero) and the default sampler in
+  slot 0, in every slot never used and in every slot given back, instead of
+  all-zero (format NONE); new packers nm_a740_/nm_a8xx_pack_null_texture_descriptor
+  and nm_chip_pack_null_texture_descriptor;
+- the AIR compiler clamps a dynamic Tier-2 slot read from memory to the heap size
+  (64-bit value: high word zero and low word below 65536 textures / 4096 samplers,
+  else slot 0); the cache revision of a compile with the word on is its own;
+- the graphics bindless bases (SP_GFX_BINDLESS_BASE 0..7) the pass has set are
+  written again, with SP_UPDATE_CNTL gfx_bindless, at the start of every
+  continuation IB1 segment, with the buffers they point at referenced from it
+  (IbWriter::set_graphics_bindless; A840 only);
+- the preamble pass no longer marks read-only global loads as speculable, so a
+  load is not hoisted ahead of the branch that guards it.
+
+Not taken: the LRZ part (d) of PR #83 (not re-derived for gen8); the promoted
+Tier-2 argument buffer copy of 6790a6d / dc1a084 does not exist in this tree
+(a nil texture or sampler written to an argument buffer is handle 0, which is now
+the empty descriptor); FLUSH_PER_OVERLAP is already in the tree
+(NATIVE_METAL_FB_FETCH_SPM).
+
+Default off: boot word nm-bindless-safe=1 -> NATIVE_METAL_BINDLESS_SAFE=1 at dylib
+load, or that env var for one process. Off, every path is the old path.
+
+Log (subsystem org.unixnu.nativemetal): the periodic nmv2-t1-r2 bindless_safe=
+heap_fills= slot_resets= handle_ids= line, and on the A840 nmv2-t1-r2 pm4
+bindless_safe= restores= slots_restored=. Host test: a8xx_perf_rules_test modes
+bsafe-on / bsafe-off.
+---
+ .../include/air_to_nir/bindless_safe.h        | 20 ++++
+ cpp/air-to-nir/src/air_to_nir.cpp             | 19 +++-
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp        |  8 +-
+ cpp/air-to-nir/src/ir3_pipeline.cpp           |  6 +-
+ .../include/pm4_a740/descriptors_a740.h       |  4 +
+ cpp/pm4-a740/include/pm4_a740/ib_writer.hpp   |  8 ++
+ cpp/pm4-a740/src/descriptors_a740.cpp         | 20 ++++
+ cpp/pm4-a740/src/emitter.cpp                  |  4 +
+ cpp/pm4-a740/src/ib_writer.cpp                | 41 +++++++-
+ cpp/pm4-a740/src/sysmem_3d.cpp                | 25 ++++-
+ .../include/pm4_a8xx/descriptors_a8xx.h       |  7 ++
+ cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h |  8 +-
+ cpp/pm4-a8xx/src/descriptors_a8xx.cpp         | 18 ++++
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   | 63 +++++++++++-
+ .../NativeAdrenoMetalV2.mm                    | 99 +++++++++++++++++++
+ 15 files changed, 340 insertions(+), 10 deletions(-)
+ create mode 100644 cpp/air-to-nir/include/air_to_nir/bindless_safe.h
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/bindless_safe.h b/cpp/air-to-nir/include/air_to_nir/bindless_safe.h
+new file mode 100644
+index 0000000..5ad7e08
+--- /dev/null
++++ b/cpp/air-to-nir/include/air_to_nir/bindless_safe.h
+@@ -0,0 +1,20 @@
++// SPDX-License-Identifier: MIT
++// T1 R2: the bindless safety word as the AIR compiler sees it. NATIVE_METAL_BINDLESS_SAFE=1 (boot word nm-bindless-safe=1,
++// bridged to this env var by the ObjC runtime at dylib load), read once per process. Off, every compile is the compile of
++// before: same NIR, same cache revision.
++#ifndef AIR_TO_NIR_BINDLESS_SAFE_H
++#define AIR_TO_NIR_BINDLESS_SAFE_H
++
++#include <cstdlib>
++
++namespace nm_air {
++inline bool bindless_safe_on() {
++    static const bool on = []() {
++        const char *e = std::getenv("NATIVE_METAL_BINDLESS_SAFE");
++        return e && e[0] == '1';
++    }();
++    return on;
++}
++} // namespace nm_air
++
++#endif
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 5df91b9..df5cfad 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ #include "air_to_nir_internal.hpp"
++#include "air_to_nir/bindless_safe.h"
+ #include "nm_words.hpp"
+ 
+ #include <algorithm>
+@@ -1329,16 +1330,30 @@ private:
+         return nullptr;
+     }
+ 
++    // T1 R2 (UniXNU/NativeMetal dc1a084, BSD-2-Clause-Patent, method; written fresh): a Tier-2 slot read from memory is a
++    // 64-bit value the shader did not validate. With NATIVE_METAL_BINDLESS_SAFE=1 it is used only when its high word is zero
++    // and the low word is below the heap size (the heap's slot 0 is the legal empty descriptor); anything else reads slot 0.
++    // Off: the low word as before.
++    nir_def *tier2_slot_from_va(const PointerRef &p, uint32_t limit) {
++        nir_def *va = effective_global_va(p);
++        if (!nm_air::bindless_safe_on()) return nir_u2u32(&b_, va);
++        nir_def *lo = nir_unpack_64_2x32_split_x(&b_, va);
++        nir_def *hi = nir_unpack_64_2x32_split_y(&b_, va);
++        nir_def *in_range = nir_iand(&b_, nir_ieq(&b_, hi, nir_imm_int(&b_, 0)),
++                                     nir_ult(&b_, lo, nir_imm_int(&b_, static_cast<int>(limit))));
++        return nir_bcsel(&b_, in_range, lo, nir_imm_int(&b_, 0));
++    }
++
+     nir_def *make_tex_bindless_handle(const PointerRef &p) {
+         if (p.kind == PtrKind::GlobalAddr) {
+-            return make_bindless_handle_dynamic(2u, nir_u2u32(&b_, effective_global_va(p)));
++            return make_bindless_handle_dynamic(2u, tier2_slot_from_va(p, 65536u));
+         }
+         return make_bindless_handle(stage_desc_set(), p.desc_slot);
+     }
+ 
+     nir_def *make_sampler_bindless_handle(const PointerRef &p) {
+         if (p.kind == PtrKind::GlobalAddr) {
+-            return make_bindless_handle_dynamic(3u, nir_u2u32(&b_, effective_global_va(p)));
++            return make_bindless_handle_dynamic(3u, tier2_slot_from_va(p, 4096u));
+         }
+         return make_bindless_handle(stage_desc_set(), p.desc_slot);
+     }
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index fb19317..187a58b 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -3,6 +3,7 @@
+ #include "air_to_nir/air_to_nir.hpp"
+ #include "air_to_nir/bitcode_reader.hpp"
+ #include "air_to_nir/compiler_revision.h"
++#include "air_to_nir/bindless_safe.h"
+ #include "air_to_nir/mtlb_parser.hpp"
+ #include "air_to_nir_internal.hpp"
+ #include "nm_words.hpp"
+@@ -412,9 +413,14 @@ const char *nm_air_compiler_revision(void) {
+     // iceland S12-025: the read-only pruning of never-written device buffers changes the reflection a shader
+     // compiles to, so the word's off state gets its own cache revision (on = the revision of before, unchanged).
+     if (nm_air_ro_prune_off()) {
+-        static const std::string off_rev = std::string(base) + "+noroprune";
++        static const std::string off_rev = std::string(base) + "+noroprune" + (nm_air::bindless_safe_on() ? "+bindlesssafe" : "");
+         return off_rev.c_str();
+     }
++    // T1 R2: the compile differs with the word on, so its cache entries get their own revision (off: the revision of before).
++    if (nm_air::bindless_safe_on()) {
++        static const std::string safe_rev = std::string(base) + "+bindlesssafe";
++        return safe_rev.c_str();
++    }
+     return base;
+ }
+ 
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index 1f42a35..9142e0f 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ #include "air_to_nir_internal.hpp"
++#include "air_to_nir/bindless_safe.h"
+ #include "air_to_nir/mtlb_parser.hpp"
+ 
+ #include <atomic>
+@@ -90,7 +91,10 @@ void mark_readonly_global_loads(nir_shader *nir) {
+                     if (!has_global_write) {
+                         acc |= ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
+                     }
+-                    if (is_entry &&
++                    // T1 R2 (UniXNU/NativeMetal PR #83, BSD-2-Clause-Patent, method): with NATIVE_METAL_BINDLESS_SAFE=1 a load is
++                    // never marked speculable, so it is not hoisted into the shader preamble ahead of the branch that guards it
++                    // (an argument buffer slot that is NULL on the path that does not read it).
++                    if (is_entry && !nm_air::bindless_safe_on() &&
+                         (acc & (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) ==
+                             (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) {
+                         acc |= ACCESS_CAN_SPECULATE;
+diff --git a/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h b/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
+index bef6cb7..ec28921 100644
+--- a/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
++++ b/cpp/pm4-a740/include/pm4_a740/descriptors_a740.h
+@@ -183,6 +183,10 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
+                                                 float min_lod_clamp,
+                                                 uint32_t out_dwords[16]);
+ 
++/* T1 R2: a legal empty texture (8_8_8_8 buffer, zero extent, every channel swizzled to zero) for texture slots that
++ * nothing is bound to; sampling it reads no memory. A6XX / A7XX layout (A8XX: nm_a8xx_pack_null_texture_descriptor). */
++NmEmitStatus nm_a740_pack_null_texture_descriptor(uint32_t out_dwords[16]);
++
+ /* Pack a 16B A740 sampler descriptor into a 64B bindless slot (words 4..15 zeroed). */
+ NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *params,
+                                              uint32_t out_dwords[16]);
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index 09c4318..5d5db26 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -262,6 +262,10 @@ public:
+     // Update cached persistent compute pipeline & bindless state (re-emitted automatically across IB splits).
+     void set_compute_state(const PersistentComputeState &state);
+     void set_compute_bindless(uint32_t slot, uint64_t va, const NmResourceToken &token);
++    // T1 R2: the graphics bindless bases (SP_GFX_BINDLESS_BASE 0..7) the pass has set; re-emitted with SP_UPDATE_CNTL at the
++    // start of every continuation segment when NATIVE_METAL_BINDLESS_SAFE=1, so a draw after an IB1 split does not run
++    // with the bases the new IB1 begins with. A no-op record when the word is off.
++    void set_graphics_bindless(uint32_t slot, uint64_t va, const NmResourceToken &token);
+     [[nodiscard]] const PersistentComputeState &compute_state() const { return compute_state_; }
+     [[nodiscard]] uint32_t segment_count() const { return static_cast<uint32_t>(batch_.segments.size()); }
+     // IB1 words emitted so far across all segments. A record-only scratch writer (one segment,
+@@ -487,6 +491,8 @@ private:
+     uint32_t active_pass_id_ = 0;
+     bool pass_unsplittable_ = false;
+     PersistentComputeState compute_state_{};
++    uint64_t gfx_bindless_va_[8] = {};            // T1 R2
++    NmResourceToken gfx_bindless_tokens_[8] = {}; // T1 R2
+     TokenIndex seg_bo_index_{}; // over batch_.bo_refs of the open segment
+ };
+ 
+@@ -644,6 +650,8 @@ NmEmitStatus emit_render_pipeline_state_binning_vs_only(
+ // W7 G28: NATIVE_METAL_BINVS_STRIP=1 (boot word nm-binvs-strip=1), read once; always false on A7XX.
+ bool binvs_strip_enabled();
+ bool unbound_mrt_enabled();                  // T1 R1 (NATIVE_METAL_UNBOUND_MRT=1, A840 only)
++bool bindless_safe_enabled();                // T1 R2 (NATIVE_METAL_BINDLESS_SAFE=1, A840 only)
++void bindless_safe_count_restore(uint32_t slots);  // T1 R2 counter
+ void unbound_mrt_count_bind(bool had_sds);   // T1 R1 counter
+ void binvs_count_bind(bool with_bin_sds);
+ void binvs_count_compiled();
+diff --git a/cpp/pm4-a740/src/descriptors_a740.cpp b/cpp/pm4-a740/src/descriptors_a740.cpp
+index 8038be4..f8ec5fd 100644
+--- a/cpp/pm4-a740/src/descriptors_a740.cpp
++++ b/cpp/pm4-a740/src/descriptors_a740.cpp
+@@ -1523,6 +1523,26 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
+     return NM_EMIT_OK;
+ }
+ 
++NmEmitStatus nm_a740_pack_null_texture_descriptor(uint32_t out_dwords[16]) {
++    if (!out_dwords) {
++        return NM_EMIT_ERR_INVALID_ARGUMENT;
++    }
++    std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
++    // T1 R2: a texture slot nobody bound reads as a legal empty buffer texture (zero extent, base 0, every
++    // channel swizzled to zero) instead of format NONE, so a sample or size query of it touches no memory.
++    // Layout from the pinned Mesa's a6xx texture descriptor words (method: Turnip's null descriptor).
++    out_dwords[0] =
++        A6XX_TEX_MEMOBJ_0_TILE_MODE(TILE6_LINEAR) |
++        A6XX_TEX_MEMOBJ_0_SWAP(WZYX) |
++        A6XX_TEX_MEMOBJ_0_FMT(FMT6_8_8_8_8_UNORM) |
++        A6XX_TEX_MEMOBJ_0_SWIZ_X(A6XX_TEX_ZERO) |
++        A6XX_TEX_MEMOBJ_0_SWIZ_Y(A6XX_TEX_ZERO) |
++        A6XX_TEX_MEMOBJ_0_SWIZ_Z(A6XX_TEX_ZERO) |
++        A6XX_TEX_MEMOBJ_0_SWIZ_W(A6XX_TEX_ZERO);
++    out_dwords[2] = A6XX_TEX_MEMOBJ_2_TYPE(A6XX_TEX_BUFFER);
++    return NM_EMIT_OK;
++}
++
+ NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *params,
+                                              uint32_t out_dwords[16]) {
+     if (!params || !out_dwords) {
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 30e1d80..b29b1f6 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -2252,6 +2252,10 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     pstate.last_bl_valid[slot] = true;
+                     pstate.last_bl_va[slot] = bl_va;
+                     pstate.gfx_bindless_dirty = true;
++                    // T1 R2: the writer re-emits the bases of the pass at the start of a continuation segment
++                    if (!record_only && !pstate.binning_only) {
++                        dst_writer.set_graphics_bindless(slot, bl_va, find_token_for_va(idx, bl_va));
++                    }
+                 }
+                 return rs;
+             }
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index a225132..749c614 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -324,6 +324,33 @@ NmEmitStatus IbWriter::open_segment(bool is_continuation) {
+                 if (st != NM_EMIT_OK) return st;
+             }
+         }
++        // T1 R2 (UniXNU/NativeMetal 6790a6d, BSD-2-Clause-Patent, method; written fresh): the graphics bindless bases of
++        // the pass are written again in the continuation segment, with the update that makes the shaders see them.
++        // A840 only, behind NATIVE_METAL_BINDLESS_SAFE=1; off, nothing is recorded and nothing is emitted.
++        {
++            uint32_t restored_gfx = 0u;
++            for (uint32_t s = 0; s < 8u; ++s) {
++                if (gfx_bindless_va_[s] == 0ULL) continue;
++                if (gfx_bindless_tokens_[s].id != 0ULL) {
++                    st = add_bo_ref(gfx_bindless_tokens_[s]);
++                    if (st != NM_EMIT_OK) return st;
++                }
++                const auto gl_desc = __SP_GFX_BINDLESS_BASE_DESCRIPTOR<NM_PM4_CHIP>(
++                    s, {
++                           .desc_size = BINDLESS_DESCRIPTOR_64B,
++                           .qword = gfx_bindless_va_[s],
++                       });
++                st = emit_reg64(gl_desc, 0);
++                if (st != NM_EMIT_OK) return st;
++                ++restored_gfx;
++            }
++            if (restored_gfx != 0u) {
++                batch_.segments.back().flags |= NM_IB_SEG_REQUIRES_STATE_RESTORE;
++                st = emit_reg32(SP_UPDATE_CNTL(NM_PM4_CHIP, .gfx_bindless = 0xFFu));
++                if (st != NM_EMIT_OK) return st;
++                bindless_safe_count_restore(restored_gfx);
++            }
++        }
+     }
+     return NM_EMIT_OK;
+ }
+@@ -388,7 +415,12 @@ NmEmitStatus IbWriter::ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo
+ 
+     // A single command that cannot even fit into a brand-new segment fails explicitly.
+     const uint32_t preamble_ovh = limits_.emit_ib1_preamble ? ib1_preamble_dwords() : 0u;
+-    const uint32_t fresh_overhead = compute_state_.valid ? state_restore_reserve_dwords() : (preamble_ovh + 6u);
++    bool gfx_bl_pending = false;
++    for (uint32_t s = 0; s < 8u; ++s) gfx_bl_pending |= (gfx_bindless_va_[s] != 0ULL);
++    // T1 R2: eight base writes + the update, on top of the compute state restore reserve (only with the word on)
++    const uint32_t gfx_bl_ovh = gfx_bl_pending ? 32u : 0u;
++    const uint32_t fresh_overhead =
++        (compute_state_.valid ? state_restore_reserve_dwords() : (preamble_ovh + 6u)) + gfx_bl_ovh;
+     const uint32_t post_ovh = post_barrier_reserve_dwords();
+     const uint64_t min_fresh_bo = segment_bo_dwords(
+         static_cast<uint64_t>(worst_case_dwords) + preamble_ovh + post_ovh,
+@@ -685,6 +717,13 @@ void IbWriter::set_compute_bindless(uint32_t slot, uint64_t va, const NmResource
+     }
+ }
+ 
++void IbWriter::set_graphics_bindless(uint32_t slot, uint64_t va, const NmResourceToken &token) {
++    if (slot < 8u && bindless_safe_enabled()) {
++        gfx_bindless_va_[slot] = va;
++        gfx_bindless_tokens_[slot] = token;
++    }
++}
++
+ NmEmitStatus IbWriter::emit_pkt4(uint32_t reg, const uint32_t *values, uint32_t count) {
+     // pm4_pkt4_hdr takes uint16_t reg offset; reject reg > 0xFFFFu instead of silently truncating.
+     if (reg == 0 || reg > 0xFFFFu || count == 0 || count >= 0x7Fu || !values) {
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index 20401c4..c6dd06a 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -5246,6 +5246,27 @@ bool unbound_mrt_enabled() {
+ std::atomic<uint64_t> g_pm4_t1_unbound_mrt_binds{0};       // pipeline binds with at least one output masked off
+ std::atomic<uint64_t> g_pm4_t1_unbound_mrt_sds_skips{0};   // of those, binds whose pre-baked SDS was replaced
+ 
++// T1 R2 (UniXNU/NativeMetal 6790a6d, BSD-2-Clause-Patent, method; written fresh): graphics bindless bases survive IB1 splits.
++// A840 only; code default 0; NATIVE_METAL_BINDLESS_SAFE=1 (boot word nm-bindless-safe=1, bridged in the ObjC runtime, which
++// also gates the other parts of the word) turns it on. Off, and on every A7XX stream, the stream is the old stream.
++bool bindless_safe_enabled() {
++    if constexpr (!nm::kPm4Gen8) {
++        return false;
++    } else {
++        static const bool enabled = []() {
++            const char *env = std::getenv("NATIVE_METAL_BINDLESS_SAFE");
++            return env && env[0] == '1';
++        }();
++        return enabled;
++    }
++}
++std::atomic<uint64_t> g_pm4_t1_bindless_restores{0};       // continuation segments that re-emitted graphics bindless bases
++std::atomic<uint64_t> g_pm4_t1_bindless_slots{0};          // bases written again in those segments
++void bindless_safe_count_restore(uint32_t slots) {
++    g_pm4_t1_bindless_restores.fetch_add(1u, std::memory_order_relaxed);
++    g_pm4_t1_bindless_slots.fetch_add(slots, std::memory_order_relaxed);
++}
++
+ void unbound_mrt_count_bind(bool had_sds) {
+     g_pm4_t1_unbound_mrt_binds.fetch_add(1u, std::memory_order_relaxed);
+     if (had_sds) g_pm4_t1_unbound_mrt_sds_skips.fetch_add(1u, std::memory_order_relaxed);
+@@ -5257,9 +5278,11 @@ void unbound_mrt_count_bind(bool had_sds) {
+ extern "C" void nm_pm4_a8xx_get_t1_stats(NmPm4T1Stats *out_stats) {
+     if (!out_stats) return;
+     out_stats->unbound_mrt_enabled = nm::pm4::unbound_mrt_enabled() ? 1u : 0u;
+-    out_stats->reserved = 0u;
++    out_stats->bindless_safe_enabled = nm::pm4::bindless_safe_enabled() ? 1u : 0u;
+     out_stats->unbound_mrt_binds = nm::pm4::g_pm4_t1_unbound_mrt_binds.load(std::memory_order_relaxed);
+     out_stats->unbound_mrt_sds_skips = nm::pm4::g_pm4_t1_unbound_mrt_sds_skips.load(std::memory_order_relaxed);
++    out_stats->bindless_restores = nm::pm4::g_pm4_t1_bindless_restores.load(std::memory_order_relaxed);
++    out_stats->bindless_slots_restored = nm::pm4::g_pm4_t1_bindless_slots.load(std::memory_order_relaxed);
+ }
+ 
+ extern "C" void nm_pm4_a8xx_get_binvs_stats(NmPm4BinvsStats *out_stats) {
+diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h b/cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h
+index 1214462..5de2abe 100644
+--- a/cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h
++++ b/cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h
+@@ -55,6 +55,9 @@ NmEmitStatus nm_a8xx_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
+                                                 uint32_t out_dwords[16]);
+ NmEmitStatus nm_a8xx_pack_texture_descriptor(const NmA740TextureDescParams *params, uint32_t out_dwords[16]);
+ 
++/* T1 R2: the legal empty texture (A8XX layout; the A7XX one is nm_a740_pack_null_texture_descriptor). */
++NmEmitStatus nm_a8xx_pack_null_texture_descriptor(uint32_t out_dwords[16]);
++
+ /* A8XX sampler / UBO / SSBO descriptors (pm4-a830 packers). */
+ NmEmitStatus nm_a8xx_pack_sampler_descriptor(const NmA740SamplerDescParams *params, uint32_t out_dwords[16]);
+ /* iceland NMF3 (NM_A840_BORDER): one 128-byte TPL1 border-colour table entry (pm4-a830 packer). */
+@@ -82,6 +85,10 @@ static inline NmEmitStatus nm_chip_pack_texture_descriptor(uint32_t chip_id, con
+     return nm_chip_is_gen8(chip_id) ? nm_a8xx_pack_texture_descriptor(params, out_dwords)
+                                     : nm_a740_pack_texture_descriptor(params, out_dwords);
+ }
++static inline NmEmitStatus nm_chip_pack_null_texture_descriptor(uint32_t chip_id, uint32_t out_dwords[16]) {
++    return nm_chip_is_gen8(chip_id) ? nm_a8xx_pack_null_texture_descriptor(out_dwords)
++                                    : nm_a740_pack_null_texture_descriptor(out_dwords);
++}
+ static inline NmEmitStatus nm_chip_pack_sampler_descriptor(uint32_t chip_id, const NmA740SamplerDescParams *params,
+                                                            uint32_t out_dwords[16]) {
+     return nm_chip_is_gen8(chip_id) ? nm_a8xx_pack_sampler_descriptor(params, out_dwords)
+diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+index 51251fa..5a2d314 100644
+--- a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
++++ b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+@@ -153,12 +153,16 @@ void nm_pm4_a8xx_get_binvs_stats(NmPm4BinvsStats *out_stats);
+ /* T1 R1: pipeline colour outputs whose attachment the render pass leaves nil. unbound_mrt_enabled:
+  * NATIVE_METAL_UNBOUND_MRT=1 (boot word nm-unbound-mrt=1; default 0). unbound_mrt_binds: pipeline binds that emitted at
+  * least one such output as "no format"; unbound_mrt_sds_skips: of those, binds whose pre-baked draw-state group was
+- * replaced by inline state. Lifetime counters, never reset. */
++ * replaced by inline state. T1 R2: bindless_safe_enabled: NATIVE_METAL_BINDLESS_SAFE=1 (boot word nm-bindless-safe=1);
++ * bindless_restores: continuation IB1 segments that wrote the pass's graphics bindless bases again; bindless_slots_restored:
++ * the bases written in those. Lifetime counters, never reset. */
+ typedef struct NmPm4T1Stats {
+     uint32_t unbound_mrt_enabled;
+-    uint32_t reserved;
++    uint32_t bindless_safe_enabled;
+     uint64_t unbound_mrt_binds;
+     uint64_t unbound_mrt_sds_skips;
++    uint64_t bindless_restores;
++    uint64_t bindless_slots_restored;
+ } NmPm4T1Stats;
+ void nm_pm4_a8xx_get_t1_stats(NmPm4T1Stats *out_stats);
+ /* W7 G28: the binning-pass immutable state (emit_render_pipeline_state_binning_immutable) of a pipeline, the
+diff --git a/cpp/pm4-a8xx/src/descriptors_a8xx.cpp b/cpp/pm4-a8xx/src/descriptors_a8xx.cpp
+index ff8a958..da26541 100644
+--- a/cpp/pm4-a8xx/src/descriptors_a8xx.cpp
++++ b/cpp/pm4-a8xx/src/descriptors_a8xx.cpp
+@@ -177,6 +177,24 @@ NmEmitStatus nm_a8xx_texture_descriptor_from_a6xx(const uint32_t a6[16], uint64_
+     return NM_EMIT_OK;
+ }
+ 
++NmEmitStatus nm_a8xx_pack_null_texture_descriptor(uint32_t out_dwords[16]) {
++    if (!out_dwords) return NM_EMIT_ERR_INVALID_ARGUMENT;
++    std::memset(out_dwords, 0, NM_A740_BINDLESS_DESC_BYTES);
++    // T1 R2: the empty buffer texture of the A6XX packer in the A8XX layout (same placement as the buffer branch of
++    // nm_a8xx_texture_descriptor_from_a6xx: type in word 1, extent and samples in word 2, format / swap / swizzle in
++    // word 3, linear tile in word 4). Zero extent, element address 0, every channel swizzled to zero.
++    out_dwords[1] = A8XX_TEX_MEMOBJ_1_TYPE(A6XX_TEX_BUFFER);
++    out_dwords[2] = A8XX_TEX_MEMOBJ_2_SAMPLES(MSAA_ONE);
++    out_dwords[3] = A8XX_TEX_MEMOBJ_3_FMT(FMT6_8_8_8_8_UNORM) |
++                    A8XX_TEX_MEMOBJ_3_SWAP(WZYX) |
++                    A8XX_TEX_MEMOBJ_3_SWIZ_X(A8XX_SWIZ_ZERO) |
++                    A8XX_TEX_MEMOBJ_3_SWIZ_Y(A8XX_SWIZ_ZERO) |
++                    A8XX_TEX_MEMOBJ_3_SWIZ_Z(A8XX_SWIZ_ZERO) |
++                    A8XX_TEX_MEMOBJ_3_SWIZ_W(A8XX_SWIZ_ZERO);
++    out_dwords[4] = A8XX_TEX_MEMOBJ_4_TILE_MODE(TILE6_LINEAR);
++    return NM_EMIT_OK;
++}
++
+ NmEmitStatus nm_a8xx_pack_texture_descriptor_ex(const NmA740TextureDescParams *params,
+                                                 const uint8_t swizzle_rgba[4],
+                                                 float min_lod_clamp,
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index abd47a0..80484ee 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -3946,8 +3946,55 @@ void test_unbound_mrt(bool on) {
+     }
+ }
+ 
++// T1 R2 bindless safety (NATIVE_METAL_BINDLESS_SAFE=1, boot word nm-bindless-safe=1; default off). The packers of the legal
++// empty texture are word-independent; the stats report the word; with the word off (or on, in a stream that does not split
++// an IB1) a pass emits the same stream as before.
++void test_bindless_safe(bool on) {
++    constexpr uint32_t kA840 = 0x44050a31u;
++    uint32_t a6[16], a8[16];
++    for (uint32_t i = 0; i < 16; ++i) a6[i] = a8[i] = 0xdeadbeefu;
++    CHECK(nm_a740_pack_null_texture_descriptor(a6) == NM_EMIT_OK, "A7XX null texture packs");
++    CHECK(nm_a8xx_pack_null_texture_descriptor(a8) == NM_EMIT_OK, "A8XX null texture packs");
++    CHECK(nm_chip_pack_null_texture_descriptor(kA840, a8) == NM_EMIT_OK, "per-chip null texture packs (A840)");
++    // A6XX words: format 8_8_8_8 UNORM, every swizzle ZERO, buffer type, no base address, no extent.
++    CHECK(((a6[0] & A6XX_TEX_MEMOBJ_0_FMT__MASK) >> A6XX_TEX_MEMOBJ_0_FMT__SHIFT) == static_cast<uint32_t>(FMT6_8_8_8_8_UNORM),
++          "A7XX null texture: format word0 0x%08x", a6[0]);
++    CHECK(((a6[0] & A6XX_TEX_MEMOBJ_0_SWIZ_X__MASK) >> A6XX_TEX_MEMOBJ_0_SWIZ_X__SHIFT) == static_cast<uint32_t>(A6XX_TEX_ZERO) &&
++          ((a6[0] & A6XX_TEX_MEMOBJ_0_SWIZ_W__MASK) >> A6XX_TEX_MEMOBJ_0_SWIZ_W__SHIFT) == static_cast<uint32_t>(A6XX_TEX_ZERO),
++          "A7XX null texture: swizzles are ZERO (word0 0x%08x)", a6[0]);
++    CHECK(((a6[2] & A6XX_TEX_MEMOBJ_2_TYPE__MASK) >> A6XX_TEX_MEMOBJ_2_TYPE__SHIFT) == static_cast<uint32_t>(A6XX_TEX_BUFFER),
++          "A7XX null texture: type word2 0x%08x", a6[2]);
++    CHECK(a6[1] == 0u && a6[4] == 0u && a6[5] == 0u, "A7XX null texture: no extent, no base (w1 0x%x w4 0x%x w5 0x%x)", a6[1], a6[4], a6[5]);
++    for (uint32_t i = 6; i < 16; ++i) CHECK(a6[i] == 0u, "A7XX null texture: word %u is 0x%08x", i, a6[i]);
++    // A8XX: the A6XX descriptor above, re-encoded by the packer's own buffer-view path with an element address, is the
++    // null descriptor but for word 0 (the element address); everything else (type, extent, format, swizzles, tile) is equal.
++    uint32_t a8ref[16];
++    CHECK(nm_a8xx_texture_descriptor_from_a6xx(a6, 0x1000u, a8ref) == NM_EMIT_OK, "A8XX re-encode of the A7XX null texture");
++    CHECK(a8[0] == 0u && a8ref[0] == 0x1000u, "A8XX null texture: element address 0 (w0 0x%x, ref 0x%x)", a8[0], a8ref[0]);
++    CHECK(a8[3] != 0u, "A8XX null texture: format word is set");
++    for (uint32_t i = 1; i < 16; ++i) CHECK(a8[i] == a8ref[i], "A8XX null texture word %u is 0x%08x, the re-encoded A7XX one 0x%08x", i, a8[i], a8ref[i]);
++    NmPm4T1Stats s{};
++    nm_pm4_a8xx_get_t1_stats(&s);
++    CHECK(s.bindless_safe_enabled == (on ? 1u : 0u), "t1 stats bindless_safe_enabled %u want %u", s.bindless_safe_enabled, on ? 1u : 0u);
++    // A pass that does not split the IB1 re-emits nothing, word on or off.
++    NmPm4T1Stats b0{};
++    nm_pm4_a8xx_get_t1_stats(&b0);
++    Pass k{static_cast<uint32_t>(NM_RENDER_MODE_GMEM), 256, 256, 2, NM_LOAD_ACTION_CLEAR};
++    std::vector<uint32_t> words;
++    const NmEmitStatus st = emit(kA840, true, make_batch(k, true), &words);
++    NmPm4T1Stats b1{};
++    nm_pm4_a8xx_get_t1_stats(&b1);
++    CHECK(st == NM_EMIT_OK, "emit rc=%d [%s]", static_cast<int>(st), nm_pm4_a8xx_last_error_detail());
++    CHECK(b1.bindless_restores == b0.bindless_restores && b1.bindless_slots_restored == b0.bindless_slots_restored,
++          "a pass with one IB1 re-emitted bindless bases (%llu -> %llu)", static_cast<unsigned long long>(b0.bindless_restores),
++          static_cast<unsigned long long>(b1.bindless_restores));
++    std::printf("%-34s null texture A7XX w0 0x%08x w2 0x%08x, A8XX w1 0x%08x w3 0x%08x w4 0x%08x; stats word %u; restores +%llu\n",
++                on ? "bindless safe, word on" : "bindless safe, word off", a6[0], a6[2], a8[1], a8[3], a8[4], s.bindless_safe_enabled,
++                static_cast<unsigned long long>(b1.bindless_restores - b0.bindless_restores));
++}
++
+ int main(int argc, char **argv) {
+-    static const char *const kModes[] = {"on",        "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
++    static const char *const kModes[] = {"bsafe-on", "bsafe-off", "on",        "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
+                                          "fsync-on",  "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm",
+                                          "first-off", "first-2",    "vsc-on",    "vsc-off", "narrow-on", "narrow-off",
+                                          "lrzdir-on", "lrzdir-off", "perfctr-on", "perfctr-off", "dsres-on", "dsres-off",
+@@ -3964,7 +4011,7 @@ int main(int argc, char **argv) {
+         std::fprintf(stderr,
+                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+                      "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
+-                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off|ccuguard-on|ccuguard-off|genclear-on|genclear-off|binvs-on|binvs-off|unmrt-on|unmrt-off [batch-dir]\n",
++                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off|ccuguard-on|ccuguard-off|genclear-on|genclear-off|binvs-on|binvs-off|unmrt-on|unmrt-off|bsafe-on|bsafe-off [batch-dir]\n",
+                      argv[0]);
+         return 2;
+     }
+@@ -4282,6 +4329,18 @@ int main(int argc, char **argv) {
+                              : "old stream, output masks stay on, counters unchanged");
+         return 0;
+     }
++    // T1 R2: bsafe-on / bsafe-off (the caller sets NATIVE_METAL_BINDLESS_SAFE=1 for bsafe-on; read once per process).
++    const bool bsafe_on = std::strcmp(argv[1], "bsafe-on") == 0;
++    if (bsafe_on || std::strcmp(argv[1], "bsafe-off") == 0) {
++        test_bindless_safe(bsafe_on);
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: bindless safety %s: legal empty texture descriptors, stats report the word, a pass without an IB1 split is unchanged\n",
++                    argv[1]);
++        return 0;
++    }
+     const bool ccuguard_on = std::strcmp(argv[1], "ccuguard-on") == 0;
+     const bool ccuguard_off = std::strcmp(argv[1], "ccuguard-off") == 0;
+     if (ccuguard_on || ccuguard_off) {
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 2cc2c93..faeb02f 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1737,6 +1737,32 @@ static bool nm_v2_spec_keep_on(void) {
+     return on;
+ }
+ 
++// T1 R2 bindless safety (methods of UniXNU/NativeMetal dc1a084, 6790a6d and PR #83, BSD-2-Clause-Patent; written fresh,
++// descriptor words from our Mesa pin). One word for the parts that make a wrong or empty bindless slot harmless:
++// a texture's gpuHandle is its resource id (the Tier-2 heap slot) and not its address, the Tier-2 heaps hold a legal empty
++// texture / default sampler in slot 0, in every never-used slot and in every slot given back (never all zero = format NONE),
++// the AIR compiler clamps a dynamic Tier-2 slot to the heap size (cpp/air-to-nir, same env), the graphics bindless bases are
++// written again after an IB1 split (cpp/pm4-a740, same env), and the preamble pass no longer hoists loads off argument
++// buffers (cpp/air-to-nir, same env). Default off: boot word nm-bindless-safe=1 -> NATIVE_METAL_BINDLESS_SAFE=1 at dylib
++// load, or that env var for one process. Off, every one of those paths is the old path.
++static bool nm_v2_bindless_safe_on(void) {
++    static const bool on = []() {
++        const char *e = getenv("NATIVE_METAL_BINDLESS_SAFE");
++        return e && e[0] == '1';
++    }();
++    return on;
++}
++namespace nm_v2_t1 {
++static std::atomic<uint64_t> gBsHeapFills{0}, gBsSlotResets{0}, gBsHandleIds{0};
++}  // namespace nm_v2_t1
++static inline void nm_v2_t1_null_tex_desc(uint32_t out[16]) {
++    (void)nm_chip_pack_null_texture_descriptor(nm_v2_desc_chip(), out);
++}
++static inline void nm_v2_t1_null_smp_desc(uint32_t out[16]) {
++    const NmA740SamplerDescParams p{};
++    (void)nm_chip_pack_sampler_descriptor(nm_v2_desc_chip(), &p, out);
++}
++
+ // iceland NMNEXT 0017: after a fence wait that failed or timed out, ask the kernel what happened to the GPU and say it
+ // once in the unified log (at most 32 lines a process). The poll runs the FFI's reset when a restart failed (the
+ // registry follows the new address-space generation, in-flight batches are abandoned), so the next command buffer
+@@ -3877,6 +3903,13 @@ __attribute__((constructor)) static void nm_v2_spec_keep_bridge(void) {
+     if (getenv("NATIVE_METAL_SPEC_KEEP") == nullptr && nm_v2_boot_word_present("nm-spec-keep=1"))
+         setenv("NATIVE_METAL_SPEC_KEEP", "1", 0);
+ }
++// T1 R2 bindless safety (UniXNU/NativeMetal dc1a084 / 6790a6d / PR #83, BSD-2-Clause-Patent, methods; read here, by the A840
++// PM4 instance and by the AIR compiler). Default off until the tablet passes: on with the boot word nm-bindless-safe=1 ->
++// NATIVE_METAL_BINDLESS_SAFE=1 at dylib load, or that env var for one process.
++__attribute__((constructor)) static void nm_v2_bindless_safe_bridge(void) {
++    if (getenv("NATIVE_METAL_BINDLESS_SAFE") == nullptr && nm_v2_boot_word_present("nm-bindless-safe=1"))
++        setenv("NATIVE_METAL_BINDLESS_SAFE", "1", 0);
++}
+ // WB U8 scheduled-on-submit and the display hold (OnePlus Pad 2 Pro a372044 / aa226c1 and AdrenoMetal 6973c34, MIT,
+ // methods; our kernel's own selector, inbox/inst18wb/U8-SELECTOR.md). Default off until the tablet passes: on with the
+ // boot word nm-displayhold=1 -> NATIVE_METAL_DISPLAYHOLD=1 at dylib load, or that env var for one process. Needs the
+@@ -8893,6 +8926,9 @@ nmv2_ios_root_unlocked:
+                                 os_log(nm_v2_os_log(), "nmv2-t1-r1 unbound_mrt=%u masked_binds=%llu sds_skipped=%llu",
+                                        t1s.unbound_mrt_enabled, (unsigned long long)t1s.unbound_mrt_binds,
+                                        (unsigned long long)t1s.unbound_mrt_sds_skips);
++                                os_log(nm_v2_os_log(), "nmv2-t1-r2 pm4 bindless_safe=%u restores=%llu slots_restored=%llu",
++                                       t1s.bindless_safe_enabled, (unsigned long long)t1s.bindless_restores,
++                                       (unsigned long long)t1s.bindless_slots_restored);
+                                 static std::atomic<bool> sT1R1First{false};
+                                 if (t1s.unbound_mrt_binds != 0u && !sT1R1First.exchange(true, std::memory_order_relaxed)) {
+                                     os_log(nm_v2_os_log(),
+@@ -8918,6 +8954,14 @@ nmv2_ios_root_unlocked:
+                             // another thread had published first.
+                             os_log(nm_v2_os_log(), "nmv2-t1-r3b spec_keep=%u kept=%llu", nm_v2_spec_keep_on() ? 1u : 0u,
+                                    (unsigned long long)nm_v2_t1::gSpecKept.load(std::memory_order_relaxed));
++                            // T1 R2 (log only): the UI side of the bindless safety word. heap_fills = Tier-2 heaps filled with
++                            // the empty texture / default sampler at creation, slot_resets = slots given back that were
++                            // reset to it, handle_ids = texture gpuHandle reads answered with the resource id.
++                            os_log(nm_v2_os_log(), "nmv2-t1-r2 bindless_safe=%u heap_fills=%llu slot_resets=%llu handle_ids=%llu",
++                                   nm_v2_bindless_safe_on() ? 1u : 0u,
++                                   (unsigned long long)nm_v2_t1::gBsHeapFills.load(std::memory_order_relaxed),
++                                   (unsigned long long)nm_v2_t1::gBsSlotResets.load(std::memory_order_relaxed),
++                                   (unsigned long long)nm_v2_t1::gBsHandleIds.load(std::memory_order_relaxed));
+                             // W5 (patches 0161-): the state of each W5 word as this process sees it (log only).
+                             // binvs_strip (G28, landed in W7) is NATIVE_METAL_BINVS_STRIP; concurrent_bin (G29)
+                             // is 0 until its patch lands. Kept so the line has the planned shape.
+@@ -9618,6 +9662,15 @@ nmv2_ios_root_unlocked:
+             return NO;
+         }
+         memset(_tier2TexHeap.cpu_ptr, 0, (size_t)texBytes);
++        if (nm_v2_bindless_safe_on()) {
++            // T1 R2: every slot (slot 0 included) starts as a legal empty texture, not format NONE
++            uint32_t nullTex[16];
++            nm_v2_t1_null_tex_desc(nullTex);
++            for (uint32_t s = 0; s < kTier2MaxTexSlots; ++s) {
++                memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)s * 64ULL, nullTex, 64u);
++            }
++            nm_v2_t1::gBsHeapFills.fetch_add(1u, std::memory_order_relaxed);
++        }
+         _tier2TexNextSlot = 1u;
+         nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
+                                         _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
+@@ -9630,6 +9683,15 @@ nmv2_ios_root_unlocked:
+             return NO;
+         }
+         memset(_tier2SmpHeap.cpu_ptr, 0, (size_t)smpBytes);
++        if (nm_v2_bindless_safe_on()) {
++            // T1 R2: every sampler slot starts as the default sampler
++            uint32_t nullSmp[16];
++            nm_v2_t1_null_smp_desc(nullSmp);
++            for (uint32_t s = 0; s < kTier2MaxSmpSlots; ++s) {
++                memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)s * 64ULL, nullSmp, 64u);
++            }
++            nm_v2_t1::gBsHeapFills.fetch_add(1u, std::memory_order_relaxed);
++        }
+         _tier2SmpNextSlot = 1u;
+         nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
+                                         _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
+@@ -9647,6 +9709,14 @@ nmv2_ios_root_unlocked:
+         _tier2TexRetireQueue.pop_front();
+         if (_tier2TexHeap.token_id != 0 && _tier2TexHeap.cpu_ptr && s > 0u && s < 65536u) {
+             memset((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)s * 64ULL, 0, 64u);
++            if (nm_v2_bindless_safe_on()) {
++                uint32_t nullTex[16];
++                nm_v2_t1_null_tex_desc(nullTex);
++                memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)s * 64ULL, nullTex, 64u);
++                nm_v2_t1::gBsSlotResets.fetch_add(1u, std::memory_order_relaxed);
++                nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
++                                                _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
++            }
+             _tier2TexFreeSlots.push_back(s);
+         }
+     }
+@@ -9655,6 +9725,14 @@ nmv2_ios_root_unlocked:
+         _tier2SmpRetireQueue.pop_front();
+         if (_tier2SmpHeap.token_id != 0 && _tier2SmpHeap.cpu_ptr && s > 0u && s < 4096u) {
+             memset((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)s * 64ULL, 0, 64u);
++            if (nm_v2_bindless_safe_on()) {
++                uint32_t nullSmp[16];
++                nm_v2_t1_null_smp_desc(nullSmp);
++                memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)s * 64ULL, nullSmp, 64u);
++                nm_v2_t1::gBsSlotResets.fetch_add(1u, std::memory_order_relaxed);
++                nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
++                                                _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
++            }
+             _tier2SmpFreeSlots.push_back(s);
+         }
+     }
+@@ -9692,6 +9770,14 @@ nmv2_ios_root_unlocked:
+                 _tier2TexRetireQueue.push_back({submitted, slot});
+             } else {
+                 memset((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, 0, 64u);
++                if (nm_v2_bindless_safe_on()) {
++                    uint32_t nullTex[16];
++                    nm_v2_t1_null_tex_desc(nullTex);
++                    memcpy((uint8_t *)_tier2TexHeap.cpu_ptr + (uint64_t)slot * 64ULL, nullTex, 64u);
++                    nm_v2_t1::gBsSlotResets.fetch_add(1u, std::memory_order_relaxed);
++                    nm_v2_resource_mark_cpu_written(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
++                                                    _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
++                }
+                 _tier2TexFreeSlots.push_back(slot);
+             }
+         }
+@@ -9730,6 +9816,14 @@ nmv2_ios_root_unlocked:
+                 _tier2SmpRetireQueue.push_back({submitted, slot});
+             } else {
+                 memset((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)slot * 64ULL, 0, 64u);
++                if (nm_v2_bindless_safe_on()) {
++                    uint32_t nullSmp[16];
++                    nm_v2_t1_null_smp_desc(nullSmp);
++                    memcpy((uint8_t *)_tier2SmpHeap.cpu_ptr + (uint64_t)slot * 64ULL, nullSmp, 64u);
++                    nm_v2_t1::gBsSlotResets.fetch_add(1u, std::memory_order_relaxed);
++                    nm_v2_resource_mark_cpu_written(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
++                                                    _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
++                }
+                 _tier2SmpFreeSlots.push_back(slot);
+             }
+         }
+@@ -14653,6 +14747,11 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+     NMV2_LOCK_RAW(_purgeLock) { return _backingPurged ? 0ULL : _res.gpu_va; }
+ }
+ - (uint64_t)gpuHandle {
++    if (__builtin_expect(nm_v2_bindless_safe_on(), 0)) {
++        // T1 R2: the handle a shader reads back is the Tier-2 heap slot (the resource id), never an address
++        nm_v2_t1::gBsHandleIds.fetch_add(1u, std::memory_order_relaxed);
++        return [self gpuResourceID]._impl;
++    }
+     NMV2_LOCK_RAW(_purgeLock) { return _backingPurged ? 0ULL : _res.gpu_va; }
+ }
+ - (MTLResourceID)gpuResourceID {
+-- 
+2.43.0
+

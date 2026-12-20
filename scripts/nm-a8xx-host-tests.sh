@@ -82,6 +82,9 @@ NATIVE_METAL_GENERIC_CLEAR=1 "$W/a8xx_perf_rules_test" genclear-on 2>&1 | tee -a
 # Patch 0172 (T1 R1): pipeline colour outputs the render pass leaves nil, word off and on.
 "$W/a8xx_perf_rules_test" unmrt-off 2>&1 | tee -a "$log"
 NATIVE_METAL_UNBOUND_MRT=1 "$W/a8xx_perf_rules_test" unmrt-on 2>&1 | tee -a "$log"
+# Patch 0175 (T1 R2): the legal empty texture packers, the stats word, a pass without an IB1 split unchanged.
+"$W/a8xx_perf_rules_test" bsafe-off 2>&1 | tee -a "$log"
+NATIVE_METAL_BINDLESS_SAFE=1 "$W/a8xx_perf_rules_test" bsafe-on 2>&1 | tee -a "$log"
 
 # Patch 0032: the build tag in the AIR compiler revision (the disk shader cache's key and file header). air-to-nir's
 # real air_cache.cpp, built twice with two tags: the keys differ, a file written under tag A is refused (MISMATCH)

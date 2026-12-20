@@ -375,6 +375,15 @@ LICENSE-BASIS.md.
     (nm-spec-keep=1). No text is copied.
     Copyright (c) 2026, UniXNU contributors.
 
+39. Patch 0175 (T1 R2) takes the methods of UniXNU/NativeMetal commits dc1a084 and 6790a6d and pull request 83
+    (BSD-2-Clause-Patent, text below): a texture handle is its resource id, the Tier-2 descriptor heaps hold a legal
+    empty texture and the default sampler instead of zeros, a dynamic Tier-2 slot is clamped to the heap size in the
+    AIR compiler, the graphics bindless bases are written again after an IB1 split, and loads are not hoisted into
+    the shader preamble ahead of their guard. The descriptor words come from this project's pinned Mesa (MIT, the
+    A6XX and A8XX layouts). Written fresh; the LRZ part of pull request 83 is not taken; default off
+    (nm-bindless-safe=1). No text is copied.
+    Copyright (c) 2026, UniXNU contributors.
+
 Changes in patches/nativemetal-nm/0001-0059 (no 0013 and 0023 since 8 Dec 2026) are by the iceland project,
 except patch 0036, which is the commit of item 14 by its own author (patch 0001 imports item 2; patch 0025
 ports item 6; patches 0048-0050 restore item 20's code of item 1), and are offered
