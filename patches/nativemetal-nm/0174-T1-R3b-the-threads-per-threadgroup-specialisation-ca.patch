@@ -1,0 +1,129 @@
+From 0f00cf7ce79ccafc6be30ce46932d6d77bee15be Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:35:47 +0200
+Subject: [PATCH 174/175] T1 R3b: the threads-per-threadgroup specialisation
+ cache keeps its first entry (nm-spec-keep, default 0)
+
+Method of UniXNU/NativeMetal 2c77683 (BSD-2-Clause-Patent), the use-after-free
+guard of its spec cache, written fresh for the A840 tree's
+_specializedPipelineForThreadsPerThreadgroup:.
+
+Two threads that dispatch the same compute pipeline with the same
+threads-per-threadgroup both compile the specialisation and both stored it
+under one key. The second store replaced the first pipeline in the cache and
+released it while the thread that got it back was still encoding with it (a
+compute encoder keeps an unretained pointer to the last pipeline it emitted
+bindless state for, _lastCsBindlessPso). With the word on a
+result that finds an entry already published is dropped and the published
+pipeline is used, so a cached pipeline is never replaced.
+
+The other parts the survey listed for 2c77683 need nothing here and are
+recorded in the T1 report: the WFI-dedup flag reset is already in
+IbWriter::emit_context_reg_bunch (W12 G11), the MTLB container scan does not
+exist in this tree (the FAT slice walk is bounds checked), and
+NMV2Library._functions is only written while a library is being built,
+before it is returned.
+
+Default off: boot word nm-spec-keep=1 -> NATIVE_METAL_SPEC_KEEP=1 at dylib
+load, or that env var for one process.
+
+Log (subsystem org.unixnu.nativemetal): the periodic nmv2-t1-r3b spec_keep=
+kept= line and, for the first drop and every 64th, nmv2-t1-r3b spec cache kept
+the first entry.
+---
+ .../NativeAdrenoMetalV2.mm                    | 42 ++++++++++++++++++-
+ 1 file changed, 41 insertions(+), 1 deletion(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index bd30c19..2cc2c93 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1713,6 +1713,7 @@ static void nm_v2_we1_first_problem(const char *domain, long code, const char *t
+ // NATIVE_METAL_COMMIT_WAIT=1 at dylib load, or that env var for one process.
+ namespace nm_v2_t1 {
+ static std::atomic<uint64_t> gCommitWaits{0}, gCommitWaitTimeouts{0}, gCommitWaitNs{0};
++static std::atomic<uint64_t> gSpecKept{0};   // T1 R3b
+ }  // namespace nm_v2_t1
+ static bool nm_v2_commit_wait_on(void) {
+     static const bool on = []() {
+@@ -1722,6 +1723,20 @@ static bool nm_v2_commit_wait_on(void) {
+     return on;
+ }
+ 
++// T1 R3b the threads-per-threadgroup specialisation cache keeps the first published pipeline (UniXNU/NativeMetal 2c77683,
++// BSD-2-Clause-Patent, method; written fresh). Two threads that compile the same specialisation both stored their result
++// under the same key; the second store dropped the first pipeline while the thread that got it back was still encoding with
++// it (the encoder keeps a raw pointer to its pipeline). With the word on a result that finds an entry already published
++// is dropped and the published pipeline is used. Default off: boot word nm-spec-keep=1 -> NATIVE_METAL_SPEC_KEEP=1 at dylib
++// load, or that env var for one process.
++static bool nm_v2_spec_keep_on(void) {
++    static const bool on = []() {
++        const char *e = getenv("NATIVE_METAL_SPEC_KEEP");
++        return e && e[0] == '1';
++    }();
++    return on;
++}
++
+ // iceland NMNEXT 0017: after a fence wait that failed or timed out, ask the kernel what happened to the GPU and say it
+ // once in the unified log (at most 32 lines a process). The poll runs the FFI's reset when a restart failed (the
+ // registry follows the new address-space generation, in-flight batches are abandoned), so the next command buffer
+@@ -3855,6 +3870,13 @@ __attribute__((constructor)) static void nm_v2_commit_wait_bridge(void) {
+     if (getenv("NATIVE_METAL_COMMIT_WAIT") == nullptr && nm_v2_boot_word_present("nm-commit-wait=1"))
+         setenv("NATIVE_METAL_COMMIT_WAIT", "1", 0);
+ }
++// T1 R3b the specialisation cache keeps its first entry (UniXNU/NativeMetal 2c77683, BSD-2-Clause-Patent, method). Default
++// off until the tablet passes: on with the boot word nm-spec-keep=1 -> NATIVE_METAL_SPEC_KEEP=1 at dylib load, or that env
++// var for one process.
++__attribute__((constructor)) static void nm_v2_spec_keep_bridge(void) {
++    if (getenv("NATIVE_METAL_SPEC_KEEP") == nullptr && nm_v2_boot_word_present("nm-spec-keep=1"))
++        setenv("NATIVE_METAL_SPEC_KEEP", "1", 0);
++}
+ // WB U8 scheduled-on-submit and the display hold (OnePlus Pad 2 Pro a372044 / aa226c1 and AdrenoMetal 6973c34, MIT,
+ // methods; our kernel's own selector, inbox/inst18wb/U8-SELECTOR.md). Default off until the tablet passes: on with the
+ // boot word nm-displayhold=1 -> NATIVE_METAL_DISPLAYHOLD=1 at dylib load, or that env var for one process. Needs the
+@@ -8892,6 +8914,10 @@ nmv2_ios_root_unlocked:
+                                        (unsigned long long)nm_v2_t1::gCommitWaitTimeouts.load(std::memory_order_relaxed),
+                                        (unsigned long long)((t1n >= 2) ? t1v[1] : 0ULL));
+                             }
++                            // T1 R3b (log only): concurrent specialisation compiles whose result was dropped for the entry
++                            // another thread had published first.
++                            os_log(nm_v2_os_log(), "nmv2-t1-r3b spec_keep=%u kept=%llu", nm_v2_spec_keep_on() ? 1u : 0u,
++                                   (unsigned long long)nm_v2_t1::gSpecKept.load(std::memory_order_relaxed));
+                             // W5 (patches 0161-): the state of each W5 word as this process sees it (log only).
+                             // binvs_strip (G28, landed in W7) is NATIVE_METAL_BINVS_STRIP; concurrent_bin (G29)
+                             // is 0 until its patch lands. Kept so the line has the planned shape.
+@@ -20926,16 +20952,30 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice>
+         [specPso isKindOfClass:[NMV2ComputePipelineState class]]
+             ? (NMV2ComputePipelineState *)specPso
+             : nil;
++    NMV2ComputePipelineState *keptEntry = nil;   // T1 R3b: set when another thread published this key first
++    BOOL keptExisting = NO;
+     NMV2_LOCK(self) {
+         if (!_tpgSpecCache) {
+             _tpgSpecCache = [[NSMutableDictionary alloc] initWithCapacity:4];
+         }
+-        if (result) {
++        id existing = __builtin_expect(nm_v2_spec_keep_on(), 0) ? _tpgSpecCache[key] : nil;
++        if (existing) {
++            keptExisting = YES;
++            keptEntry = [existing isKindOfClass:[NMV2ComputePipelineState class]] ? (NMV2ComputePipelineState *)existing : nil;
++        } else if (result) {
+             _tpgSpecCache[key] = result;
+         } else {
+             _tpgSpecCache[key] = [NSNull null];
+         }
+     }
++    if (keptExisting) {
++        const uint64_t n = nm_v2_t1::gSpecKept.fetch_add(1u, std::memory_order_relaxed) + 1u;
++        if (n == 1u || (n & 63u) == 0u) {
++            os_log(nm_v2_os_log(), "nmv2-t1-r3b spec cache kept the first entry, a concurrent compile was dropped (#%llu)",
++                   (unsigned long long)n);
++        }
++        return keptEntry ?: self;
++    }
+     if (result) {
+         const char *fnName = (_function && _function->_name) ? _function->_name.UTF8String : "<unnamed>";
+         nm_v2_diag_logf("CS-TPG-SPEC fn=%s tpg=(%lu,%lu,%lu) regs=%u->%u pvt=%u->%u instr=%u->%u thr=%u->%u",
+-- 
+2.43.0
+
