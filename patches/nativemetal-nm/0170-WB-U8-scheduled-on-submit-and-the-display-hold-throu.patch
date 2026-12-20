@@ -1,0 +1,635 @@
+From af3bd07ac4c827dd2e1a16dfb481be8799193598 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 03:34:08 +0200
+Subject: [PATCH] WB U8: scheduled-on-submit and the display hold through our
+ kernel's method 22 (nm-displayhold, default 0)
+
+Methods of OnePlus Pad 2 Pro a372044 (displayhold, scheduled-on-submit for
+presenting commits) and aa226c1 (per-command-buffer scheduled-on-submit
+option), and AdrenoMetal 6973c34 (native display writes scheduled after
+the driver submission), all MIT. The code is written fresh; the kernel
+call is our own method 22 of the 0x4147 user client (open type and
+selector 17 of the references are not used), defined in the kernel
+lane's U8-SELECTOR contract.
+
+Userland (NativeAdrenoMetalV2.mm), WindowServer only, word on only:
+1. commitAndWaitUntilSubmitted, presentDrawable (every variant) and
+   addScheduledHandler mark the command buffer scheduled-on-submit. NMV2
+   already reports Scheduled only after the kernel submission, so the
+   mark adds no wait; it is what a hold may be taken for.
+2. On the display thread (main thread / ws_main_thread), a marked,
+   GPU-bearing command buffer with no event waits and no capture write
+   takes a ticket (TAKE), commits through the submit queue and returns
+   before the submission. The next held commit first waits (at most
+   40 ms) until the previous one was submitted.
+3. Right after the frame's last kernel submission the ticket ends (END,
+   bound to the frame's fence); a failed or never-submitted command
+   buffer abandons it (ABANDON) in the completion path. A refused TAKE
+   (no resources, not ready) waits as before and counts a sync fallback;
+   Unsupported or BadArgument (kernel word iceagx_dhold off) turns the
+   hold off for the process, so every commit waits as before.
+4. The kernel contract gives Query flag 1024 to the hold, the value
+   NM_ABI_FLAG_WS_MARK already has; the compositor mark (log only) stays
+   off while the word is on, and the hold does not read the flag (the
+   first TAKE is the probe).
+
+Rust: method 22 (abi.rs display_hold ops, NativeAdrenoAbiDisplayHold /
+NativeAdrenoAbiU64Reply, 16 and 8 bytes), XnuAdrenoBackend::display_hold,
+the mock kernel's answer (off by default, like an older kernel), and
+FFI nm_v2_device_display_hold with the raw IOReturn of a refusal.
+
+Default off: boot word nm-displayhold=1 -> NATIVE_METAL_DISPLAYHOLD=1 at
+dylib load, or that env var for one process; the kernel needs
+iceagx_dhold=1 as well. Off, no code path changes.
+Logs: nmv2-wb-dh (kernel offers / not offered / first 8 events, then every
+1024th) and the periodic nmv2-wb-dh line (on, state, marked, taken, ended,
+abandoned, sync, refused, lost, pace_timeouts).
+
+Checked on the PC: backend-xnu-adreno host tests (27, including the new
+ticket cycle test) and a host-mock build of the FFI pass; the .mm needs
+the macOS SDK, so its build is the runner's.
+---
+ .../NativeAdrenoMetalV2.mm                    | 179 +++++++++++++++++-
+ objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h   |   4 +
+ rust/backend-xnu-adreno/src/abi.rs            |  34 ++++
+ rust/backend-xnu-adreno/src/lib.rs            |  49 ++++-
+ rust/backend-xnu-adreno/src/transport.rs      |  70 +++++++
+ rust/native-metal-v2-ffi/src/lib.rs           |  44 +++++
+ 6 files changed, 378 insertions(+), 2 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 5b32e1b..c85dc18 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1629,6 +1629,55 @@ private:
+ static NMV2QueuePrioAgg gNMV2QueuePrioAgg;
+ static std::mutex gNMV2QueuePrioLock;
+ 
++// WB U8 display hold, process side. With nm-displayhold=1 the render server's display thread (WindowServer main thread)
++// takes a ticket from our kernel before a commitAndWaitUntilSubmitted, commits through the submit queue and returns before
++// the driver has the frame's work, so Core Animation's next frame overlaps the runtime's work of this one. The kernel's
++// display does not take a swap's fence while a ticket older than that swap is open; the ticket ends (bound to this
++// frame's fence) right after the frame's last kernel submission, or is abandoned when the command buffer fails or
++// completes without one. Method 22 of the kernel's ABI (rust/backend-xnu-adreno abi.rs, op codes display_hold::*).
++// A kernel that does not offer the hold (word iceagx_dhold off) refuses the first take: the process then stays on the
++// synchronous commit for good. NMV2 already reports Scheduled only after the kernel submission, so scheduled-on-submit
++// itself needs no new wait here; the flag marks the command buffers the hold may be used for (commitAndWaitUntilSubmitted,
++// presentDrawable, addScheduledHandler set it).
++namespace nm_v2_dh {
++static constexpr int32_t kIoUnsupported = (int32_t)0xe00002c7, kIoBadArgument = (int32_t)0xe00002c2,
++                         kIoNotFound = (int32_t)0xe00002f0, kIoTimeout = (int32_t)0xe00002d6;
++static std::atomic<int32_t> gState{0};   // 0 not asked yet, 1 the kernel offers the hold, -1 it does not (or refused for good)
++static std::atomic<uint64_t> gMarked{0}, gTaken{0}, gEnded{0}, gAbandoned{0}, gSync{0}, gRefused{0}, gLost{0}, gPaceTimeouts{0};
++static std::mutex gPrevLock;
++static __strong id gPrev;   // the last command buffer that returned before its submission
++}  // namespace nm_v2_dh
++static bool nm_v2_dh_on(void) {
++    static const bool on = []() {
++        const char *prog = getprogname();
++        const char *e = getenv("NATIVE_METAL_DISPLAYHOLD");
++        return prog && strcmp(prog, "WindowServer") == 0 && e && e[0] == '1';
++    }();
++    return on;
++}
++// The thread whose commits are the frame the swap shows next: macOS WindowServer's main thread (ws_main_thread), or a
++// Core Animation display thread.
++static bool nm_v2_dh_display_thread(void) {
++    static thread_local int answer = -1;
++    if (answer < 0) {
++        char name[64] = {};
++        (void)pthread_getname_np(pthread_self(), name, sizeof(name));
++        answer = (pthread_main_np() != 0 || !strncmp(name, "ws_main_thread", 14) ||
++                  !strncmp(name, "com.apple.coreanimation.display.", 32)) ? 1 : 0;
++    }
++    return answer == 1;
++}
++static void nm_v2_dh_log(const char *what, uint64_t ticket, int32_t io) {
++    static std::atomic<uint32_t> sCount{0};
++    const uint32_t n = sCount.fetch_add(1u, std::memory_order_relaxed);
++    if (n >= 8u && (n & 1023u) != 0u) return;
++    os_log(nm_v2_os_log(), "nmv2-wb-dh %{public}s ticket=%llu io=0x%x (%llu taken, %llu ended, %llu abandoned, %llu sync)", what,
++           (unsigned long long)ticket, (unsigned)io, (unsigned long long)nm_v2_dh::gTaken.load(std::memory_order_relaxed),
++           (unsigned long long)nm_v2_dh::gEnded.load(std::memory_order_relaxed),
++           (unsigned long long)nm_v2_dh::gAbandoned.load(std::memory_order_relaxed),
++           (unsigned long long)nm_v2_dh::gSync.load(std::memory_order_relaxed));
++}
++
+ // iceland NMNEXT 0017: after a fence wait that failed or timed out, ask the kernel what happened to the GPU and say it
+ // once in the unified log (at most 32 lines a process). The poll runs the FFI's reset when a restart failed (the
+ // registry follows the new address-space generation, in-flight batches are abandoned), so the next command buffer
+@@ -1853,7 +1902,9 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
+     // (NM_ABI_FLAG_WS_MARK), so an older kernel never sees it and an older NM sends none to a newer kernel.
+     // Method: onepluspad-2pro-macos turnip 0013 (DWV_SUBMITQUEUE_DEADLINE on the compositor's queue, MIT); only the mark
+     // is taken here, the host-side floor is not. Built in (1); off: boot word nm-wsmark=0 or NATIVE_METAL_DISABLE_WS_MARK=1.
+-    if (prog && strcmp(prog, "WindowServer") == 0 &&
++    // WB U8: the kernel's contract gives Query flag 1024 to the display hold, which NM_ABI_FLAG_WS_MARK also uses, so the
++    // compositor mark (log only) stays off while nm-displayhold=1 is on.
++    if (prog && strcmp(prog, "WindowServer") == 0 && !nm_v2_dh_on() &&
+         nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_WS_MARK", "nm-wsmark=0")) {
+         (void)nm_v2_device_set_ws_mark(_dev, 1u);
+     }
+@@ -3739,6 +3790,14 @@ __attribute__((constructor)) static void nm_v2_encode_sched_bridge(void) {
+     if (getenv("NATIVE_METAL_ENCODE_SCHED") == nullptr && nm_v2_boot_word_present("nm-encode-sched=1"))
+         setenv("NATIVE_METAL_ENCODE_SCHED", "1", 0);
+ }
++// WB U8 scheduled-on-submit and the display hold (OnePlus Pad 2 Pro a372044 / aa226c1 and AdrenoMetal 6973c34, MIT,
++// methods; our kernel's own selector, inbox/inst18wb/U8-SELECTOR.md). Default off until the tablet passes: on with the
++// boot word nm-displayhold=1 -> NATIVE_METAL_DISPLAYHOLD=1 at dylib load, or that env var for one process. Needs the
++// kernel word iceagx_dhold=1 too; without it the first take is refused and every commit waits as before.
++__attribute__((constructor)) static void nm_v2_displayhold_bridge(void) {
++    if (getenv("NATIVE_METAL_DISPLAYHOLD") == nullptr && nm_v2_boot_word_present("nm-displayhold=1"))
++        setenv("NATIVE_METAL_DISPLAYHOLD", "1", 0);
++}
+ // W7 G28 3/3 (word on only): render pipelines whose binning pass runs ir3's stripped binning VS, those that keep
+ // the full VS there (the stripped variant failed the producer's rule), and binning compiles that failed.
+ static std::atomic<uint64_t> g_nm_v2_binvs_strip_used{0};
+@@ -8722,6 +8781,17 @@ nmv2_ios_root_unlocked:
+                                    nm_v2_rt_sync::gEncodeSchedRef.adopted.load(std::memory_order_relaxed),
+                                    nm_v2_rt_sync::gEncodeSchedRef.refused.load(std::memory_order_relaxed),
+                                    g_nmv2_wb_qprio_forwards.load(std::memory_order_relaxed));
++                            os_log(nm_v2_os_log(),
++                                   "nmv2-wb-dh on=%u state=%d marked=%llu taken=%llu ended=%llu abandoned=%llu sync=%llu refused=%llu lost=%llu pace_timeouts=%llu",
++                                   nm_v2_dh_on() ? 1u : 0u, (int)nm_v2_dh::gState.load(std::memory_order_relaxed),
++                                   (unsigned long long)nm_v2_dh::gMarked.load(std::memory_order_relaxed),
++                                   (unsigned long long)nm_v2_dh::gTaken.load(std::memory_order_relaxed),
++                                   (unsigned long long)nm_v2_dh::gEnded.load(std::memory_order_relaxed),
++                                   (unsigned long long)nm_v2_dh::gAbandoned.load(std::memory_order_relaxed),
++                                   (unsigned long long)nm_v2_dh::gSync.load(std::memory_order_relaxed),
++                                   (unsigned long long)nm_v2_dh::gRefused.load(std::memory_order_relaxed),
++                                   (unsigned long long)nm_v2_dh::gLost.load(std::memory_order_relaxed),
++                                   (unsigned long long)nm_v2_dh::gPaceTimeouts.load(std::memory_order_relaxed));
+                             // W5 (patches 0161-): the state of each W5 word as this process sees it (log only).
+                             // binvs_strip (G28, landed in W7) is NATIVE_METAL_BINVS_STRIP; concurrent_bin (G29)
+                             // is 0 until its patch lands. Kept so the line has the planned shape.
+@@ -12121,6 +12191,8 @@ struct NMV2RenderSlotTable {
+     BOOL _countedDeferredPresent;
+     std::vector<uint32_t> _scheduledPresentTokens;  // S18 F172: drawable token ids this CB registered as in flight (scheduled present)
+     BOOL _hasDirectCaptureWrite;                    // S18 F160: this CB writes a linear capture IOSurface (WindowServer / replayd)
++    BOOL _scheduledOnSubmit;                        // WB U8: marked by commitAndWaitUntilSubmitted / presentDrawable / addScheduledHandler
++    std::atomic<uint64_t> _holdTicket;              // WB U8: the display-hold ticket this CB holds (0 = none)
+     BOOL _hasGpuCommands;
+     BOOL _curBatchHasGpuBufferWrite;
+     BOOL _hasEventWaits;
+@@ -12179,6 +12251,10 @@ struct NMV2RenderSlotTable {
+ - (NMV2TransientBO *)_allocDescArenaSliceBytes:(size_t)poolBytes
+                                      outOffset:(uint64_t *)outOffset;
+ - (void)_executeCommitOnSubmitQueue;
++- (void)_markScheduledOnSubmit;                  // WB U8
++- (BOOL)_displayHoldTake;                        // WB U8: YES with a ticket
++- (void)_displayHoldPace;                        // WB U8
++- (void)_displayHoldRelease:(BOOL)submitted;     // WB U8: end (submitted) or abandon an open ticket
+ - (void)_runCommitTimeUboCopies;
+ - (void)_applyResidencySetsBeforeCommit:(NSArray<NMV2ResidencySet *> *)queueSets;
+ - (void)_useResidencySetNow:(NMV2ResidencySet *)rs;
+@@ -21979,6 +22055,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
+     cb->_lastDirectAccIdx[3] = SIZE_MAX;
+     cb->_waitCond = [[NSCondition alloc] init];
+     cb->_submitDoneAtomic.store(false, std::memory_order_relaxed);
++    cb->_holdTicket.store(0u, std::memory_order_relaxed);   // WB U8
+     if (nm_v2_batch_create(st->_dev, &cb->_batch) != NM_V2_OK) {
+         return nil;
+     }
+@@ -22455,6 +22532,7 @@ static void nm_v2_residency_latch_gpu_written(NSArray<id<MTLAllocation>> *allocs
+ }
+ - (void)addScheduledHandler:(MTLCommandBufferHandler)block {
+     if (!block) return;
++    [self _markScheduledOnSubmit];
+     MTLCommandBufferHandler copied = [block copy];
+     BOOL launchDrainer = NO;
+     dispatch_queue_t cbQ = nil;
+@@ -22501,6 +22579,7 @@ static void nm_v2_residency_latch_gpu_written(NSArray<id<MTLAllocation>> *allocs
+ }
+ - (void)_enqueuePresentDrawable:(id<MTLDrawable>)drawable mode:(uint32_t)mode param:(double)param {
+     if (!drawable) return;
++    [self _markScheduledOnSubmit];
+     NMV2_LOCK(self) {
+         if (_status >= MTLCommandBufferStatusCommitted) return;
+     }
+@@ -23670,6 +23749,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+                                    waitCode:(int32_t)wrc
+                                fenceRetired:(BOOL)fenceRetired
+                                 deviceState:(NMV2DeviceState *)capturedState {
++    if (__builtin_expect(_holdTicket.load(std::memory_order_relaxed) != 0u, 0)) [self _displayHoldRelease:NO];   // WB U8
+     if (shouldPresent && presents.count > 0) {
+         static BOOL sForcePresentCpuSync = NO;
+         static dispatch_once_t sPresentSyncOnce;
+@@ -24429,6 +24509,11 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         }
+     }
+ 
++    // WB U8: the frame's last kernel submission is made; end the display-hold ticket (abandon it when the command buffer
++    // failed). Idempotent: the completion path abandons a ticket that is still open.
++    if (__builtin_expect(_holdTicket.load(std::memory_order_relaxed) != 0u, 0)) {
++        [self _displayHoldRelease:(commitRc == NM_V2_OK && !hasExistingError)];
++    }
+     // Fix one immutable callback queue per CB for both scheduled and completed phases so
+     // concurrent/switched completionQueues still strictly order scheduled BEFORE completed!
+     dispatch_queue_t cbQ = _queue ? ([_queue completionQueue] ?: _queue->_callbackQueue) : nil;
+@@ -24796,7 +24881,99 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     (void)deadline;
+     [self commit];
+ }
++// WB U8 (nm-displayhold=1 only, WindowServer only): marks a command buffer whose Scheduled must follow the kernel submission.
++- (void)_markScheduledOnSubmit {
++    if (__builtin_expect(!nm_v2_dh_on(), 1) || _scheduledOnSubmit) return;
++    _scheduledOnSubmit = YES;
++    nm_v2_dh::gMarked.fetch_add(1u, std::memory_order_relaxed);
++}
++- (BOOL)_displayHoldTake {
++    if (!_queue || !_scheduledOnSubmit || nm_v2_dh::gState.load(std::memory_order_relaxed) < 0) return NO;
++    if (!nm_v2_dh_display_thread() || _hasEventWaits || _hasDirectCaptureWrite || !_hasGpuCommands) return NO;
++    NMV2_LOCK(self) {
++        if (_status >= MTLCommandBufferStatusCommitted || _holdTicket.load(std::memory_order_relaxed) != 0u) return NO;
++    }
++    NMV2DeviceState *st = nm_v2_state(_device);
++    if (!st || !st->_dev) return NO;
++    uint64_t ticket = 0;
++    int32_t io = 0;
++    const int32_t rc = nm_v2_device_display_hold(st->_dev, 0u, 0ull, &ticket, &io);
++    if (rc == NM_V2_OK && ticket != 0u) {
++        int32_t expected = 0;
++        if (nm_v2_dh::gState.compare_exchange_strong(expected, 1)) nm_v2_dh_log("kernel offers the hold, first take", ticket, 0);
++        _holdTicket.store(ticket, std::memory_order_release);
++        const uint64_t n = nm_v2_dh::gTaken.fetch_add(1u, std::memory_order_relaxed) + 1u;
++        if (n <= 8u || (n & 1023u) == 0u) nm_v2_dh_log("taken", ticket, 0);
++        return YES;
++    }
++    if (io == nm_v2_dh::kIoUnsupported || io == nm_v2_dh::kIoBadArgument) {
++        // The kernel offers no hold (word off, or an older kernel): stay on the synchronous commit.
++        nm_v2_dh::gState.store(-1);
++        nm_v2_dh_log("not offered, commits stay synchronous", 0, io);
++        return NO;
++    }
++    nm_v2_dh::gRefused.fetch_add(1u, std::memory_order_relaxed);   // no resources / not ready: this commit waits as before
++    nm_v2_dh::gSync.fetch_add(1u, std::memory_order_relaxed);
++    uint64_t ignored = 0;
++    int32_t ignoredIo = 0;
++    (void)nm_v2_device_display_hold(st->_dev, 3u, 0ull, &ignored, &ignoredIo);
++    return NO;
++}
++// The next held commit waits until the previous one has been submitted (at most 40 ms, inside the kernel's 50 ms cap): a
++// frame's runtime work overlaps the next frame's Core Animation work, and no more.
++- (void)_displayHoldPace {
++    id previousObject = nil;
++    {
++        std::lock_guard<std::mutex> lk(nm_v2_dh::gPrevLock);
++        previousObject = nm_v2_dh::gPrev;
++        nm_v2_dh::gPrev = self;
++    }
++    NMV2CommandBuffer *previous = (NMV2CommandBuffer *)previousObject;
++    if (!previous || previous == self || previous->_submitDoneAtomic.load(std::memory_order_acquire)) return;
++    const double deadline = nm_v2_uptime_sec() + 0.040;
++    [previous->_waitCond lock];
++    while (!previous->_submitDone) {
++        const double left = deadline - nm_v2_uptime_sec();
++        if (left <= 0.0) {
++            nm_v2_dh::gPaceTimeouts.fetch_add(1u, std::memory_order_relaxed);
++            break;
++        }
++        previous->_waitCondWaiters += 1u;
++        (void)[previous->_waitCond waitUntilDate:[NSDate dateWithTimeIntervalSinceNow:left]];
++        previous->_waitCondWaiters -= 1u;
++    }
++    [previous->_waitCond unlock];
++}
++- (void)_displayHoldRelease:(BOOL)submitted {
++    const uint64_t ticket = _holdTicket.exchange(0u, std::memory_order_acq_rel);
++    if (ticket == 0u) return;
++    NMV2DeviceState *st = nm_v2_state(_device);
++    if (!st || !st->_dev) return;
++    uint64_t fence = 0;
++    int32_t io = 0;
++    const int32_t rc = nm_v2_device_display_hold(st->_dev, submitted ? 1u : 2u, ticket, &fence, &io);
++    if (rc == NM_V2_OK) {
++        const uint64_t n = (submitted ? nm_v2_dh::gEnded : nm_v2_dh::gAbandoned).fetch_add(1u, std::memory_order_relaxed) + 1u;
++        if (n <= 8u || (n & 1023u) == 0u) nm_v2_dh_log(submitted ? "ended" : "abandoned", ticket, 0);
++    } else {
++        // Timeout / NotFound: the kernel expired the ticket first (the display ran into its cap).
++        nm_v2_dh::gLost.fetch_add(1u, std::memory_order_relaxed);
++        nm_v2_dh_log(io == nm_v2_dh::kIoTimeout || io == nm_v2_dh::kIoNotFound ? "expired before the end" : "end refused", ticket, io);
++    }
++}
+ - (BOOL)commitAndWaitUntilSubmitted {
++    [self _markScheduledOnSubmit];
++    if (__builtin_expect(nm_v2_dh_on(), 0) && [self _displayHoldTake]) {
++        // Return before the submission: the ticket keeps the display's swap behind it. A commit that fails to reach the
++        // kernel abandons the ticket in the completion path.
++        [_queue _commitBuffer:self preferInline:NO];
++        nm_v2_cpuprof_on_commit();
++        [self _displayHoldPace];
++        return ([self status] != MTLCommandBufferStatusError);
++    }
++    if (__builtin_expect(nm_v2_dh_on(), 0) && nm_v2_dh_display_thread()) {
++        nm_v2_dh::gSync.fetch_add(1u, std::memory_order_relaxed);   // no hold taken: this commit waits as before
++    }
+     if (_queue) {
+         [_queue _commitBuffer:self preferInline:YES];
+         nm_v2_cpuprof_on_commit();
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index d1cddcc..5451758 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -152,6 +152,10 @@ int32_t nm_v2_device_set_priority(NmV2Device *dev, uint32_t foreground, uint32_t
+ /* S16 K9 NMG-01 step 1: mark this device's submissions as the compositor's (Submit reserved bit 30); sent only to a
+  * kernel that advertises NM_ABI_FLAG_WS_MARK (params flag 1024), otherwise accepted and ignored. on = 0 clears. */
+ int32_t nm_v2_device_set_ws_mark(NmV2Device *dev, uint32_t on);
++/* WB U8 display hold: one call of the kernel's method 22 (op 0 take, 1 end, 2 abandon, 3 note sync). OK: *out_value is the
++ * reply (a take's ticket, an end's bound fence). Refused: NM_V2_ERR_BACKEND with *out_status = the kernel's IOReturn
++ * (0xe00002c7 kIOReturnUnsupported when the kernel offers no hold; 0 when the failure has none). */
++int32_t nm_v2_device_display_hold(NmV2Device *dev, uint32_t op, uint64_t ticket, uint64_t *out_value, int32_t *out_status);
+ int32_t nm_v2_device_purge_pools(NmV2Device *dev);
+ /* iceland GBO: bytes of the idle IB BOs the back end holds for reuse (what nm_v2_device_purge_pools gives back). */
+ int32_t nm_v2_device_pooled_ib_bytes(NmV2Device *dev, uint64_t *out_bytes);
+diff --git a/rust/backend-xnu-adreno/src/abi.rs b/rust/backend-xnu-adreno/src/abi.rs
+index 58c068b..0641e0b 100644
+--- a/rust/backend-xnu-adreno/src/abi.rs
++++ b/rust/backend-xnu-adreno/src/abi.rs
+@@ -51,6 +51,20 @@ pub mod method {
+     pub const SUBMIT_MANIFEST: u32 = 19;
+     pub const GET_SURFACE_GEN: u32 = 20;
+     pub const SUBMIT_MANIFEST_FLEX: u32 = 21;
++    /// WB U8: the display hold (kernel boot word `iceagx_dhold=1`; Unsupported without it).
++    pub const DISPLAY_HOLD: u32 = 22;
++}
++
++/// WB U8: `method::DISPLAY_HOLD` operations (the kernel's contract, inbox/inst18wb/U8-SELECTOR.md).
++pub mod display_hold {
++    /// ticket in = 0, value out = the new ticket (non-zero, increasing)
++    pub const TAKE: u32 = 0;
++    /// ticket in = an open ticket, value out = the fence it was bound to (this connection's last submission since TAKE; 0 = none)
++    pub const END: u32 = 1;
++    /// ticket in = an open ticket, value out = 0 (released, no fence)
++    pub const ABANDON: u32 = 2;
++    /// ticket in = 0, value out = the count of sync fallbacks so far (counter only)
++    pub const NOTE_SYNC: u32 = 3;
+ }
+ 
+ pub mod params_flags {
+@@ -410,6 +424,22 @@ pub struct NativeAdrenoAbiPriority {
+     pub background: u32,
+ }
+ 
++/// WB U8: the input of `method::DISPLAY_HOLD` (16 bytes, `reserved` must be 0).
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
++pub struct NativeAdrenoAbiDisplayHold {
++    pub ticket: u64,
++    pub op: u32,
++    pub reserved: u32,
++}
++
++/// WB U8: the output of `method::DISPLAY_HOLD` (8 bytes).
++#[repr(C)]
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
++pub struct NativeAdrenoAbiU64Reply {
++    pub value: u64,
++}
++
+ #[repr(C)]
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub struct NativeAdrenoAbiNote {
+@@ -544,6 +574,8 @@ const _: () = {
+     assert!(size_of::<NativeAdrenoAbiTimestamp>() == 8);
+     assert!(size_of::<NativeAdrenoAbiStatus>() == 16);
+     assert!(size_of::<NativeAdrenoAbiPriority>() == 8);
++    assert!(size_of::<NativeAdrenoAbiDisplayHold>() == 16);
++    assert!(size_of::<NativeAdrenoAbiU64Reply>() == 8);
+     assert!(size_of::<NativeAdrenoAbiNote>() == 128);
+     assert!(size_of::<NgpWait>() == 8);
+     assert!(size_of::<NgpSwap>() == 48);
+@@ -589,6 +621,8 @@ unsafe impl AbiWirePod for NativeAdrenoAbiMetadata {}
+ unsafe impl AbiWirePod for NativeAdrenoAbiTimestamp {}
+ unsafe impl AbiWirePod for NativeAdrenoAbiStatus {}
+ unsafe impl AbiWirePod for NativeAdrenoAbiPriority {}
++unsafe impl AbiWirePod for NativeAdrenoAbiDisplayHold {}
++unsafe impl AbiWirePod for NativeAdrenoAbiU64Reply {}
+ unsafe impl AbiWirePod for NativeAdrenoAbiNote {}
+ unsafe impl AbiWirePod for NgpWait {}
+ unsafe impl AbiWirePod for NgpSwap {}
+diff --git a/rust/backend-xnu-adreno/src/lib.rs b/rust/backend-xnu-adreno/src/lib.rs
+index c2e38d2..52d0996 100644
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -27,7 +27,8 @@ use crate::abi::{
+     status_page, NativeAdrenoAbiBoAlloc, NativeAdrenoAbiBoAllocReply, NativeAdrenoAbiBoCpuMap,
+     NativeAdrenoAbiBoCpuMapReply, NativeAdrenoAbiBoCpuUnmap, NativeAdrenoAbiBoFree,
+     NativeAdrenoAbiBoImport, NativeAdrenoAbiBoMap, NativeAdrenoAbiBoMapReply,
+-    NativeAdrenoAbiDeviceInfo, NativeAdrenoAbiParams, NativeAdrenoAbiPriority,
++    NativeAdrenoAbiDeviceInfo, NativeAdrenoAbiDisplayHold, NativeAdrenoAbiParams, NativeAdrenoAbiPriority,
++    NativeAdrenoAbiU64Reply,
+     NativeAdrenoAbiQueue, NativeAdrenoAbiQueueReply, NativeAdrenoAbiStatus, NativeAdrenoAbiSubmit,
+     NativeAdrenoAbiSubmitAccess, NativeAdrenoAbiSubmitAccessLegacy, NativeAdrenoAbiSubmitBuffer,
+     NativeAdrenoAbiSubmitManifest, NativeAdrenoAbiSubmitManifestFlexHdr, NativeAdrenoAbiSubmitReply,
+@@ -1800,6 +1801,17 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
+         Ok(())
+     }
+ 
++    /// WB U8: one display-hold call (`method::DISPLAY_HOLD`, `abi::display_hold` ops). Returns the reply value (the new
++    /// ticket for TAKE, the bound fence for END). A kernel without the hold answers `kIOReturnUnsupported`; the caller
++    /// treats that as "no hold" and commits as before.
++    pub fn display_hold(&mut self, op: u32, ticket: u64) -> Result<u64, XnuAdrenoError> {
++        let req = NativeAdrenoAbiDisplayHold { ticket, op, reserved: 0 };
++        let mut rep = NativeAdrenoAbiU64Reply::default();
++        self.transport
++            .call_tunnel(method::DISPLAY_HOLD, as_bytes(&req), as_bytes_mut(&mut rep))?;
++        Ok(rep.value)
++    }
++
+     pub fn query_gop_mode(&mut self) -> Result<NgpMode, XnuAdrenoError> {
+         let mut mode = NgpMode::default();
+         self.transport.call_tunnel(
+@@ -5020,6 +5032,41 @@ mod tests {
+         let _ = f1;
+     }
+ 
++    /// WB U8: the display-hold ticket cycle against the mock kernel, and a kernel without method 22.
++    #[test]
++    fn display_hold_ticket_cycle_and_a_kernel_without_it() {
++        use crate::abi::display_hold;
++        let nop = [0x7010_0001u32, 0u32];
++
++        // 1. A kernel without the hold refuses every operation as unsupported.
++        let mut old = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
++        assert!(matches!(
++            old.display_hold(display_hold::TAKE, 0),
++            Err(XnuAdrenoError::UnsupportedMethod(m)) if m == method::DISPLAY_HOLD
++        ));
++
++        // 2. With the hold: tickets increase; END binds the last submission since TAKE, 0 when there was none.
++        let mut tr = MockXnuTransport::default();
++        tr.display_hold_offered = true;
++        let mut b = XnuAdrenoBackend::new(tr, 1).unwrap();
++        let t1 = b.display_hold(display_hold::TAKE, 0).unwrap();
++        let t2 = b.display_hold(display_hold::TAKE, 0).unwrap();
++        assert!(t1 != 0 && t2 > t1);
++        assert_eq!(b.display_hold(display_hold::END, t1).unwrap(), 0);
++        let f = b.submit_ibs(&[&nop], None, 5_000_000_000).unwrap();
++        assert_eq!(b.display_hold(display_hold::END, t2).unwrap(), f.value);
++
++        // 3. A ticket ends once; ABANDON releases without a fence; a bad request is refused.
++        assert!(b.display_hold(display_hold::END, t2).is_err());
++        let t3 = b.display_hold(display_hold::TAKE, 0).unwrap();
++        assert_eq!(b.display_hold(display_hold::ABANDON, t3).unwrap(), 0);
++        assert!(b.display_hold(display_hold::ABANDON, t3).is_err());
++        assert!(b.display_hold(display_hold::TAKE, 7).is_err());
++        assert!(b.display_hold(display_hold::END, 0).is_err());
++        assert_eq!(b.display_hold(display_hold::NOTE_SYNC, 0).unwrap(), 1);
++        assert_eq!(b.transport().display_hold_open, 0);
++    }
++
+     /// S16 K9 NMG-01 step 1: the compositor mark is bit 30 of the Submit's `reserved` word, sent only when the
+     /// backend asks for it AND the kernel advertises `NM_ABI_FLAG_WS_MARK`; an older kernel never sees it.
+     #[test]
+diff --git a/rust/backend-xnu-adreno/src/transport.rs b/rust/backend-xnu-adreno/src/transport.rs
+index 523323c..b2003d4 100644
+--- a/rust/backend-xnu-adreno/src/transport.rs
++++ b/rust/backend-xnu-adreno/src/transport.rs
+@@ -716,6 +716,14 @@ pub struct MockXnuTransport {
+     pub device_info_override: Option<NativeAdrenoAbiDeviceInfo>,
+     /// W6 G14: offer `SubmitTunnel::Deferred` (unlocked submissions in host tests).
+     pub offer_submit_tunnel: bool,
++    /// WB U8: answer method 22 (the display hold) like a kernel with `iceagx_dhold=1`; off = `kIOReturnUnsupported`.
++    pub display_hold_offered: bool,
++    /// WB U8: open tickets (ticket -> the last fence at TAKE), the next ticket, and the sync fallbacks counted.
++    dh_open: BTreeMap<u64, u64>,
++    dh_next: u64,
++    dh_sync: u64,
++    /// WB U8: tickets open now.
++    pub display_hold_open: usize,
+ }
+ 
+ impl Default for MockXnuTransport {
+@@ -772,6 +780,11 @@ impl Default for MockXnuTransport {
+             auto_retire_status_page: true,
+             device_info_override: None,
+             offer_submit_tunnel: true,
++            display_hold_offered: false,
++            dh_open: BTreeMap::new(),
++            dh_next: 1,
++            dh_sync: 0,
++            display_hold_open: 0,
+         }
+     }
+ }
+@@ -1422,6 +1435,63 @@ impl XnuAdrenoTransport for MockXnuTransport {
+                 self.last_priority = Some((fg, bg));
+                 Ok(0)
+             }
++            method::DISPLAY_HOLD => {
++                // WB U8: the kernel's contract (inbox/inst18wb/U8-SELECTOR.md). Refusals use kIOReturn values.
++                const BAD_ARGUMENT: i32 = 0xe000_02c2_u32 as i32;
++                const NOT_FOUND: i32 = 0xe000_02f0_u32 as i32;
++                const NO_RESOURCES: i32 = 0xe000_02bd_u32 as i32;
++                if !self.display_hold_offered {
++                    return Err(XnuAdrenoError::UnsupportedMethod(abi_method));
++                }
++                let refuse = |status: i32| XnuAdrenoError::IoKitError { method: abi_method, status };
++                if input.len() != 16 || output.len() < 8 {
++                    return Err(refuse(BAD_ARGUMENT));
++                }
++                let ticket = u64::from_le_bytes(input[0..8].try_into().unwrap());
++                let op = u32::from_le_bytes(input[8..12].try_into().unwrap());
++                let reserved = u32::from_le_bytes(input[12..16].try_into().unwrap());
++                if reserved != 0 || op > 3 {
++                    return Err(refuse(BAD_ARGUMENT));
++                }
++                let last_fence = self.next_fence - 1;
++                let value = match op {
++                    0 => {
++                        if ticket != 0 {
++                            return Err(refuse(BAD_ARGUMENT));
++                        }
++                        if self.dh_open.len() >= 16 {
++                            return Err(refuse(NO_RESOURCES));
++                        }
++                        let t = self.dh_next;
++                        self.dh_next += 1;
++                        self.dh_open.insert(t, last_fence);
++                        t
++                    }
++                    1 | 2 => {
++                        if ticket == 0 {
++                            return Err(refuse(BAD_ARGUMENT));
++                        }
++                        let Some(at_take) = self.dh_open.remove(&ticket) else {
++                            return Err(refuse(NOT_FOUND));
++                        };
++                        if op == 1 && last_fence > at_take {
++                            last_fence
++                        } else {
++                            0
++                        }
++                    }
++                    _ => {
++                        if ticket != 0 {
++                            return Err(refuse(BAD_ARGUMENT));
++                        }
++                        self.dh_sync += 1;
++                        self.dh_sync
++                    }
++                };
++                self.display_hold_open = self.dh_open.len();
++                output[..8].copy_from_slice(&value.to_le_bytes());
++                Ok(8)
++            }
+             x if x == NATIVE_ADRENO_HANDOFF_BASE + NGP_METHOD_MODE => {
+                 let mode = NgpMode {
+                     version: NGP_VERSION,
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index a096d93..35541e8 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -1984,6 +1984,50 @@ pub extern "C" fn nm_v2_device_set_ws_mark(dev: *mut NmV2Device, on: u32) -> i32
+     })
+ }
+ 
++/// WB U8 display hold: one call of the kernel's method 22 (`op`: 0 take, 1 end, 2 abandon, 3 note sync; see
++/// `backend_xnu_adreno::abi::display_hold`). On success `*out_value` is the reply (the ticket of a take, the bound
++/// fence of an end). On a refusal NM_V2_ERR_BACKEND is returned and `*out_status` holds the kernel's IOReturn
++/// (`kIOReturnUnsupported` 0xe00002c7 when the kernel offers no hold), 0 for a failure that has no IOReturn.
++#[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_device_display_hold(
++    dev: *mut NmV2Device,
++    op: u32,
++    ticket: u64,
++    out_value: *mut u64,
++    out_status: *mut i32,
++) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() || out_value.is_null() || out_status.is_null() {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let d = unsafe { &*dev };
++        let Ok(mut g) = d.inner.lock() else {
++            return NM_V2_ERR_FAULT;
++        };
++        match g.backend.display_hold(op, ticket) {
++            Ok(v) => {
++                unsafe {
++                    *out_value = v;
++                    *out_status = 0;
++                }
++                NM_V2_OK
++            }
++            Err(e) => {
++                let status = match e {
++                    backend_xnu_adreno::XnuAdrenoError::IoKitError { status, .. } => status,
++                    backend_xnu_adreno::XnuAdrenoError::UnsupportedMethod(_) => 0xe000_02c7_u32 as i32,
++                    _ => 0,
++                };
++                unsafe {
++                    *out_value = 0;
++                    *out_status = status;
++                }
++                NM_V2_ERR_BACKEND
++            }
++        }
++    })
++}
++
+ /// Immediately purges cached/retired IB BOs, idle non-WS PM4 ring, and idle LRZ BO in the backend
+ /// pool (e.g. on macOS memory pressure or `-[unloadShaderCaches]`).
+ #[unsafe(no_mangle)]
+-- 
+2.43.0
+

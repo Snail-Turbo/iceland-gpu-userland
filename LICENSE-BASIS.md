@@ -261,6 +261,7 @@ written fresh. No GPL code is used.
 | Patch | Files | Basis |
 |---|---|---|
 | 0169 WB U7 | `.mm` (SPDX MIT) | the methods of AdrenoMetal f3f63b6 / 8f6a2eb / b51b7f8 (MIT): the encode thread adopts the POSIX policy and priority of the first command-buffer thread; queue priorities are counted per queue and the device gets the most urgent one; written fresh, default off (`nm-encode-sched=1`) |
+| 0170 WB U8 | `.mm`, `NativeMetalV2FFI.h`, `rust/backend-xnu-adreno/src/{abi,lib,transport}.rs`, `rust/native-metal-v2-ffi/src/lib.rs` (SPDX MIT) | the methods of onepluspad-2pro-macos a372044 / aa226c1 and AdrenoMetal 6973c34 (MIT): scheduled-on-submit marks, the display hold ticket around a display-thread commit, pacing of the next held commit; our kernel's method 22 instead of the references' selector; written fresh, default off (`nm-displayhold=1`) |
 
 ## UniXNU/NativeMetal at f884d7ea60
 
