@@ -347,6 +347,14 @@ LICENSE-BASIS.md.
     off (nm-displayhold=1, kernel word iceagx_dhold=1). No text is copied.
     Copyright (c) their authors (yzddmr6, Jelly10086, allenwdk and the contributors of the sources).
 
+35. Patch 0171 (WE1 U2) takes the methods of AdrenoMetal commits ce5e19e, 4281728 and 3ef2bea (a render encoder
+    that cannot be built is returned as an encoder that is already ended, so clients that cache its method
+    implementations do not call a null pointer; the first problem of the process is logged; a draw before any
+    pipeline state is skipped; the AdrenoMetal sources carry "SPDX-License-Identifier: MIT", so the methods are
+    used under the MIT terms of item 1). The code is written fresh for objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm.
+    Default off (nm-refuse-enc=1). No text is copied.
+    Copyright (c) their authors (the AdrenoMetal contributors).
+
 Changes in patches/nativemetal-nm/0001-0059 (no 0013 and 0023 since 8 Dec 2026) are by the iceland project,
 except patch 0036, which is the commit of item 14 by its own author (patch 0001 imports item 2; patch 0025
 ports item 6; patches 0048-0050 restore item 20's code of item 1), and are offered

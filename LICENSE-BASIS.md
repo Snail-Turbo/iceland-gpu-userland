@@ -263,6 +263,16 @@ written fresh. No GPL code is used.
 | 0169 WB U7 | `.mm` (SPDX MIT) | the methods of AdrenoMetal f3f63b6 / 8f6a2eb / b51b7f8 (MIT): the encode thread adopts the POSIX policy and priority of the first command-buffer thread; queue priorities are counted per queue and the device gets the most urgent one; written fresh, default off (`nm-encode-sched=1`) |
 | 0170 WB U8 | `.mm`, `NativeMetalV2FFI.h`, `rust/backend-xnu-adreno/src/{abi,lib,transport}.rs`, `rust/native-metal-v2-ffi/src/lib.rs` (SPDX MIT) | the methods of onepluspad-2pro-macos a372044 / aa226c1 and AdrenoMetal 6973c34 (MIT): scheduled-on-submit marks, the display hold ticket around a display-thread commit, pacing of the next held commit; our kernel's method 22 instead of the references' selector; written fresh, default off (`nm-displayhold=1`) |
 
+## T1 patches 0171- (21 Dec 2026, from the AdrenoMetal fork family and UniXNU/NativeMetal pull requests 83, 89 and 92)
+
+Basis `NOTICE` items 35 to 39. All of it is methods only, from sources whose files carry SPDX `MIT` (AdrenoMetal) or whose
+repository licence is BSD-2-Clause-Patent (UniXNU/NativeMetal since e5173ec); the code is written fresh. No GPL code is
+used. Register and descriptor words come from this project's pinned Mesa (MIT).
+
+| Patch | Files | Basis |
+|---|---|---|
+| 0171 WE1 U2 | `.mm`, `tests/nmv2_objc_runtime_test.mm` (SPDX MIT) | the methods of AdrenoMetal ce5e19e / 4281728 / 3ef2bea (MIT): a refusing, already ended render encoder instead of nil, the first problem of the process in the log, a draw without a pipeline skipped and counted; written fresh, default off (`nm-refuse-enc=1`) |
+
 ## UniXNU/NativeMetal at f884d7ea60
 
 - No `LICENSE` file in the repository.

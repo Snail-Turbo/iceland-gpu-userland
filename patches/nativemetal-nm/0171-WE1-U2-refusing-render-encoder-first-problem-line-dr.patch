@@ -1,0 +1,217 @@
+From 11e1e31095cee1d6dea42d2bdfbf48725536ff0d Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 00:04:32 +0200
+Subject: [PATCH 171/175] WE1 U2: refusing render encoder, first-problem line,
+ draw-without-pipeline skip (nm-refuse-enc, default 0)
+
+Methods of AdrenoMetal ce5e19e, 4281728 and 3ef2bea (MIT), written fresh
+for NativeAdrenoMetalV2.mm.
+
+RenderBox and WidgetRenderer cache the render encoder's method
+implementations with methodForSelector:, so a nil encoder from
+renderCommandEncoderWithDescriptor: gave them a null function pointer and
+they crashed at PC 0. With the word on:
+
+1. A pass that could not be encoded (no descriptor or batch, an unusable
+   attachment, a failed pass begin) returns an encoder that is already
+   ended: every call on it is a no-op, exactly as after endEncoding. The
+   command buffer carries the error, so it completes with an error and the
+   client lives. The existing body is unchanged; it is now
+   _nmv2EncodeRenderPass: and the public selector wraps it.
+2. The first problem of the process (the first nm_make_error) is written
+   to the unified log from the thread that hit it, so a crash a moment
+   later still leaves the reason.
+3. A draw issued before any pipeline state was set is skipped and counted
+   instead of failing the command buffer. A pipeline that exists but has
+   no compiled stage still fails the buffer as before.
+
+Default off: boot word nm-refuse-enc=1 -> NATIVE_METAL_REFUSE_ENC=1 at
+dylib load, or that env var for one process. Off, the selector returns
+what the old body returned.
+
+Logs (subsystem org.unixnu.nativemetal): nmv2-we1-first-problem,
+nmv2-we1-u2 refusing render encoder returned #n, nmv2-we1-u2 draw
+skipped, and the periodic nmv2-we1-u2 line (refuse_enc, refused_encoders,
+draws_no_pipeline). New runtime test test_we1_u2_refusing_render_encoder
+(run once with the env var set, once without).
+---
+ .../NativeAdrenoMetalV2.mm                    | 72 +++++++++++++++++++
+ .../tests/nmv2_objc_runtime_test.mm           | 36 ++++++++++
+ 2 files changed, 108 insertions(+)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index c85dc18..1197f0a 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1678,6 +1678,33 @@ static void nm_v2_dh_log(const char *what, uint64_t ticket, int32_t io) {
+            (unsigned long long)nm_v2_dh::gSync.load(std::memory_order_relaxed));
+ }
+ 
++// WE1 U2 refusing render encoder (methods of AdrenoMetal ce5e19e / 4281728 / 3ef2bea, MIT; written fresh). A client such as
++// WidgetRenderer caches the render encoder's method implementations with methodForSelector:, so a nil encoder gave it a null
++// function pointer and it crashed at PC 0. With nm-refuse-enc=1 a pass that could not be encoded returns an encoder that is
++// already ended (every call on it is a no-op, as after endEncoding) and the command buffer carries the error, so the buffer
++// completes with an error instead of the client dying. The process's first problem is written to the unified log from the
++// thread that hit it. A draw with no pipeline state set is skipped (counted) instead of failing the command buffer.
++// Default off: boot word nm-refuse-enc=1 -> NATIVE_METAL_REFUSE_ENC=1 at dylib load, or that env var for one process.
++namespace nm_v2_we1 {
++static std::atomic<uint64_t> gRefusedEncoders{0}, gDrawsNoPipeline{0};
++static std::atomic<bool> gFirstProblemLogged{false};
++}  // namespace nm_v2_we1
++static bool nm_v2_refuse_enc_on(void) {
++    static const bool on = []() {
++        const char *e = getenv("NATIVE_METAL_REFUSE_ENC");
++        return e && e[0] == '1';
++    }();
++    return on;
++}
++// The first problem of the process (any nm_make_error), once, from the thread that hit it.
++static void nm_v2_we1_first_problem(const char *domain, long code, const char *text) {
++    if (nm_v2_we1::gFirstProblemLogged.exchange(true, std::memory_order_relaxed)) return;
++    uint64_t tid = 0;
++    (void)pthread_threadid_np(nullptr, &tid);
++    os_log(nm_v2_os_log(), "nmv2-we1-first-problem pid=%d tid=%llu %{public}s error %ld: %{public}s", (int)getpid(),
++           (unsigned long long)tid, domain ? domain : "?", code, text ? text : "(no message)");
++}
++
+ // iceland NMNEXT 0017: after a fence wait that failed or timed out, ask the kernel what happened to the GPU and say it
+ // once in the unified log (at most 32 lines a process). The poll runs the FFI's reset when a restart failed (the
+ // registry follows the new address-space generation, in-flight batches are abandoned), so the next command buffer
+@@ -1758,6 +1785,7 @@ static void nm_v2_note_error_once(const char *domain, NSInteger code, NSString *
+     static uint32_t sCount = 0;
+     const char *text = msg ? msg.UTF8String : nullptr;
+     if (!text) text = "(no message)";
++    if (__builtin_expect(nm_v2_refuse_enc_on(), 0)) nm_v2_we1_first_problem(domain, (long)code, text);   // WE1 U2
+     uint64_t h = 1469598103934665603ULL ^ (uint64_t)code; // FNV-1a over code + message
+     for (const char *c = text; *c; ++c) h = (h ^ (uint8_t)*c) * 1099511628211ULL;
+     BOOL fresh = NO;
+@@ -3790,6 +3818,12 @@ __attribute__((constructor)) static void nm_v2_encode_sched_bridge(void) {
+     if (getenv("NATIVE_METAL_ENCODE_SCHED") == nullptr && nm_v2_boot_word_present("nm-encode-sched=1"))
+         setenv("NATIVE_METAL_ENCODE_SCHED", "1", 0);
+ }
++// WE1 U2 refusing render encoder (AdrenoMetal ce5e19e / 4281728 / 3ef2bea, MIT, methods). Default off until the tablet
++// passes: on with the boot word nm-refuse-enc=1 -> NATIVE_METAL_REFUSE_ENC=1 at dylib load, or that env var for one process.
++__attribute__((constructor)) static void nm_v2_refuse_enc_bridge(void) {
++    if (getenv("NATIVE_METAL_REFUSE_ENC") == nullptr && nm_v2_boot_word_present("nm-refuse-enc=1"))
++        setenv("NATIVE_METAL_REFUSE_ENC", "1", 0);
++}
+ // WB U8 scheduled-on-submit and the display hold (OnePlus Pad 2 Pro a372044 / aa226c1 and AdrenoMetal 6973c34, MIT,
+ // methods; our kernel's own selector, inbox/inst18wb/U8-SELECTOR.md). Default off until the tablet passes: on with the
+ // boot word nm-displayhold=1 -> NATIVE_METAL_DISPLAYHOLD=1 at dylib load, or that env var for one process. Needs the
+@@ -8792,6 +8826,11 @@ nmv2_ios_root_unlocked:
+                                    (unsigned long long)nm_v2_dh::gRefused.load(std::memory_order_relaxed),
+                                    (unsigned long long)nm_v2_dh::gLost.load(std::memory_order_relaxed),
+                                    (unsigned long long)nm_v2_dh::gPaceTimeouts.load(std::memory_order_relaxed));
++                            // WE1 (patches 0171-): the state of each WE1 word as this process sees it (log only).
++                            os_log(nm_v2_os_log(), "nmv2-we1-u2 refuse_enc=%u refused_encoders=%llu draws_no_pipeline=%llu",
++                                   nm_v2_refuse_enc_on() ? 1u : 0u,
++                                   (unsigned long long)nm_v2_we1::gRefusedEncoders.load(std::memory_order_relaxed),
++                                   (unsigned long long)nm_v2_we1::gDrawsNoPipeline.load(std::memory_order_relaxed));
+                             // W5 (patches 0161-): the state of each W5 word as this process sees it (log only).
+                             // binvs_strip (G28, landed in W7) is NATIVE_METAL_BINVS_STRIP; concurrent_bin (G29)
+                             // is 0 until its patch lands. Kept so the line has the planned shape.
+@@ -25271,7 +25310,32 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+     }
+ }
+ 
++// WE1 U2: with nm-refuse-enc=1 a pass that could not be encoded returns an ended encoder (all calls are no-ops) and marks
++// this command buffer with the error, instead of nil (see nm_v2_refuse_enc_on). Off: the encoder or nil, as before.
+ - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
++    id<MTLRenderCommandEncoder> enc = [self _nmv2EncodeRenderPass:desc];
++    if (__builtin_expect(enc != nil, 1) || !nm_v2_refuse_enc_on()) return enc;
++    return [self _nmv2RefusingRenderEncoder];
++}
++- (id<MTLRenderCommandEncoder>)_nmv2RefusingRenderEncoder {
++    NMV2RenderCommandEncoder *enc = [[NMV2RenderCommandEncoder alloc] init];
++    enc->_cmdBuf = self;
++    enc->_ended = YES;   // every encoder call checks this first, as after endEncoding
++    NSString *why = nil;
++    NMV2_LOCK(self) {
++        if (!_error) {
++            _error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"render pass refused: no render encoder could be made for the descriptor");
++        }
++        why = _error.localizedDescription;
++    }
++    const uint64_t n = nm_v2_we1::gRefusedEncoders.fetch_add(1u, std::memory_order_relaxed) + 1u;
++    if (n <= 8u || (n & 255u) == 0u) {
++        os_log(nm_v2_os_log(), "nmv2-we1-u2 refusing render encoder returned #%llu, command buffer marked: %{public}s",
++               (unsigned long long)n, why.UTF8String ?: "?");
++    }
++    return enc;
++}
++- (id<MTLRenderCommandEncoder>)_nmv2EncodeRenderPass:(MTLRenderPassDescriptor *)desc {
+     NM_CPUPROF_SCOPE(kNmProfRenderEnc);
+     if (!desc || !_batch) {
+         NMV2_LOCK(self) {
+@@ -31357,6 +31421,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+     NM_CPUPROF_SCOPE(kNmProfDraw);  // S18 F190
+     if (_ended || !_slots || !_cmdBuf || !_cmdBuf->_batch) return NO;
+     if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return NO;
++    if (__builtin_expect(!_pipeline && nm_v2_refuse_enc_on(), 0)) {
++        // WE1 U2: a draw before any pipeline state is skipped and counted; the command buffer does not fail for it.
++        const uint64_t n = nm_v2_we1::gDrawsNoPipeline.fetch_add(1u, std::memory_order_relaxed) + 1u;
++        if (n == 1u || (n & 1023u) == 0u) {
++            os_log(nm_v2_os_log(), "nmv2-we1-u2 draw skipped, no render pipeline state set (#%llu)", (unsigned long long)n);
++        }
++        return NO;
++    }
+     if (!_pipeline || _pipeline->_vsRes.token_id == 0 || _pipeline->_fsRes.token_id == 0) {
+         [self _recordError:NM_V2_ERR_UNSUPPORTED
+                    message:@"draw issued without valid compiled render pipeline state"];
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index a3e26ae..e1e3ac2 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -3801,6 +3801,41 @@ static void test_sched_scheduled_present_defaults(id<MTLDevice>) {
+            nmv2_sched_present_expected_for(chips[3]) ? 1 : 0, nmv2_sched_present_expected_for(chips[4]) ? 1 : 0);
+ }
+ 
++// WE1 U2 (patch 0171): NATIVE_METAL_REFUSE_ENC=1 is the "on" side. A render pass that cannot be encoded (no descriptor)
++// returns an ended encoder, every call on it is a no-op, and the command buffer reports the error; off, nil as before.
++static void test_we1_u2_refusing_render_encoder(id<MTLDevice> dev) {
++    const char *e = getenv("NATIVE_METAL_REFUSE_ENC");
++    const bool on = e && e[0] == '1';
++    id<MTLCommandQueue> q = [dev newCommandQueue];
++    assert(q != nil);
++    id<MTLCommandBuffer> cb = [q commandBuffer];
++    assert(cb != nil);
++    MTLRenderPassDescriptor *none = nil;
++    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:none];
++    if (!on) {
++        assert(enc == nil);
++        [cb commit];
++        [cb waitUntilCompleted];
++        printf("PASS: test_we1_u2_refusing_render_encoder (off: nil encoder)\n");
++        return;
++    }
++    assert(enc != nil);
++    // A client that cached the IMPs (RenderBox) calls through them: no crash, no work.
++    typedef void (*SetCullFn)(id, SEL, MTLCullMode);
++    SetCullFn setCull = (SetCullFn)[(NSObject *)enc methodForSelector:@selector(setCullMode:)];
++    assert(setCull != nullptr);
++    setCull(enc, @selector(setCullMode:), MTLCullModeNone);
++    [enc setViewport:(MTLViewport){0, 0, 16, 16, 0, 1}];
++    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++    [enc endEncoding];
++    [enc endEncoding];
++    assert(cb.error != nil);
++    [cb commit];
++    [cb waitUntilCompleted];
++    assert(cb.error != nil);
++    printf("PASS: test_we1_u2_refusing_render_encoder (on: non-nil encoder, command buffer error)\n");
++}
++
+ #if !defined(NM_V2_NO_AIR_COMPILER)
+ static void test_r9_air_compiler_idle_teardown(void) {
+     const char *origEnv = getenv("NATIVE_METAL_AIR_COMPILER_IDLE_MS");
+@@ -5409,6 +5444,7 @@ int main() {
+         NMV2_RUN_TEST(test_nmx_seal_writes_before_render_pass, dev);
+         NMV2_RUN_TEST(test_a7w_mid_cb_signal_fifo, dev);
+         NMV2_RUN_TEST(test_sched_scheduled_present_defaults, dev);
++        NMV2_RUN_TEST(test_we1_u2_refusing_render_encoder, dev);
+ #if !defined(NM_V2_NO_AIR_COMPILER)
+         NMV2_RUN_TEST(test_r9_air_compiler_idle_teardown);
+ #endif
+-- 
+2.43.0
+
