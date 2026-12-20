@@ -1,0 +1,421 @@
+From e0b16444e67c7f6d4a1feb23188526e8389de621 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:29:32 +0200
+Subject: [PATCH 172/175] T1 R1: pipeline colour outputs the render pass leaves
+ nil are emitted as no format (nm-unbound-mrt, default 0)
+
+Method of UniXNU/NativeMetal PR #92 (BSD-2-Clause-Patent), written fresh
+for the A840 emitter.
+
+Metal allows a render pass with no texture at a colour index that the bound
+pipeline still writes (stencil-only and depth-only passes of Maps and other
+apps); Apple GPUs drop those writes. Here the pass leaves RB_MRT[n] at base 0,
+so the fragment shader wrote through address 0: an SMMU fault, a CP stall and
+a frozen system. With the word on, a pipeline colour output whose attachment
+the pass does not bind is bound as "no format": the MRT's output mask,
+component enable and SP output register go off. The pre-baked draw-state
+group of such a pipeline has the writes on, so it is not bound; the
+pipeline is emitted inline instead. The binning pass runs no fragment shader
+and is left alone. The pass tracks which colour attachments it binds
+(PassInnerState::color_mask) in the GMEM body, the second-pass seam, the
+binning pass and the sysmem pass.
+
+Default off: boot word nm-unbound-mrt=1 -> NATIVE_METAL_UNBOUND_MRT=1 at
+dylib load, or that env var for one process. A840 only; off, and on every
+A7XX stream, the stream is the old stream byte for byte (the mask stays
+0xFF).
+
+Log (subsystem org.unixnu.nativemetal, periodic line): nmv2-t1-r1
+unbound_mrt=<0|1> masked_binds=<n> sds_skipped=<n>, and once
+nmv2-t1-r1 first nil colour attachment. Counters: nm_pm4_a8xx_get_t1_stats.
+Host test: a8xx_perf_rules_test unmrt-on / unmrt-off (nil-colour pass in GMEM
+and sysmem, inline and SDS pipelines).
+---
+ cpp/pm4-a740/include/pm4_a740/ib_writer.hpp   |   2 +
+ cpp/pm4-a740/src/emitter.cpp                  |  38 +++++-
+ cpp/pm4-a740/src/sysmem_3d.cpp                |  34 +++++
+ cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h |  11 ++
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   | 120 +++++++++++++++++-
+ .../NativeAdrenoMetalV2.mm                    |  23 ++++
+ 6 files changed, 224 insertions(+), 4 deletions(-)
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index 9064a26..09c4318 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -643,6 +643,8 @@ NmEmitStatus emit_render_pipeline_state_binning_vs_only(
+     const NmRenderPipelineExt2Payload *ext2 = nullptr);
+ // W7 G28: NATIVE_METAL_BINVS_STRIP=1 (boot word nm-binvs-strip=1), read once; always false on A7XX.
+ bool binvs_strip_enabled();
++bool unbound_mrt_enabled();                  // T1 R1 (NATIVE_METAL_UNBOUND_MRT=1, A840 only)
++void unbound_mrt_count_bind(bool had_sds);   // T1 R1 counter
+ void binvs_count_bind(bool with_bin_sds);
+ void binvs_count_compiled();
+ NmEmitStatus emit_viewport_scissor_state(IbWriter &writer, const NmViewportScissorPayload &pl);
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index a981b95..30e1d80 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1301,6 +1301,16 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         }
+         return false;
+     };
++    // T1 R1: bit i set when colors[i] of the pass has a pixel format (Metal allows a nil texture at an index a pipeline
++    // still writes). 0xFF = not tracked (word off): mask nothing.
++    auto pass_color_mask = [](const auto &rp_) -> uint8_t {
++        if (!nm::pm4::unbound_mrt_enabled()) return 0xFFu;
++        uint8_t mask = 0u;
++        for (uint32_t i = 0u; i < rp_.color_count && i < 8u; ++i) {
++            if (rp_.colors[i].pixel_format != NM_FMT_NONE) mask |= static_cast<uint8_t>(1u << i);
++        }
++        return mask;
++    };
+     struct PassInnerState {
+         bool pipe_bound = false;
+         uint32_t cull_mode = NM_CULL_NONE;
+@@ -1313,6 +1323,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         bool has_stencil_plane = false;
+         bool ds_is_s8_only = false;
+         uint32_t color_count = 0u;
++        uint8_t color_mask = 0xFFu;   // T1 R1: colour attachments the pass binds (0xFF = not tracked)
+         uint32_t draw_idx = 0u;
+         // Phase A intra-pass redundant state skip cache (zero heap allocations).
+         bool last_pipe_valid = false;
+@@ -1745,11 +1756,30 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     std::memcpy(&ext2, cur_pipe_ptr + off_ext2, sizeof(ext2));
+                     ext2_ptr = &ext2;
+                 }
++                // T1 R1 (nm-unbound-mrt): a pipeline colour output whose attachment the pass leaves nil is emitted as
++                // "no format" (the MRT's output mask, component enable and SP output register go off), and the pipeline is
++                // emitted inline instead of through its pre-baked SDS, which has the writes on. Binning runs no fragment
++                // shader. Word off: color_mask is 0xFF, nothing here changes.
++                bool mask_unbound = false;
++                if (!pstate.binning_only && pstate.color_mask != 0xFFu) {
++                    if (mrt_ext_ptr != nullptr) {
++                        for (uint32_t i = 0u; i < mrt_ext.mrt_count && i < 8u; ++i) {
++                            if (mrt_ext.mrts[i].pixel_format != NM_FMT_NONE && (pstate.color_mask & (1u << i)) == 0u) {
++                                mrt_ext.mrts[i].pixel_format = NM_FMT_NONE;
++                                mask_unbound = true;
++                            }
++                        }
++                    } else if (rp_pl.mrt0_format != NM_FMT_NONE && (pstate.color_mask & 1u) == 0u) {
++                        rp_pl.mrt0_format = NM_FMT_NONE;
++                        mask_unbound = true;
++                    }
++                    if (mask_unbound) nm::pm4::unbound_mrt_count_bind(sds_va != 0ULL);
++                }
+                 const bool reads_fb = ((rp_pl.fs_flags >> 8u) & 0xFFu) != 0u;
+                 if (!record_only) {
+                     const uint32_t fb_load_budget = (reads_fb && pstate.fb_tex_count > 0u) ? 12u : 0u;
+                     const uint32_t oq_z_budget = (pstate.oq_slot_idx >= 0) ? 4u : 0u;
+-                    const uint32_t pipe_budget = ((sds_va != 0ULL) ? 64u : 404u) + fb_load_budget + oq_z_budget;
++                    const uint32_t pipe_budget = ((sds_va != 0ULL && !mask_unbound) ? 64u : 404u) + fb_load_budget + oq_z_budget;
+                     rs = dst_writer.ensure_budget(pipe_budget, n_new_bo, n_rel, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                     if (rs != NM_EMIT_OK) return rs;
+                     rs = attach_refs_for(idx);
+@@ -1779,7 +1809,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     pstate.last_sds_dwords = bin_sds_dwords;
+                     // The binning body is emitted once per pass into its scratch writer (record_only there).
+                     nm::pm4::binvs_count_bind(bin_sds_va != 0ULL);
+-                } else if (sds_va != 0ULL) {
++                } else if (sds_va != 0ULL && !mask_unbound) {
+                     if (pstate.last_sds_va != sds_va || pstate.last_sds_dwords != sds_dwords) {
+                         rs = dst_writer.emit_draw_state_group(0u, sds_va, sds_dwords);
+                         if (rs != NM_EMIT_OK) return rs;
+@@ -3313,6 +3343,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                              rp.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
+                              has_sep_stencil);
+                         gmem_pstate.color_count = rp.color_count;
++                        gmem_pstate.color_mask = pass_color_mask(rp);
+                         gmem_pstate.fb_load_offsets = &body_fb_load_offsets;
+                         // NM-P4 (PR #71 rank 3): GMEM+VSC Hardware LRZ eligibility check (read-only peek
+                         // into lrz_tracker; actual tracker mutation happens only after committing to
+@@ -4076,6 +4107,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                         (cand_rp.depth_stencil.pixel_format == NM_FMT_STENCIL8 ||
+                                          cand_rp.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+                                     p2_pstate.color_count = cand_rp.color_count;
++                                    p2_pstate.color_mask = pass_color_mask(cand_rp);
+                                     p2_pstate.fb_load_offsets = &cand_p2_fb_load_offsets;
+                                     for (uint32_t j = next_ci + 1u; s_st == NM_EMIT_OK && j < end2; ++j) {
+                                         s_st = emit_render_pass_inner_cmd(cand_seam_p2_w, j, true, p2_pstate);
+@@ -4702,6 +4734,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 bin_pstate.has_depth_plane = gmem_pstate.has_depth_plane;
+                                 bin_pstate.has_stencil_plane = gmem_pstate.has_stencil_plane;
+                                 bin_pstate.color_count = rp.color_count;
++                                bin_pstate.color_mask = pass_color_mask(rp);
+                                 bin_pstate.binning_only = true;
+                                 if (gmem_lrz_eligible && si == 0u) {
+                                     bin_pstate.lrz.active = true;
+@@ -5611,6 +5644,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                          rp.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
+                          has_sep_stencil);
+                     cur_pass_state.color_count = rp.color_count;
++                    cur_pass_state.color_mask = pass_color_mask(rp);
+ #if NM_PM4_GEN8
+                     // iceland FBF (0038): this pass's draws may wait behind the framebuffer-fetch drain (A840 only).
+                     if (limits.chip_id == NM_ADRENO840_CHIP_ID) {
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index a29efbd..20401c4 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -5225,9 +5225,43 @@ void binvs_count_compiled() {
+     g_pm4_binvs_compiled.fetch_add(1u, std::memory_order_relaxed);
+ }
+ 
++// T1 R1 (UniXNU/NativeMetal PR #92, BSD-2-Clause-Patent, method; written fresh): a pipeline colour output whose
++// attachment the render pass leaves nil is emitted as "no format" (inline, never through its pre-baked SDS) instead of
++// letting the fragment shader write through RB_MRT base 0. A840 only; code default 0; NATIVE_METAL_UNBOUND_MRT=1 (boot
++// word nm-unbound-mrt=1, bridged in the ObjC runtime) turns it on. Off, and on every A7XX stream, the stream is the old
++// stream byte for byte.
++bool unbound_mrt_enabled() {
++    if constexpr (!nm::kPm4Gen8) {
++        return false;
++    } else {
++        static const bool enabled = []() {
++            const char *env = std::getenv("NATIVE_METAL_UNBOUND_MRT");
++            return env && env[0] == '1';
++        }();
++        return enabled;
++    }
++}
++
++// T1 R1 counters (lifetime, never reset; read by nm_pm4_a8xx_get_t1_stats).
++std::atomic<uint64_t> g_pm4_t1_unbound_mrt_binds{0};       // pipeline binds with at least one output masked off
++std::atomic<uint64_t> g_pm4_t1_unbound_mrt_sds_skips{0};   // of those, binds whose pre-baked SDS was replaced
++
++void unbound_mrt_count_bind(bool had_sds) {
++    g_pm4_t1_unbound_mrt_binds.fetch_add(1u, std::memory_order_relaxed);
++    if (had_sds) g_pm4_t1_unbound_mrt_sds_skips.fetch_add(1u, std::memory_order_relaxed);
++}
++
+ } // namespace nm::pm4
+ 
+ #if NM_PM4_GEN8
++extern "C" void nm_pm4_a8xx_get_t1_stats(NmPm4T1Stats *out_stats) {
++    if (!out_stats) return;
++    out_stats->unbound_mrt_enabled = nm::pm4::unbound_mrt_enabled() ? 1u : 0u;
++    out_stats->reserved = 0u;
++    out_stats->unbound_mrt_binds = nm::pm4::g_pm4_t1_unbound_mrt_binds.load(std::memory_order_relaxed);
++    out_stats->unbound_mrt_sds_skips = nm::pm4::g_pm4_t1_unbound_mrt_sds_skips.load(std::memory_order_relaxed);
++}
++
+ extern "C" void nm_pm4_a8xx_get_binvs_stats(NmPm4BinvsStats *out_stats) {
+     if (!out_stats) return;
+     out_stats->enabled = nm::pm4::binvs_strip_enabled() ? 1u : 0u;
+diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+index bbfdffa..51251fa 100644
+--- a/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
++++ b/cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h
+@@ -150,6 +150,17 @@ typedef struct NmPm4BinvsStats {
+     uint64_t compiled;
+ } NmPm4BinvsStats;
+ void nm_pm4_a8xx_get_binvs_stats(NmPm4BinvsStats *out_stats);
++/* T1 R1: pipeline colour outputs whose attachment the render pass leaves nil. unbound_mrt_enabled:
++ * NATIVE_METAL_UNBOUND_MRT=1 (boot word nm-unbound-mrt=1; default 0). unbound_mrt_binds: pipeline binds that emitted at
++ * least one such output as "no format"; unbound_mrt_sds_skips: of those, binds whose pre-baked draw-state group was
++ * replaced by inline state. Lifetime counters, never reset. */
++typedef struct NmPm4T1Stats {
++    uint32_t unbound_mrt_enabled;
++    uint32_t reserved;
++    uint64_t unbound_mrt_binds;
++    uint64_t unbound_mrt_sds_skips;
++} NmPm4T1Stats;
++void nm_pm4_a8xx_get_t1_stats(NmPm4T1Stats *out_stats);
+ /* W7 G28: the binning-pass immutable state (emit_render_pipeline_state_binning_immutable) of a pipeline, the
+  * segment the producer uploads right after the full SDS (at the next 4-dword boundary). Refused
+  * (NM_EMIT_ERR_UNSUPPORTED_FEATURE) while nm-binvs-strip is off. */
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index 4a860d6..abd47a0 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -3844,6 +3844,108 @@ void test_binvs(bool on) {
+                 sds_binds_with, bin_binds, tex_plain, tex_with, pscntl_inl, pscntl_sds);
+ }
+ 
++// T1 R1 pipeline colour outputs the render pass leaves nil (NATIVE_METAL_UNBOUND_MRT=1, boot word nm-unbound-mrt=1;
++// default off). A BGRA8 pipeline in a pass whose colour_count is 0 (Metal allows a nil texture where the pipeline has a
++// colour format; Apple GPUs drop those writes): word on, the pipeline is emitted with MRT0 as "no format" (RB / SP
++// output masks 0) and inline, its pre-baked SDS (writes on) is not bound; with the colour attachment present, or with
++// the word off, nothing changes. Register numbers of RB_PS_OUTPUT_MASK / SP_PS_OUTPUT_MASK are the ones the emitter's
++// packers write.
++std::vector<uint8_t> unbound_mrt_batch(uint32_t sds_dw, bool bound_color, uint32_t mode) {
++    Pass k{mode, 256, 256, 2, NM_LOAD_ACTION_CLEAR};
++    k.depth = true;   // the shape of a stencil-only / depth-only pass: a depth attachment and no colour
++    std::vector<uint8_t> b = make_batch(k, true);
++    auto *hdr = reinterpret_cast<NmCommandBatchHeader *>(b.data());
++    auto *cmds = reinterpret_cast<NmCommandRecord *>(b.data() + hdr->commands_offset);
++    for (uint32_t i = 0; i < hdr->command_count; ++i) {
++        if (cmds[i].opcode == NM_CMD_BIND_RENDER_PIPELINE) {
++            cmds[i].inline_args[2] = sds_dw ? kSdsVa : 0ULL;
++            cmds[i].inline_args[3] = sds_dw;
++        } else if (cmds[i].opcode == NM_CMD_BEGIN_PASS && !bound_color) {
++            NmRenderPassBeginPayload rp{};
++            uint8_t *at = b.data() + hdr->payload_offset + cmds[i].payload_offset;
++            std::memcpy(&rp, at, sizeof(rp));
++            rp.color_count = 0;
++            rp.colors[0] = NmRenderPassAttachmentDesc{};
++            std::memcpy(at, &rp, sizeof(rp));
++        }
++    }
++    hdr->checksum = 0;
++    const uint32_t crc = nm_command_batch_compute_checksum(b.data(), b.size());
++    std::memcpy(b.data() + offsetof(NmCommandBatchHeader, checksum), &crc, sizeof(crc));
++    return b;
++}
++
++void test_unbound_mrt(bool on) {
++    constexpr uint32_t kA840 = 0x44050a31u;
++    Pipe p = blend_pipe();
++    uint32_t full[1024]{};
++    uint32_t full_n = 0;
++    const NmEmitStatus fst =
++        nm_pm4_a8xx_compile_pso_draw_state(&p.pl, &p.mrt, &p.link, &p.ext2, full, 1024u, &full_n);
++    CHECK(fst == NM_EMIT_OK && full_n > 0u, "full SDS rc=%d n=%u", static_cast<int>(fst), full_n);
++    NmPm4T1Stats s0{};
++    nm_pm4_a8xx_get_t1_stats(&s0);
++    CHECK(s0.unbound_mrt_enabled == (on ? 1u : 0u), "t1 stats enabled=%u want %u", s0.unbound_mrt_enabled, on ? 1u : 0u);
++    for (const uint32_t mode : {static_cast<uint32_t>(NM_RENDER_MODE_GMEM), static_cast<uint32_t>(NM_RENDER_MODE_SYSMEM)}) {
++        for (const uint32_t sds_dw : {0u, full_n}) {
++            NmPm4T1Stats a{}, b{}, c{};
++            nm_pm4_a8xx_get_t1_stats(&a);
++            std::vector<uint32_t> bound, nil;
++            NmEmitStatus st1 = emit(kA840, true, unbound_mrt_batch(sds_dw, true, mode), &bound);
++            nm_pm4_a8xx_get_t1_stats(&b);
++            NmEmitStatus st2 = emit(kA840, true, unbound_mrt_batch(sds_dw, false, mode), &nil);
++            nm_pm4_a8xx_get_t1_stats(&c);
++            CHECK(st1 == NM_EMIT_OK && st2 == NM_EMIT_OK, "mode %u sds %u: emit rc=%d/%d [%s]", mode, sds_dw,
++                  static_cast<int>(st1), static_cast<int>(st2), nm_pm4_a8xx_last_error_detail());
++            const auto mask_vals = [](const std::vector<uint32_t> &w, uint32_t reg) {
++                std::vector<uint32_t> v;
++                for (const auto &r : reg_writes(w)) {
++                    if (r.first == reg) v.push_back(r.second);
++                }
++                return v;
++            };
++            const auto nonzero = [](const std::vector<uint32_t> &v) {
++                unsigned n = 0;
++                for (uint32_t x : v) n += (x != 0u) ? 1u : 0u;
++                return n;
++            };
++            const auto rb_n = mask_vals(nil, REG_A6XX_RB_PS_OUTPUT_MASK), sp_n = mask_vals(nil, REG_A6XX_SP_PS_OUTPUT_MASK);
++            const auto rb_b = mask_vals(bound, REG_A6XX_RB_PS_OUTPUT_MASK), sp_b = mask_vals(bound, REG_A6XX_SP_PS_OUTPUT_MASK);
++            BinvsBatchOut nil_o, bound_o;
++            nil_o.ib1 = nil;
++            bound_o.ib1 = bound;
++            const unsigned sds_nil = count_draw_state(nil_o, kSdsVa), sds_bound = count_draw_state(bound_o, kSdsVa);
++            // The pass with its colour attachment is the old stream with the word on or off.
++            CHECK(b.unbound_mrt_binds == a.unbound_mrt_binds, "mode %u sds %u: bound-colour pass moved the counter", mode, sds_dw);
++            if (sds_dw != 0u) CHECK(sds_bound >= 1u, "mode %u: SDS bound with a colour attachment (%u)", mode, sds_bound);
++            if (sds_dw == 0u) CHECK(nonzero(rb_b) + nonzero(sp_b) >= 2u, "mode %u: bound pass has output masks on", mode);
++            if (!on) {
++                CHECK(c.unbound_mrt_binds == b.unbound_mrt_binds && c.unbound_mrt_sds_skips == b.unbound_mrt_sds_skips,
++                      "word off: counters moved");
++                if (sds_dw == 0u) CHECK(nonzero(rb_n) + nonzero(sp_n) >= 2u, "word off: nil-colour pass keeps the output masks on (old stream)");
++                if (sds_dw != 0u) CHECK(sds_nil >= 1u, "word off: SDS still bound in the nil-colour pass (%u)", sds_nil);
++            } else {
++                // A GMEM pass is walked more than once (binning, tile body), so a pass counts one or more binds.
++                CHECK(c.unbound_mrt_binds >= b.unbound_mrt_binds + 1u,
++                      "mode %u sds %u: a masked bind is counted (%llu -> %llu)", mode, sds_dw,
++                      static_cast<unsigned long long>(b.unbound_mrt_binds), static_cast<unsigned long long>(c.unbound_mrt_binds));
++                CHECK((sds_dw != 0u) ? (c.unbound_mrt_sds_skips >= b.unbound_mrt_sds_skips + 1u) : (c.unbound_mrt_sds_skips == b.unbound_mrt_sds_skips),
++                      "mode %u sds %u: SDS skip counter", mode, sds_dw);
++                CHECK(!rb_n.empty() && !sp_n.empty() && nonzero(rb_n) == 0u && nonzero(sp_n) == 0u,
++                      "mode %u sds %u: nil-colour pass writes output masks (%zu/%zu writes) all zero", mode, sds_dw,
++                      rb_n.size(), sp_n.size());
++                CHECK(sds_nil == 0u, "mode %u sds %u: pre-baked SDS bound in the nil-colour pass (%u)", mode, sds_dw, sds_nil);
++            }
++            std::printf("%-34s mode=%u sds=%u: masks bound pass rb=%zu/sp=%zu nonzero, nil pass rb=%u sp=%u nonzero, "
++                        "SDS binds %u/%u, counter +%llu (sds skips +%llu)\n",
++                        on ? "unbound MRT, word on" : "unbound MRT, word off", mode, sds_dw,
++                        static_cast<size_t>(nonzero(rb_b)), static_cast<size_t>(nonzero(sp_b)), nonzero(rb_n), nonzero(sp_n),
++                        sds_bound, sds_nil, static_cast<unsigned long long>(c.unbound_mrt_binds - b.unbound_mrt_binds),
++                        static_cast<unsigned long long>(c.unbound_mrt_sds_skips - b.unbound_mrt_sds_skips));
++        }
++    }
++}
++
+ int main(int argc, char **argv) {
+     static const char *const kModes[] = {"on",        "off",          "comp-off",  "lrz-off", "clear-off", "clip-off",
+                                          "fsync-on",  "fsync-refused", "fsync-off", "fbd-off", "fbd-all",   "fbd-spm",
+@@ -3855,14 +3957,14 @@ int main(int argc, char **argv) {
+                                          "cleanonly-on", "cleanonly-off", "fastsub-on", "fastsub-off",
+                                          "present-on", "present-off", "profext-on", "profext-off",
+                                          "ccuguard-on", "ccuguard-off", "genclear-on", "genclear-off",
+-                                         "binvs-on", "binvs-off"};
++                                         "binvs-on", "binvs-off", "unmrt-on", "unmrt-off"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+         std::fprintf(stderr,
+                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+                      "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
+-                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off|ccuguard-on|ccuguard-off|genclear-on|genclear-off|binvs-on|binvs-off [batch-dir]\n",
++                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off|ccuguard-on|ccuguard-off|genclear-on|genclear-off|binvs-on|binvs-off|unmrt-on|unmrt-off [batch-dir]\n",
+                      argv[0]);
+         return 2;
+     }
+@@ -4166,6 +4268,20 @@ int main(int argc, char **argv) {
+                              : "segment refused, inline_args[4] ignored, stream identical, counters unchanged");
+         return 0;
+     }
++    // T1 R1: unmrt-on / unmrt-off run only the nil-colour-attachment cases (the caller sets NATIVE_METAL_UNBOUND_MRT=1
++    // for unmrt-on; read once per process).
++    const bool unmrt_on = std::strcmp(argv[1], "unmrt-on") == 0;
++    if (unmrt_on || std::strcmp(argv[1], "unmrt-off") == 0) {
++        test_unbound_mrt(unmrt_on);
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: pipeline colour outputs the pass leaves nil %s: %s\n", argv[1],
++                    unmrt_on ? "emitted as no-format inline state, the pre-baked SDS skipped, counters count the binds"
++                             : "old stream, output masks stay on, counters unchanged");
++        return 0;
++    }
+     const bool ccuguard_on = std::strcmp(argv[1], "ccuguard-on") == 0;
+     const bool ccuguard_off = std::strcmp(argv[1], "ccuguard-off") == 0;
+     if (ccuguard_on || ccuguard_off) {
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 1197f0a..ed9ebda 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3824,6 +3824,13 @@ __attribute__((constructor)) static void nm_v2_refuse_enc_bridge(void) {
+     if (getenv("NATIVE_METAL_REFUSE_ENC") == nullptr && nm_v2_boot_word_present("nm-refuse-enc=1"))
+         setenv("NATIVE_METAL_REFUSE_ENC", "1", 0);
+ }
++// T1 R1 pipeline colour outputs the render pass leaves nil (UniXNU/NativeMetal PR #92, BSD-2-Clause-Patent, method; read by the
++// A840 PM4 instance). Default off until the tablet passes: on with the boot word nm-unbound-mrt=1 ->
++// NATIVE_METAL_UNBOUND_MRT=1 at dylib load, or that env var for one process.
++__attribute__((constructor)) static void nm_v2_unbound_mrt_bridge(void) {
++    if (getenv("NATIVE_METAL_UNBOUND_MRT") == nullptr && nm_v2_boot_word_present("nm-unbound-mrt=1"))
++        setenv("NATIVE_METAL_UNBOUND_MRT", "1", 0);
++}
+ // WB U8 scheduled-on-submit and the display hold (OnePlus Pad 2 Pro a372044 / aa226c1 and AdrenoMetal 6973c34, MIT,
+ // methods; our kernel's own selector, inbox/inst18wb/U8-SELECTOR.md). Default off until the tablet passes: on with the
+ // boot word nm-displayhold=1 -> NATIVE_METAL_DISPLAYHOLD=1 at dylib load, or that env var for one process. Needs the
+@@ -8831,6 +8838,22 @@ nmv2_ios_root_unlocked:
+                                    nm_v2_refuse_enc_on() ? 1u : 0u,
+                                    (unsigned long long)nm_v2_we1::gRefusedEncoders.load(std::memory_order_relaxed),
+                                    (unsigned long long)nm_v2_we1::gDrawsNoPipeline.load(std::memory_order_relaxed));
++                            // T1 (patches 0172-): the state of each T1 word as this process sees it (log only).
++                            // R1 (A840 only): pipeline binds that had a colour output masked off because the pass left its
++                            // attachment nil, and of those the binds that skipped the pre-baked draw-state group.
++                            if (statsGen8) {
++                                NmPm4T1Stats t1s{};
++                                nm_pm4_a8xx_get_t1_stats(&t1s);
++                                os_log(nm_v2_os_log(), "nmv2-t1-r1 unbound_mrt=%u masked_binds=%llu sds_skipped=%llu",
++                                       t1s.unbound_mrt_enabled, (unsigned long long)t1s.unbound_mrt_binds,
++                                       (unsigned long long)t1s.unbound_mrt_sds_skips);
++                                static std::atomic<bool> sT1R1First{false};
++                                if (t1s.unbound_mrt_binds != 0u && !sT1R1First.exchange(true, std::memory_order_relaxed)) {
++                                    os_log(nm_v2_os_log(),
++                                           "nmv2-t1-r1 first nil colour attachment: a pipeline colour output was emitted as no format"
++                                           " (pid=%d)", (int)getpid());
++                                }
++                            }
+                             // W5 (patches 0161-): the state of each W5 word as this process sees it (log only).
+                             // binvs_strip (G28, landed in W7) is NATIVE_METAL_BINVS_STRIP; concurrent_bin (G29)
+                             // is 0 until its patch lands. Kept so the line has the planned shape.
+-- 
+2.43.0
+

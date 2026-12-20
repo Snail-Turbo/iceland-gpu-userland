@@ -355,6 +355,13 @@ LICENSE-BASIS.md.
     Default off (nm-refuse-enc=1). No text is copied.
     Copyright (c) their authors (the AdrenoMetal contributors).
 
+36. Patch 0172 (T1 R1) takes the method of UniXNU/NativeMetal pull request 92 (BSD-2-Clause-Patent, text below):
+    a pipeline colour output whose attachment the render pass leaves nil is emitted as "no format" (output masks
+    zero, inline state instead of the pre-baked draw-state group) so the fragment shader cannot write through
+    address 0. Written fresh for the A840 instance of the PM4 emitter (cpp/pm4-a740 shared source); default off
+    (nm-unbound-mrt=1). No text is copied.
+    Copyright (c) 2026, UniXNU contributors.
+
 Changes in patches/nativemetal-nm/0001-0059 (no 0013 and 0023 since 8 Dec 2026) are by the iceland project,
 except patch 0036, which is the commit of item 14 by its own author (patch 0001 imports item 2; patch 0025
 ports item 6; patches 0048-0050 restore item 20's code of item 1), and are offered
