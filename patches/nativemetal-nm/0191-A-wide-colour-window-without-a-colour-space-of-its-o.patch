@@ -1,0 +1,183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:33:30 +0200
+Subject: [PATCH 191/193] A wide-colour window without a colour space of its
+ own keeps extended sRGB (nm-xr10-apps)
+
+While a program has set no colour space for its layer, -[CAMetalLayer
+setPixelFormat:] sets the default one of the format: extended sRGB for the
+XR10 formats, extended linear sRGB for half-float. The gamma-coded values of a
+program that asked for an XR10 format were then taken as linear light, and
+grey 0.50 was shown as 0.74.
+
+Such a layer gets extended sRGB now, as a default, the way the setter itself
+does it: the next change of the format replaces it, and a colour space the
+program sets wins.
+
+The methods the hook uses are checked by name and type. If one is missing or
+different, the class is left alone and one line says so. The line of the first
+wide-colour window says whether the layer had a colour space of its own.
+---
+ .../NativeAdrenoMetalV2.mm                    | 39 +++++++++++++++----
+ .../tests/nmv2_objc_runtime_test.mm           | 39 +++++++++++++++++--
+ 2 files changed, 68 insertions(+), 10 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 14bb3cd..0936a4a 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -42025,6 +42025,20 @@ static id nm_v2_make_metal_device(NMV2DeviceState *state) {
+ // nm-xr10-apps: a window that asks for wide colour. QuartzCore gives a CAMetalLayer an XR10 format only on a device that
+ // answers supportsExtendedXR10Formats and raises an exception otherwise, which ends the program. The layer gets half-float
+ // instead, the format of extended-range windows on every Mac; its pictures are then ordinary half-float surfaces.
++//
++// The setter also gives a layer whose program has set no colour space the default one of the format: extended sRGB for an XR10
++// format, extended linear sRGB for half-float. The program's values are the coded ones; taken as linear light they are far too
++// bright (0.50 is shown as 0.74). So such a layer gets extended sRGB, as the setter would do it: as a default, which the
++// next change of the format replaces.
++static const void *nm_v2_extended_srgb(void) {
++    // One for the process. The bundle does not link CoreGraphics; QuartzCore, which has CAMetalLayer, does.
++    static const void *const space = []() -> const void * {
++        const auto create = (const void *(*)(CFStringRef))dlsym(RTLD_DEFAULT, "CGColorSpaceCreateWithName");
++        const auto name = (const CFStringRef *)dlsym(RTLD_DEFAULT, "kCGColorSpaceExtendedSRGB");
++        return create && name ? create(*name) : nullptr;
++    }();
++    return space;
++}
+ static void (*gNMV2LayerSetPixelFormat)(id, SEL, NSUInteger) = nullptr;
+ static void nm_v2_layer_set_pixel_format(id layer, SEL sel, NSUInteger asked) {
+     if (__builtin_expect(!nm_xr10_is((uint64_t)asked), 1)) {
+@@ -42032,26 +42046,37 @@ static void nm_v2_layer_set_pixel_format(id layer, SEL sel, NSUInteger asked) {
+         return;
+     }
+     gNMV2LayerSetPixelFormat(layer, sel, (NSUInteger)kNmMtlRGBA16Float);
++    const BOOL ownSpace = ((BOOL (*)(id, SEL))objc_msgSend)(layer, sel_registerName("nonDefaultColorspace"));
++    const void *const space = ownSpace ? nullptr : nm_v2_extended_srgb();
++    if (space)
++        ((void (*)(id, SEL, const void *, BOOL))objc_msgSend)(layer, sel_registerName("setColorspace:nonDefault:"), space, NO);
+     // A picture without alpha covers what is behind it; half-float has an alpha the program does not know of.
+     if (!nm_xr10_alpha((uint64_t)asked))
+         ((void (*)(id, SEL, BOOL))objc_msgSend)(layer, sel_registerName("setOpaque:"), YES);
+     static std::atomic<bool> sFirst{false};
+     if (!sFirst.exchange(true, std::memory_order_relaxed)) {
+-        os_log(nm_v2_os_log(), "nmv2-xr10 first wide-colour window of this process: asked for format %lu, gets half-float",
+-               (unsigned long)asked);
++        os_log(nm_v2_os_log(),
++               "nmv2-xr10 first wide-colour window of this process: asked for format %lu, gets half-float, has a colour space of its own: %u",
++               (unsigned long)asked, ownSpace ? 1u : 0u);
+     }
+ }
+ static BOOL nm_v2_install_layer_formats(Class layer) {
+     if (!layer) return NO;   // a program without windows
+     static std::atomic<bool> sDone{false};
+-    const SEL sel = sel_registerName("setPixelFormat:");
+-    Method m = class_getInstanceMethod(layer, sel);
+-    const char *types = m ? method_getTypeEncoding(m) : nullptr;
+-    if (!types || strcmp(types, "v24@0:8Q16") != 0) {
+-        nm_v2_oslog_err("nmv2-xr10 wide-colour windows stay as they are: -setPixelFormat: is %s", types ? types : "missing");
++    static const struct { const char *name, *types; } kUsed[] = {
++        {"setPixelFormat:", "v24@0:8Q16"},
++        {"nonDefaultColorspace", "B16@0:8"},
++        {"setColorspace:nonDefault:", "v28@0:8^{CGColorSpace=}16B24"},
++    };
++    for (const auto &used : kUsed) {
++        Method method = class_getInstanceMethod(layer, sel_registerName(used.name));
++        const char *types = method ? method_getTypeEncoding(method) : nullptr;
++        if (types && strcmp(types, used.types) == 0) continue;
++        nm_v2_oslog_err("nmv2-xr10 wide-colour windows stay as they are: -%s is %s", used.name, types ? types : "missing");
+         return NO;
+     }
+     if (sDone.exchange(true)) return YES;
++    Method m = class_getInstanceMethod(layer, sel_registerName(kUsed[0].name));
+     gNMV2LayerSetPixelFormat = (void (*)(id, SEL, NSUInteger))method_getImplementation(m);
+     method_setImplementation(m, (IMP)nm_v2_layer_set_pixel_format);
+     return YES;
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 74d1616..35bf4b0 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -19,11 +19,13 @@
+ #import <OSLog/OSLog.h>
+ #include <os/log.h>
+ #import <IOSurface/IOSurface.h>
++#import <CoreGraphics/CGColorSpace.h>
+ #import <objc/message.h>
+ #import <objc/runtime.h>
+ #include <mach/mach.h>
+ #include <mach/mach_time.h>
+ #include <mach/thread_policy.h>
++#include <dlfcn.h>
+ #include <os/lock.h>
+ #include <pthread.h>
+ #include <unistd.h>
+@@ -4123,18 +4125,35 @@ static void test_depth_stencil_buffer_texture_copies(id<MTLDevice> dev) {
+     printf("PASS: depth/stencil buffer-texture copies green\n");
+ }
+ 
+-// Stands for a CAMetalLayer.
++// Stands for a CAMetalLayer, with the colour space rule of its -setPixelFormat: (macOS 27.3): a layer whose program has set none
++// gets the default one of the format, a linear one for half-float.
++static char gTestLinearSpace, gTestCodedSpace, gTestProgramSpace;   // only their addresses are used
+ @interface NMV2TestLayer : NSObject {
+ @public
+     NSUInteger _format;
+     BOOL _opaque;
++    BOOL _ownSpace;
++    const void *_space;
+ }
+ - (void)setPixelFormat:(NSUInteger)format;
+ - (void)setOpaque:(BOOL)opaque;
++- (BOOL)nonDefaultColorspace;
++- (void)setColorspace:(CGColorSpaceRef)space nonDefault:(BOOL)own;
+ @end
+ @implementation NMV2TestLayer
+-- (void)setPixelFormat:(NSUInteger)format { _format = format; }
++- (void)setPixelFormat:(NSUInteger)format {
++    if (!_space || !_ownSpace) {
++        _space = format == (NSUInteger)MTLPixelFormatRGBA16Float ? &gTestLinearSpace : &gTestCodedSpace;
++        _ownSpace = NO;
++    }
++    _format = format;
++}
+ - (void)setOpaque:(BOOL)opaque { _opaque = opaque; }
++- (BOOL)nonDefaultColorspace { return _ownSpace; }
++- (void)setColorspace:(CGColorSpaceRef)space nonDefault:(BOOL)own {
++    _space = space;
++    _ownSpace = own;
++}
+ @end
+ 
+ // Wide colour (BGR10_XR, BGRA10_XR) in a program (nm-xr10-apps, gen8): half-float inside, 10-bit codes for the processor, a
+@@ -4189,14 +4208,28 @@ static void test_xr10_apps(id<MTLDevice> dev) {
+         [cb waitUntilCompleted];
+         assert(cb.status == MTLCommandBufferStatusError && cb.error != nil);
+     }
++    // The window. The colour space comes from CoreGraphics, which a program with a CAMetalLayer has and this test has not.
++    assert(dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY) != nullptr);
+     assert(nm_v2_host_test_install_layer_formats([NMV2TestLayer class]));
+     NMV2TestLayer *layer = [[NMV2TestLayer alloc] init];
+     [layer setPixelFormat:(NSUInteger)MTLPixelFormatBGRA8Unorm];
+-    assert(layer->_format == (NSUInteger)MTLPixelFormatBGRA8Unorm && !layer->_opaque);
++    assert(layer->_format == (NSUInteger)MTLPixelFormatBGRA8Unorm && !layer->_opaque && layer->_space == &gTestCodedSpace);
+     [layer setPixelFormat:(NSUInteger)MTLPixelFormatBGRA10_XR];
+     assert(layer->_format == (NSUInteger)MTLPixelFormatRGBA16Float && !layer->_opaque);
++    const void *const windowSpace = layer->_space;
++    assert(windowSpace != nullptr && windowSpace != &gTestLinearSpace && windowSpace != &gTestCodedSpace && !layer->_ownSpace);
+     [layer setPixelFormat:(NSUInteger)MTLPixelFormatBGR10_XR];
+     assert(layer->_format == (NSUInteger)MTLPixelFormatRGBA16Float && layer->_opaque);
++    assert(layer->_space == windowSpace && !layer->_ownSpace);
++    // It was only a default: the next format brings its own, and half-float asked for by the program is linear, as on every Mac.
++    [layer setPixelFormat:(NSUInteger)MTLPixelFormatRGBA16Float];
++    assert(layer->_space == &gTestLinearSpace && !layer->_ownSpace);
++    [layer setPixelFormat:(NSUInteger)MTLPixelFormatBGRA8Unorm];
++    assert(layer->_space == &gTestCodedSpace && !layer->_ownSpace);
++    // A space the program has set stays.
++    [layer setColorspace:(CGColorSpaceRef)&gTestProgramSpace nonDefault:YES];
++    [layer setPixelFormat:(NSUInteger)MTLPixelFormatBGR10_XR];
++    assert(layer->_format == (NSUInteger)MTLPixelFormatRGBA16Float && layer->_space == &gTestProgramSpace && layer->_ownSpace);
+     printf("PASS: test_xr10_apps\n");
+ }
+ 
+-- 
+2.43.0
+

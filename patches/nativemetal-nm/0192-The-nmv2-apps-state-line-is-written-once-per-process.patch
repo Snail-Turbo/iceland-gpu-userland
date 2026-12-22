@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:35:57 +0200
+Subject: [PATCH 192/193] The nmv2-apps state line is written once per process
+
+It says which of nm-depth-mips, nm-vfx, nm-commit-wait and nm-xr10-apps are
+on. That does not change while a process runs, but WindowServer wrote it again
+with every report, about every 10 seconds.
+---
+ objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm | 11 +++++++----
+ 1 file changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 0936a4a..4859bc2 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -8983,10 +8983,13 @@ nmv2_ios_root_unlocked:
+                                    nmxOn("NATIVE_METAL_DISABLE_AIR_WAVE"),
+                                    nmxOn("NATIVE_METAL_DISABLE_CS_TPG"),
+                                    nm_v2_ws_offload_on() ? 1u : 0u);
+-                            // The state of each word that only programs use (log only; Weather, Photos).
+-                            os_log(nm_v2_os_log(), "nmv2-apps depth_mips=%u vfx=%u commit_wait=%u xr10=%u",
+-                                   nm_v2_depth_mips_on() ? 1u : 0u, nm_v2_vfx_on() ? 1u : 0u,
+-                                   nm_v2_commit_wait_in(false) ? 1u : 0u, nm_v2_xr10_apps_on() ? 1u : 0u);
++                            // The state of each word that only programs use (log only; Weather, Photos). It never changes: once.
++                            static std::atomic<bool> sAppsLogged{false};
++                            if (!sAppsLogged.exchange(true, std::memory_order_relaxed)) {
++                                os_log(nm_v2_os_log(), "nmv2-apps depth_mips=%u vfx=%u commit_wait=%u xr10=%u",
++                                       nm_v2_depth_mips_on() ? 1u : 0u, nm_v2_vfx_on() ? 1u : 0u,
++                                       nm_v2_commit_wait_in(false) ? 1u : 0u, nm_v2_xr10_apps_on() ? 1u : 0u);
++                            }
+                             // WB (patches 0169-): the state of each WB word as this process sees it (log only).
+                             os_log(nm_v2_os_log(),
+                                    "nmv2-wb encode_sched=%u ref_policy=%d ref_prio=%d adopted=%u refused=%u qprio_forwards=%u",
+-- 
+2.43.0
+

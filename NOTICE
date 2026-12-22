@@ -366,7 +366,8 @@ LICENSE-BASIS.md.
     (BSD-2-Clause-Patent, text below): commit and commitAndWaitUntilSubmitted wait, for a bounded time, for
     encoders another thread still has open, and the Rust FFI refuses to take a plan with a render pass open.
     Written fresh (no Objective-C exception handling: the open count is released by a scope guard); default off
-    (nm-commit-wait=1). No text is copied.
+    (nm-commit-wait=1); since patch 0188 built in for every program but WindowServer (off: nm-commit-wait=0). No
+    text is copied.
     Copyright (c) 2026, UniXNU contributors.
 
 38. Patch 0174 (T1 R3b) takes the method of UniXNU/NativeMetal commit 2c77683 (BSD-2-Clause-Patent, text below):
@@ -408,6 +409,25 @@ LICENSE-BASIS.md.
     fresh as the nm-gpubench scene scanoutubwc (tools/nm-gpubench/nm_gpubench.mm) at this tablet's panel size;
     patches 0181-0182, 0184 and 0185 extend that scene. Measurement only. No text is copied.
     Copyright (c) its author (mateusseiboth).
+
+43. Patches 0186 and 0189 come from FlintyLemming/snapdragon-hackintosh-x1 commit 888547a (MIT, text below).
+    0186 is adapted from tools/stage4-native-metal/patches/NativeMetal-x1-ds-mips.patch there: a depth/stencil
+    texture with mip levels keeps all depth levels first and all stencil levels behind them, with one view per
+    level; the names, the two words that carry the place of the stencil plane and parts of the tests are taken from
+    it. The offsets and pitches follow Mesa's freedreno/fdl/fd6_layout.c (item 3). Built in (off: nm-depth-mips=0).
+    0189 takes the method of tools/stage4-native-metal/photos (Packing.hpp): a program that asks for a wide-colour
+    (XR10) window gets a half-float one, and the scale and rounding between 10-bit codes and half-float. Written
+    fresh, no text is copied; built in (off: nm-xr10-apps=0). Patches 0191 and 0193 are this project's own
+    follow-ups to 0189.
+    Copyright (c) 2026 sqlsec and the Snapdragon Hackintosh contributors.
+
+44. Patch 0187 takes the methods of UniXNU/NativeMetal pull request 81, commits 89b22a0 and a6b8adf
+    (BSD-2-Clause-Patent, text below): the amplification id and count of a vertex or fragment function are the
+    constants 0 and 1, a null test of a storage buffer in a drawing stage asks its descriptor for the size, a
+    compare-and-exchange may give the expected value by address, and an argument encoder can be made from a buffer
+    binding. The few lines in cpp/air-to-nir that read the two inputs are the same as there; the rest is written
+    fresh, and the encoder is made another way; built in (off: nm-vfx=0).
+    Copyright (c) 2026, UniXNU contributors.
 
 Changes in patches/nativemetal-nm/0001-0059 (no 0013 and 0023 since 8 Dec 2026) are by the iceland project,
 except patch 0036, which is the commit of item 14 by its own author (patch 0001 imports item 2; patch 0025

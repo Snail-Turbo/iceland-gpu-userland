@@ -1,0 +1,543 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:47:56 +0200
+Subject: [PATCH 187/193] What Weather's effects framework needs of shaders and
+ argument buffers (nm-vfx, built in, on)
+
+Weather draws its sky with VFX.framework. Its vertex functions that take the
+amplification id were refused, so their pipelines were nil.
+
+Compiler: the amplification id and count of a vertex or fragment function are
+the constants 0 and 1, since a draw has one view here. A null test of a device
+buffer in a vertex or fragment function asks the descriptor for its size,
+which is 0 when nothing is bound. An atomic compare-and-exchange may give the
+expected value by address. Only functions that were refused before compile
+differently.
+
+Front end: -newArgumentEncoderWithBufferBinding: makes the encoder that
+-newArgumentEncoderWithBufferIndex: of the same function makes.
+
+Source: UniXNU/NativeMetal pull request 81 (89b22a0, a6b8adf,
+BSD-2-Clause-Patent). The method is theirs, and the lines that read the two
+inputs are the same; the rest is written fresh, and the encoder is made
+another way.
+
+The compiler revision carries "+novfx" while the word is off, so the shader
+cache keeps the two apart.
+
+Test: test_air_v6_unit, case vfx_inputs.
+Log: vfx= in the nmv2-apps line of WindowServer; "nmv2-vfx first argument
+encoder from a buffer binding: ...", once per process.
+Off: boot word nm-vfx=0 or NATIVE_METAL_DISABLE_VFX=1.
+---
+ .../include/air_to_nir/air_module.hpp         |   2 +
+ cpp/air-to-nir/src/air_metadata.cpp           |   4 +
+ cpp/air-to-nir/src/air_to_nir.cpp             |  44 +++++-
+ cpp/air-to-nir/src/air_to_nir_cabi.cpp        |  21 ++-
+ cpp/air-to-nir/src/nm_words.hpp               |   9 ++
+ cpp/air-to-nir/tests/test_air_v6_unit.cpp     | 135 ++++++++++++++++++
+ .../NativeAdrenoMetalV2.mm                    | 111 ++++++++++----
+ .../tests/nmv2_objc_runtime_test.mm           |   3 +
+ 8 files changed, 286 insertions(+), 43 deletions(-)
+
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_module.hpp b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+index 4b5c9d0..872fc18 100644
+--- a/cpp/air-to-nir/include/air_to_nir/air_module.hpp
++++ b/cpp/air-to-nir/include/air_to_nir/air_module.hpp
+@@ -209,6 +209,8 @@ enum class AirArgKind : uint8_t {
+     InstanceId,
+     BaseVertex,
+     BaseInstance,
++    AmplificationId,
++    AmplificationCount,
+     Position,
+     VertexInput,
+     FragmentInput,
+diff --git a/cpp/air-to-nir/src/air_metadata.cpp b/cpp/air-to-nir/src/air_metadata.cpp
+index 2326ed2..50d9710 100644
+--- a/cpp/air-to-nir/src/air_metadata.cpp
++++ b/cpp/air-to-nir/src/air_metadata.cpp
+@@ -176,6 +176,10 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
+             arg.kind = AirArgKind::BaseVertex;
+         } else if (key == "air.base_instance") {
+             arg.kind = AirArgKind::BaseInstance;
++        } else if (key == "air.amplification_id") {
++            arg.kind = AirArgKind::AmplificationId;
++        } else if (key == "air.amplification_count") {
++            arg.kind = AirArgKind::AmplificationCount;
+         } else if (key == "air.position") {
+             arg.kind = AirArgKind::Position;
+         } else if (key == "air.vertex_input") {
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index df5cfad..e121fa6 100644
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -1750,6 +1750,16 @@ private:
+             case AirArgKind::BaseInstance:
+                 av.ssa = cast_sysval_to_type(nir_load_base_instance(&b_), tid);
+                 break;
++            case AirArgKind::AmplificationId:
++            case AirArgKind::AmplificationCount:
++                // The device answers only an amplification count of 1 (supportsVertexAmplificationCount:), so every draw
++                // has one view: id 0, count 1.
++                if (entry_.stage != AirStage::Compute && !nm_air_vfx_off()) {
++                    av.ssa = cast_sysval_to_type(
++                        nir_imm_int(&b_, arg.kind == AirArgKind::AmplificationCount ? 1 : 0), tid);
++                    break;
++                }
++                return fail_unsupported_arg(arg);
+             case AirArgKind::Position:
+                 av.ssa = cast_sysval_to_type(nir_load_frag_coord(&b_), tid);
+                 break;
+@@ -2075,13 +2085,17 @@ private:
+                 break;
+             }
+             default:
+-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+-                            "unsupported AIR entry argument metadata for arg " +
+-                                std::to_string(arg.arg_index) + " (" + arg.arg_name + ")");
++                return fail_unsupported_arg(arg);
+         }
+         return true;
+     }
+ 
++    bool fail_unsupported_arg(const AirArgMeta &arg) {
++        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
++                    "unsupported AIR entry argument metadata for arg " +
++                        std::to_string(arg.arg_index) + " (" + arg.arg_name + ")");
++    }
++
+     bool bind_entry_args(const AirFunction &fn, std::unordered_map<uint32_t, AirVal> &vals) {
+         uint32_t next_frag_var = 0;
+         uint32_t next_vert_attr = 0;
+@@ -5398,6 +5412,19 @@ private:
+                 out.ssa = old;
+                 return true;
+             }
++            if (contains(name, ".cmpxchg.") && args.size() >= 3 && args[1].is_ptr && args[2].ssa && !nm_air_vfx_off()) {
++                // atomic_compare_exchange_weak_explicit(object, expected *, desired, ...): the old value of *object is the
++                // result and goes back into *expected. Apple's code compares the result with the value it had put there.
++                AirVal expected;
++                if (!lower_load(args[1].ptr, args[2].type_id, 4, expected)) return false;
++                if (!expected.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + ": expected value is not a scalar");
++                AirVal old;
++                old.type_id = args[2].type_id;
++                if (!lower_atomic_cmpxchg(ptr, expected.ssa, args[2].ssa, is_local, old.ssa)) return false;
++                if (!lower_store(args[1].ptr, old, 4)) return false;
++                out.ssa = old.ssa;
++                return true;
++            }
+             if (args.size() >= 2 && args[1].ssa) {
+                 const bool is_fp = contains(name, ".f32") || contains(name, ".f16");
+                 const bool is_s = contains(name, ".s.");
+@@ -6593,6 +6620,17 @@ private:
+                                 if (nir_def *va = materialize_buffer_va(p)) {
+                                     return nir_ieq_imm(&b_, va, 0);
+                                 }
++                                // A drawing stage has no table of buffer addresses. The front end leaves the descriptor
++                                // of an unbound storage buffer all zero (Turnip's null descriptor) and gives a bound
++                                // one at least one element, so its size is 0 exactly when nothing is bound. A uniform
++                                // buffer has no such query; a null test of one stays refused.
++                                if (p.kind == PtrKind::DeviceBuffer && entry_.stage != AirStage::Compute &&
++                                    opts_.bindless && !nm_air_vfx_off()) {
++                                    struct _nir_get_ssbo_size_indices sidx{};
++                                    nir_def *size = _nir_build_get_ssbo_size(
++                                        &b_, 32, make_bindless_handle(stage_desc_set(), p.desc_slot), sidx);
++                                    return nir_ieq_imm(&b_, size, 0);
++                                }
+                                 return nullptr;
+                             }
+                             case PtrKind::LocalAlloca:
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 187a58b..66f500f 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -410,18 +410,15 @@ const char *nm_air_compiler_revision(void) {
+     const bool no_pre = preamble_consts_disabled();
+     const char *base = no_pre ? (no_alias ? kRevisionNoAliasRtNoPre : kRevisionAliasRtNoPre)
+                               : (no_alias ? kRevisionNoAliasRtPre : kRevisionAliasRtPre);
+-    // iceland S12-025: the read-only pruning of never-written device buffers changes the reflection a shader
+-    // compiles to, so the word's off state gets its own cache revision (on = the revision of before, unchanged).
+-    if (nm_air_ro_prune_off()) {
+-        static const std::string off_rev = std::string(base) + "+noroprune" + (nm_air::bindless_safe_on() ? "+bindlesssafe" : "");
+-        return off_rev.c_str();
+-    }
+-    // T1 R2: the compile differs with the word on, so its cache entries get their own revision (off: the revision of before).
+-    if (nm_air::bindless_safe_on()) {
+-        static const std::string safe_rev = std::string(base) + "+bindlesssafe";
+-        return safe_rev.c_str();
+-    }
+-    return base;
++    // Each word that changes what a shader compiles to gives the cache a revision of its own while it is not at its
++    // default: the read-only pruning of never-written device buffers (iceland S12-025) and the inputs of nm-vfx when
++    // off, bindless safety (T1 R2) when on. All at their defaults: the plain revision.
++    static const std::string words = std::string(nm_air_ro_prune_off() ? "+noroprune" : "") +
++                                     (nm_air::bindless_safe_on() ? "+bindlesssafe" : "") +
++                                     (nm_air_vfx_off() ? "+novfx" : "");
++    if (words.empty()) return base;
++    static const std::string rev = std::string(base) + words;
++    return rev.c_str();
+ }
+ 
+ // iceland RENDER (0044). Built in (1). Off: the boot-line word nm-imm-preamble=0 (every process; read once from
+diff --git a/cpp/air-to-nir/src/nm_words.hpp b/cpp/air-to-nir/src/nm_words.hpp
+index a2c8c59..e49207d 100644
+--- a/cpp/air-to-nir/src/nm_words.hpp
++++ b/cpp/air-to-nir/src/nm_words.hpp
+@@ -34,6 +34,15 @@ inline bool off(const char *off_word, const char *env) {
+ 
+ } // namespace nm_air_words
+ 
++// What the effects framework behind Weather's sky needs of the compiler (air_to_nir.cpp): the vertex amplification inputs,
++// a null test of a buffer in a drawing stage, an atomic compare-and-exchange that takes its expected value by address.
++// Method: UniXNU/NativeMetal pull request 81, 89b22a0 (BSD-2-Clause-Patent). Off, such a shader is refused as before; the
++// compiler revision then carries "+novfx", so the cache never hands out one compiled with it. Read once per process.
++inline bool nm_air_vfx_off() {
++    static const bool v = nm_air_words::off("nm-vfx=0", "NATIVE_METAL_DISABLE_VFX");
++    return v;
++}
++
+ // S12-025: read-only pruning of never-written device buffer arguments (air_to_nir.cpp). Read once per process.
+ inline bool nm_air_ro_prune_off() {
+     static const bool v = nm_air_words::off("nm-ro-prune=0", "NATIVE_METAL_DISABLE_RO_PRUNE");
+diff --git a/cpp/air-to-nir/tests/test_air_v6_unit.cpp b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+index 2fad380..ca903cf 100644
+--- a/cpp/air-to-nir/tests/test_air_v6_unit.cpp
++++ b/cpp/air-to-nir/tests/test_air_v6_unit.cpp
+@@ -4986,6 +4986,140 @@ static bool test_air_mad_intrinsics(struct ir3_compiler *ir3) {
+     return true;
+ }
+ 
++// nm-vfx, what the shaders of VFX.framework (Weather's sky) need: the amplification inputs of a vertex and a fragment
++// function (id 0, count 1; read from the AIR metadata), a null test of a device buffer in both stages (size query of the
++// slot in set 0 / 1), and a compare-and-exchange whose expected value is given by address. A null test of a uniform buffer
++// and amplification inputs of a kernel stay refused. With NATIVE_METAL_DISABLE_VFX=1 in the environment all are.
++static bool test_vfx_inputs(struct ir3_compiler *ir3) {
++    const char *env = std::getenv("NATIVE_METAL_DISABLE_VFX");
++    const bool off = env && env[0] == '1';
++    enum { kAmplification, kNullDevice, kNullUniform };
++    auto drawing = [&](AirStage stage, int what) -> LoweringResult {
++        ModBuilder mb;
++        const uint32_t ti1 = mb.t_int(1), ti16 = mb.t_int(16), ti32 = mb.t_int(32), tf32 = mb.t_float();
++        const uint32_t tv4 = mb.t_vec(tf32, 4), tp = mb.t_ptr(tv4, what == kNullUniform ? 2u : 1u), tv = mb.t_void();
++        const bool cs = stage == AirStage::Compute;
++        const uint32_t fn_t = what == kAmplification ? mb.t_fn(cs ? tv : tv4, {ti16, ti32}) : mb.t_fn(tv4, {tp});
++        const uint32_t fidx = mb.add_func("vfx_inputs", fn_t, false);
++        const uint32_t null = mb.add_const_null(tp), zero = mb.add_const_null(tv4);
++        const uint32_t c0 = mb.add_const_int(ti32, 0), c1 = mb.add_const_int(ti32, 1);
++        mb.begin_func_body(fidx, 1);
++        const std::vector<uint32_t> args = mb.mod.functions[fidx].arg_value_ids;
++        auto inst = [&](InstKind k, uint32_t type, uint32_t opcode, std::vector<uint32_t> ops) {
++            AirInst i{}; i.kind = k; i.type_id = type; i.opcode = opcode; i.operands = std::move(ops);
++            return mb.emit(fidx, 0, i);
++        };
++        AirEntryPointMeta ep{};
++        uint32_t out = 0;
++        if (what == kAmplification) {
++            const uint32_t id = inst(InstKind::Cast, tf32, 5, {args[0]}), n = inst(InstKind::Cast, tf32, 5, {args[1]});
++            out = inst(InstKind::InsertElement, tv4, 0, {inst(InstKind::InsertElement, tv4, 0, {zero, id, c0}), n, c1});
++            // The two arguments as AIR writes them, through the metadata reader.
++            auto &md = mb.mod.metadata;
++            md.push_back(AirMetadata{});
++            auto add = [&](MdKind k, const char *s, uint32_t v, std::vector<uint32_t> ops) {
++                AirMetadata m{}; m.kind = k; if (s) m.str = s; m.val_id = v; m.operands = std::move(ops);
++                md.push_back(std::move(m));
++                return static_cast<uint32_t>(md.size() - 1);
++            };
++            auto str = [&](const char *s) { return add(MdKind::String, s, 0, {}); };
++            const uint32_t a0 = add(MdKind::Node, nullptr, 0, {add(MdKind::Value, nullptr, c0, {}), str("air.amplification_id")});
++            const uint32_t a1 = add(MdKind::Node, nullptr, 0, {add(MdKind::Value, nullptr, c1, {}), str("air.amplification_count")});
++            const uint32_t entry = add(MdKind::Node, nullptr, 0,
++                {add(MdKind::Value, nullptr, mb.mod.functions[fidx].value_id, {}), add(MdKind::Node, nullptr, 0, {}),
++                 add(MdKind::Node, nullptr, 0, {a0, a1})});
++            mb.mod.named_metadata[cs ? "air.kernel" : stage == AirStage::Vertex ? "air.vertex" : "air.fragment"] = {entry};
++            std::string err;
++            if (!parse_air_metadata(mb.mod, err) || mb.mod.entries.size() != 1u) return LoweringResult{};
++            ep = mb.mod.entries[0];
++        } else {
++            const uint32_t is_null = inst(InstKind::Cmp, ti1, 32, {args[0], null});
++            out = inst(InstKind::Select, tv4, 0, {is_null, zero, inst(InstKind::Load, tv4, 0, {args[0]})});
++            ep.inputs = {make_buf_arg(0, 3, what == kNullUniform ? 2u : 1u, what == kNullUniform ? 64u : 0u, 16)};
++            ep.inputs[0].access = NM_AIR_ACCESS_READ;
++        }
++        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = cs ? tv : tv4;
++        if (!cs) ret.operands = {out};
++        mb.emit(fidx, 0, ret, false);
++        ep.stage = stage;
++        ep.func_val_id = mb.mod.functions[fidx].value_id;
++        ep.func_name = "vfx_inputs";
++        AirOutputMeta om{};
++        om.kind = stage == AirStage::Vertex ? AirOutputKind::Position : AirOutputKind::RenderTarget;
++        om.type_name = "float4";
++        if (!cs) ep.outputs = {om};
++        LoweringOptions opts{};
++        opts.fs_desc_set_1 = stage == AirStage::Fragment;
++        opts.capture_disasm = true;
++        return compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
++    };
++    auto cas = [&]() -> LoweringResult {
++        ModBuilder mb;
++        const uint32_t tv = mb.t_void(), ti1 = mb.t_int(1), ti32 = mb.t_int(32);
++        const uint32_t tp_dev = mb.t_ptr(ti32, 1), tp_loc = mb.t_ptr(ti32, 0);
++        const uint32_t decl = mb.add_func("air.atomic.global.cmpxchg.weak.i32",
++            mb.t_fn(ti32, {tp_dev, tp_loc, ti32, ti32, ti32, ti32, ti32, ti1}), true);
++        const uint32_t fidx = mb.add_func("vfx_cas", mb.t_fn(tv, {tp_dev, tp_dev}), false);
++        const uint32_t c0 = mb.add_const_int(ti32, 0), c7 = mb.add_const_int(ti32, 7), c9 = mb.add_const_int(ti32, 9);
++        const uint32_t cf = mb.add_const_int(ti1, 0);
++        mb.begin_func_body(fidx, 1);
++        const std::vector<uint32_t> args = mb.mod.functions[fidx].arg_value_ids;
++        AirInst al{}; al.kind = InstKind::Alloca; al.type_id = tp_loc; al.aux_type_id = ti32; al.alignment = 4;
++        const uint32_t expected = mb.emit(fidx, 0, al);
++        AirInst s0{}; s0.kind = InstKind::Store; s0.type_id = tv; s0.operands = {expected, c7}; s0.alignment = 4;
++        mb.emit(fidx, 0, s0, false);
++        AirInst call{}; call.kind = InstKind::Call; call.type_id = ti32; call.callee_val_id = mb.mod.functions[decl].value_id;
++        call.operands = {args[0], expected, c9, c0, c0, c0, c0, cf};
++        const uint32_t old = mb.emit(fidx, 0, call);
++        AirInst ld{}; ld.kind = InstKind::Load; ld.type_id = ti32; ld.operands = {expected}; ld.alignment = 4;
++        const uint32_t now = mb.emit(fidx, 0, ld);
++        AirInst sum{}; sum.kind = InstKind::BinOp; sum.opcode = 1; sum.type_id = ti32; sum.operands = {old, now};
++        AirInst s1{}; s1.kind = InstKind::Store; s1.type_id = tv; s1.operands = {args[1], mb.emit(fidx, 0, sum)};
++        mb.emit(fidx, 0, s1, false);
++        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
++        mb.emit(fidx, 0, ret, false);
++        AirEntryPointMeta ep{};
++        ep.stage = AirStage::Compute;
++        ep.func_val_id = mb.mod.functions[fidx].value_id;
++        ep.func_name = "vfx_cas";
++        ep.inputs = {make_buf_arg(0, 0, 1, 0, 4), make_buf_arg(1, 1, 1, 0, 4)};
++        LoweringOptions opts{};
++        opts.capture_disasm = true;
++        opts.capture_nir = true;
++        return compile_air_entry_to_ir3(ir3, NM_AIR_CHIP_ADRENO_740, mb.mod, ep, opts);
++    };
++    bool good = true;
++    auto expect = [&](const char *what, const LoweringResult &r, bool want, const char *text) {
++        const bool ok = r.status == NM_AIR_OK && !r.ir3_bytes.empty();
++        if (ok == want && (!want || r.disasm_text.find(text) != std::string::npos)) return;
++        std::fprintf(stderr, "[FAIL] vfx_inputs %s: st=%d want %s with '%s', err=%s\n%s\n", what, r.status,
++                     want ? "code" : "a refusal", text, r.error_detail.c_str(), r.disasm_text.c_str());
++        good = false;
++    };
++    const char *const id0_count1 = "r0.x, 0\nmov.u32u32 r0.y, 0x3f800000"; // float(id), float(count)
++    expect("amplification VS", drawing(AirStage::Vertex, kAmplification), !off, id0_count1);
++    expect("amplification FS", drawing(AirStage::Fragment, kAmplification), !off, id0_count1);
++    expect("amplification kernel", drawing(AirStage::Compute, kAmplification), false, "");
++    expect("null device buffer VS", drawing(AirStage::Vertex, kNullDevice), !off, "imm.base0 r");
++    expect("null device buffer FS", drawing(AirStage::Fragment, kNullDevice), !off, "imm.base1 r");
++    expect("null uniform buffer VS", drawing(AirStage::Vertex, kNullUniform), false, "");
++    const LoweringResult c = cas();
++    expect("compare and exchange by address", c, !off, "cmpxchg");
++    if (!off && good) {
++        // The result and the value written back are the same old value, so their difference is the constant 0; the object is
++        // reported as written.
++        bool written = false;
++        for (const auto &b : c.meta.bindings) written = written || (b.metal_index == 0u && (b.access & NM_AIR_ACCESS_WRITE));
++        if (!written || c.nir_text.find("isub") != std::string::npos) {
++            std::fprintf(stderr, "[FAIL] vfx_inputs: written=%d\n%s\n", written, c.nir_text.c_str());
++            good = false;
++        }
++    }
++    if (good) std::printf("[PASS] vfx_inputs: amplification id/count, null device buffer, compare and exchange by address %s\n",
++                          off ? "refused (NATIVE_METAL_DISABLE_VFX=1)" : "compile");
++    return good;
++}
++
+ // 30. v23: air.abs_diff.{s,u}.* across 8/16/32-bit scalar & vector types (VideoProcessing TransitionDetection*)
+ bool test_v23_abs_diff_signed_and_unsigned_all_widths(struct ir3_compiler *ir3) {
+     ModBuilder mb;
+@@ -6068,6 +6202,7 @@ int main() {
+     if (!test_v22_fp16_and_fast_derivatives(ir3)) ++failures;
+     if (!test_v23_argbuf_layout_nested_and_imageio()) ++failures;
+     if (!test_air_mad_intrinsics(ir3)) ++failures;
++    if (!test_vfx_inputs(ir3)) ++failures;
+     if (!test_v23_abs_diff_signed_and_unsigned_all_widths(ir3)) ++failures;
+     if (!test_v23_quadgroup_sysvals_metadata_and_lowering(ir3)) ++failures;
+     if (!test_v24_inline_asm_noop_and_contract7_guard(ir3)) ++failures;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 6850db3..0cbd7c2 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1257,6 +1257,16 @@ static BOOL nm_v2_a840_depth_mips_enabled(uint32_t chip_id) {
+     return (on && nm_chip_is_gen8(chip_id) != 0) ? YES : NO;
+ }
+ 
++// What the effects framework behind Weather's sky (VFX.framework) needs. Here: an argument encoder made from a buffer
++// binding; _MTLDevice's own method ends in a selector that no device but Apple's has. The compiler reads the same word
++// for its part (nm_words.hpp: amplification inputs, null tests of buffers in drawing stages, compare-and-exchange with
++// the expected value by address). Method: UniXNU/NativeMetal pull request 81 (BSD-2-Clause-Patent). Built in (1); off: boot
++// word nm-vfx=0 or NATIVE_METAL_DISABLE_VFX=1.
++static bool nm_v2_vfx_on(void) {
++    static const bool on = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_VFX", "nm-vfx=0");
++    return on;
++}
++
+ // iceland NMF2 (NM_A840_MSAA8): 1/2/4 always; 8 only on gen8 with the switch on and only for
+ // formats of at most 64bpp (Mesa tu_formats.cc:654-657: CHIP >= A7XX and blocksizebits <= 64;
+ // NM keeps A7XX at 1/2/4 exactly as before).
+@@ -8942,8 +8952,8 @@ nmv2_ios_root_unlocked:
+                                    nmxOn("NATIVE_METAL_DISABLE_CS_TPG"),
+                                    nm_v2_ws_offload_on() ? 1u : 0u);
+                             // The state of each word that only programs use (log only; Weather, Photos).
+-                            os_log(nm_v2_os_log(), "nmv2-apps depth_mips=%u",
+-                                   nmxOn("NATIVE_METAL_DISABLE_DEPTH_MIPS"));
++                            os_log(nm_v2_os_log(), "nmv2-apps depth_mips=%u vfx=%u",
++                                   nmxOn("NATIVE_METAL_DISABLE_DEPTH_MIPS"), nm_v2_vfx_on() ? 1u : 0u);
+                             // WB (patches 0169-): the state of each WB word as this process sees it (log only).
+                             os_log(nm_v2_os_log(),
+                                    "nmv2-wb encode_sched=%u ref_policy=%d ref_prio=%d adopted=%u refused=%u qprio_forwards=%u",
+@@ -11171,6 +11181,8 @@ struct NMV2FlatStitchNode {
+     MTLTextureType _textureType;
+     MTLDataType _textureDataType;
+     BOOL _isDepthTexture;
++    // Set for an argument buffer of an AIR function: makes its encoder (-newArgumentEncoderWithBufferBinding:).
++    id<MTLArgumentEncoder> (^_makeArgumentEncoder)(void);
+ }
+ @end
+ @implementation NMV2Argument
+@@ -20083,6 +20095,11 @@ struct NMV2ReflectionObjectBuilder {
+     [self _ensureStitchReflection];
+     return _stitchReturnType;
+ }
++#if NM_V2_HAS_AIR_COMPILER
++static NMV2ArgumentEncoder *nm_v2_new_air_argument_encoder(id<MTLDevice> dev, NSData *mlData, NSString *fnName,
++                                                          const std::vector<NmAirFuncConstValue> &fcBuf,
++                                                          uint32_t bufferIndex) NS_RETURNS_RETAINED;
++#endif
+ // Pipeline reflection arguments for this function, from its AIR argument metadata. Built once per
+ // function (inspection reads metadata only: no Mesa compile, no shader cache entry). Functions without
+ // AIR (stitched graphs, driver-internal stubs) report no arguments.
+@@ -20118,6 +20135,16 @@ struct NMV2ReflectionObjectBuilder {
+         built = builder.arguments();
+         builtStageInputs = builder.stageInputs();
+         nm_air_free_inspected_reflection(&inspected);
++        __weak id<MTLDevice> dev = _device;
++        for (NMV2Argument *a in built) {
++            if (a->_type != MTLArgumentTypeBuffer || !a->_bufferPointerType || !a->_bufferPointerType->_elementIsArgumentBuffer)
++                continue;
++            const uint32_t index = (uint32_t)a->_index;
++            // Holds what the encoder is made from, not this function (which keeps the binding).
++            a->_makeArgumentEncoder = ^id<MTLArgumentEncoder> {
++                return nm_v2_new_air_argument_encoder(dev, mlData, fnName, fcBuf, index);
++            };
++        }
+     }
+ #else
+     (void)mlData;
+@@ -20237,32 +20264,7 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src);
+         if (fcSnap && !nm_v2_extract_fc_values(self, fcSnap, fcBuf, fcHash, nullptr)) {
+             fcBuf.clear();
+         }
+-        NmAirInspectedArgBuf inspected{};
+-        const NmAirStatus st = nm_air_metallib_inspect_argument_buffer(
+-            (const uint8_t *)mlData.bytes, mlData.length, fnName.UTF8String,
+-            (uint32_t)bufferIndex,
+-            fcBuf.empty() ? nullptr : fcBuf.data(), (uint32_t)fcBuf.size(), &inspected);
+-        if (st != NM_AIR_OK || inspected.layout_count == 0u || !inspected.layouts) {
+-            nm_air_free_inspected_argument_buffer(&inspected);
+-            return nil;
+-        }
+-        auto table = std::make_shared<NMV2ArgBufTable>();
+-        table->layouts.reserve(inspected.layout_count);
+-        for (uint32_t i = 0u; i < inspected.layout_count; ++i) {
+-            const NmAirArgBufLayout &l = inspected.layouts[i];
+-            table->layouts.push_back(NMV2ArgBufLayoutEntry{
+-                l.encoded_length, l.alignment, l.slot_start, l.slot_count,
+-            });
+-        }
+-        table->slots.reserve(inspected.slot_count);
+-        for (uint32_t i = 0u; i < inspected.slot_count; ++i) {
+-            const NmAirArgBufSlot &s = inspected.slots[i];
+-            table->slots.push_back(NMV2ArgBufSlotEntry{
+-                s.argument_index, s.kind, s.byte_offset, s.byte_size, s.nested_layout,
+-            });
+-        }
+-        nm_air_free_inspected_argument_buffer(&inspected);
+-        return [NMV2ArgumentEncoder _encoderWithDevice:dev table:std::move(table) layoutIndex:0u];
++        return nm_v2_new_air_argument_encoder(dev, mlData, fnName, fcBuf, (uint32_t)bufferIndex);
+     }
+ #else
+     (void)mlData;
+@@ -20291,6 +20293,39 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src);
+ }
+ @end
+ 
++#if NM_V2_HAS_AIR_COMPILER
++// The encoder of the argument buffer at [[buffer(bufferIndex)]] of an AIR function; nil: it has none there.
++static NMV2ArgumentEncoder *nm_v2_new_air_argument_encoder(id<MTLDevice> dev, NSData *mlData, NSString *fnName,
++                                                          const std::vector<NmAirFuncConstValue> &fcBuf,
++                                                          uint32_t bufferIndex) {
++    NmAirInspectedArgBuf inspected{};
++    const NmAirStatus st = nm_air_metallib_inspect_argument_buffer(
++        (const uint8_t *)mlData.bytes, mlData.length, fnName.UTF8String, bufferIndex,
++        fcBuf.empty() ? nullptr : fcBuf.data(), (uint32_t)fcBuf.size(), &inspected);
++    if (st != NM_AIR_OK || inspected.layout_count == 0u || !inspected.layouts) {
++        nm_air_free_inspected_argument_buffer(&inspected);
++        return nil;
++    }
++    auto table = std::make_shared<NMV2ArgBufTable>();
++    table->layouts.reserve(inspected.layout_count);
++    for (uint32_t i = 0u; i < inspected.layout_count; ++i) {
++        const NmAirArgBufLayout &l = inspected.layouts[i];
++        table->layouts.push_back(NMV2ArgBufLayoutEntry{
++            l.encoded_length, l.alignment, l.slot_start, l.slot_count,
++        });
++    }
++    table->slots.reserve(inspected.slot_count);
++    for (uint32_t i = 0u; i < inspected.slot_count; ++i) {
++        const NmAirArgBufSlot &s = inspected.slots[i];
++        table->slots.push_back(NMV2ArgBufSlotEntry{
++            s.argument_index, s.kind, s.byte_offset, s.byte_size, s.nested_layout,
++        });
++    }
++    nm_air_free_inspected_argument_buffer(&inspected);
++    return [NMV2ArgumentEncoder _encoderWithDevice:dev table:std::move(table) layoutIndex:0u];
++}
++#endif
++
+ static bool nm_v2_argdesc_type_size_align(MTLDataType dt,
+                                           uint64_t &outSize,
+                                           uint64_t &outAlign,
+@@ -41572,6 +41607,26 @@ static void nm_v2_fill_base_limits(id device);
+ - (id<MTLArgumentEncoder>)newArgumentEncoderWithArguments:(NSArray<MTLArgumentDescriptor *> *)arguments {
+     return [NMV2ArgumentEncoder _encoderWithDevice:(id<MTLDevice>)self descriptors:arguments];
+ }
++// The same encoder as -newArgumentEncoderWithBufferIndex: of the function the binding was reflected from.
++- (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferBinding:(id<MTLBufferBinding>)bufferBinding {
++    if (!nm_v2_vfx_on()) {
++        struct objc_super sup = { self, nm_v2_device_superclass() };
++        return CFBridgingRelease(((void *(*)(struct objc_super *, SEL, id))objc_msgSendSuper)(&sup, _cmd, bufferBinding));
++    }
++    NMV2Argument *arg = [(id)bufferBinding isKindOfClass:[NMV2Argument class]] ? (NMV2Argument *)bufferBinding : nil;
++    id<MTLArgumentEncoder> enc = (arg && arg->_makeArgumentEncoder) ? arg->_makeArgumentEncoder() : nil;
++    static std::atomic<bool> sFirst{false};
++    if (enc && !sFirst.exchange(true, std::memory_order_relaxed)) {
++        os_log(nm_v2_os_log(), "nmv2-vfx first argument encoder from a buffer binding: index=%lu bytes=%lu",
++               (unsigned long)arg->_index, (unsigned long)enc.encodedLength);
++    }
++    if (!enc) {
++        nm_v2_oslog_err("newArgumentEncoderWithBufferBinding: -> nil (%s index=%lu)",
++                        arg ? "not an argument buffer of an AIR function" : "binding of another device",
++                        (unsigned long)(arg ? arg->_index : 0u));
++    }
++    return enc;
++}
+ // No indirect command buffers (supportsGFX/CMPIndirectCommandBuffers == NO), no ray tracing.
+ - (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
+                                                        maxCommandCount:(NSUInteger)maxCount
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index f37ce22..4bbfbaa 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -1527,6 +1527,9 @@ static void test_pipeline_reflection_reported(id<MTLDevice> dev) {
+     assert([r1 isKindOfClass:[MTLRenderPipelineReflection class]]);
+     assert(r1.vertexBindings.count == 0);
+     check_gainmap_bindings(r1.fragmentBindings, "render reflection (miss)");
++    // nm-vfx: a binding that is no argument buffer of an AIR function has no encoder. The answer is nil; _MTLDevice's own
++    // method would end in a selector this device does not have.
++    assert([dev newArgumentEncoderWithBufferBinding:(id<MTLBufferBinding>)r1.fragmentBindings[0]] == nil);
+     MTLRenderPipelineReflection *r2 = nil;
+     id<MTLRenderPipelineState> p2 = [dev newRenderPipelineStateWithDescriptor:d options:opts reflection:&r2 error:&err];
+     assert(p2 == p1); // served from the pipeline cache
+-- 
+2.43.0
+

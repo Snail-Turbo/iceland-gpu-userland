@@ -320,6 +320,23 @@ same blended full-screen draw into a compressed and a plain target) is that of m
 | 0184 | `tools/nm-gpubench/{nm_gpubench.mm,README.md,scanout_verdict.h,tests/scanout_verdict_test.cpp}` (SPDX MIT) | own code: one scanoutubwc verdict rule (yes / no / not measured) for the single run and `--scanout-compare`: a verdict only when every frame used ran in system memory (run with `NATIVE_METAL_FORCE_SYSMEM=1`, value recorded), the UBWC pass counter says 1 for the compressed and 0 for the IOSurface target, the pictures agree and the two blocks of each target agree within 10 %; yes only when the fixed-function and the framebuffer-fetch ratio are both at most 0.5; the same text in every layer; the scene runs only when `--only` names it; host test `scanout_verdict_test`; measurement only |
 | 0185 | `tools/nm-gpubench/{nm_gpubench.mm,README.md,scanout_verdict.h,tests/scanout_verdict_test.cpp}` (SPDX MIT) | own code: a desktop content block whose p75 minus p25 is more than 10 % of its median gives "not measured" (something else was drawing); the single run prints `SCANOUT-UBWC provisional worth=`; the verdict comment says no above 0.5; more host-test cases; measurement only |
 
+## Patches 0186-0193 (22-23 Dec 2026, from snapdragon-hackintosh-x1 888547a and NativeMetal pull request 81)
+
+From material under MIT (`NOTICE` item 43) and BSD-2-Clause-Patent (`NOTICE` items 37 and 44). 0186 is adapted from an MIT
+patch and takes names, a few statements and parts of its tests; 0187 has a few lines in common with its source; the rest
+is written fresh. All of it is in files that carry SPDX `MIT` or belong to a crate under MIT. No GPL code is used.
+
+| Patch | Files | Basis |
+|---|---|---|
+| 0186 | `cpp/pm4-a740/{include/pm4_a740/ubwc_a740.h,src/{descriptors_a740,gmem_a740,sysmem_3d,ubwc_a740}.cpp}`, `cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp`, `rust/metal-plan/src/{batch_builder,layout,lib}.rs`, `rust/native-metal-v2-ffi/src/lib.rs`, `NativeMetalV2FFI.h`, `.mm`, `tests/nmv2_objc_runtime_test.mm` (SPDX MIT / crate licence MIT) | adapted from FlintyLemming/snapdragon-hackintosh-x1 888547a, `tools/stage4-native-metal/patches/NativeMetal-x1-ds-mips.patch` (repository licence MIT): depth and stencil textures with levels, all depth levels first, then all stencil levels, one view per level, two words for the place of the stencil plane; names, a few statements and parts of the tests taken; offsets and pitches as Mesa's `fdl/fd6_layout.c` has them (MIT); built in (off: `nm-depth-mips=0`) |
+| 0187 | `cpp/air-to-nir/{include/air_to_nir/air_module.hpp,src/{air_metadata,air_to_nir,air_to_nir_cabi}.cpp,src/nm_words.hpp,tests/test_air_v6_unit.cpp}`, `.mm`, `tests/nmv2_objc_runtime_test.mm` (SPDX MIT) | the methods of UniXNU/NativeMetal pull request 81, 89b22a0 and a6b8adf (BSD-2-Clause-Patent): amplification inputs, null tests of storage buffers in drawing stages, compare-and-exchange with the expected value by address, an argument encoder from a buffer binding; the lines that read the two inputs are the same as there, the rest is written fresh; built in (off: `nm-vfx=0`) |
+| 0188 | `.mm`, `NativeMetalV2FFI.h`, `rust/native-metal-v2-ffi/src/lib.rs`, `tests/nmv2_objc_runtime_test.mm` (SPDX MIT / crate licence MIT) | this project's own follow-up to 0173 on the same methods (BSD-2-Clause-Patent): the commit wait is on in every program but WindowServer, an encoder counts until its endEncoding returns, a parallel encoder is waited for whoever made it (off: `nm-commit-wait=0`) |
+| 0189 | `.mm`, `objc/NativeAdrenoMetalV2/{nm_xr10.h,tests/nm_xr10_test.cpp,tests/nmv2_objc_runtime_test.mm}` (SPDX MIT) | the method of FlintyLemming/snapdragon-hackintosh-x1 888547a, `tools/stage4-native-metal/photos` (MIT): a half-float window for a program that asks for wide colour, and the scale and rounding of the 10-bit codes; written fresh, built in (off: `nm-xr10-apps=0`) |
+| 0190 | `tests/nmv2_objc_runtime_test.mm` (SPDX MIT) | own code: the commit-wait test ends its encoder from another queue |
+| 0191 | `.mm`, `tests/nmv2_objc_runtime_test.mm` (SPDX MIT) | own code: a wide-colour window without a colour space of its own gets extended sRGB as its default |
+| 0192 | `.mm` (SPDX MIT) | own code: the `nmv2-apps` state line is written once per process |
+| 0193 | `.mm`, `tests/nmv2_objc_runtime_test.mm` (SPDX MIT) | own code: the driver's own staged copies of a wide-colour picture are not refused; a copy of a whole picture to or from an imported surface with 10-bit codes is |
+
 ## UniXNU/NativeMetal at f884d7ea60
 
 - No `LICENSE` file in the repository.

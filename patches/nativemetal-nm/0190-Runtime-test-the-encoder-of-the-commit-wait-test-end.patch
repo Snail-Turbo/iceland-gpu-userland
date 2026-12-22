@@ -1,0 +1,38 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 22:25:26 +0200
+Subject: [PATCH 190/193] Runtime test: the encoder of the commit-wait test
+ ends from another queue
+
+test_t1_r3a_commit_waits_for_open_encoder could not pass with nm-commit-wait
+on, which is the default now. The signal that lets the encoder end was put on
+the serial queue whose block was waiting for it, so it came only after the
+commit had given up. It comes from a global queue now. The driver is
+unchanged.
+---
+ objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 5143636..74d1616 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -3931,11 +3931,14 @@ static void test_t1_r3a_commit_waits_for_open_encoder(id<MTLDevice> dev) {
+         [enc endEncoding];
+     });
+     assert(dispatch_semaphore_wait(opened, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC), other, ^{ dispatch_semaphore_signal(mayEnd); });
+     const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    // Not on `other`: a serial queue starts nothing else while the encoder's block waits for this signal.
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0),
++                   ^{ dispatch_semaphore_signal(mayEnd); });
+     [cb commit];
+     const uint64_t ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1000000ULL;
+     [cb waitUntilCompleted];
++    dispatch_sync(other, ^{});   // the encoder has ended, whether the commit waited for it or not
+     if (!on) {
+         printf("PASS: test_t1_r3a_commit_waits_for_open_encoder (off: commit returned after %llu ms)\n", (unsigned long long)ms);
+         return;
+-- 
+2.43.0
+

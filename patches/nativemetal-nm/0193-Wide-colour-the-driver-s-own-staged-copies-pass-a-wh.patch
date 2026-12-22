@@ -1,0 +1,194 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 00:02:24 +0200
+Subject: [PATCH 193/193] Wide colour: the driver's own staged copies pass, a
+ whole picture is not turned into 10-bit codes
+
+A Shared picture in BGR10_XR or BGRA10_XR that is a render target or written
+by shaders, and at least 16 pixels wide, is compressed. What the processor
+writes into it or reads from it goes through a staged copy between a buffer
+and the picture. That copy met the refusal meant for a program's own copies:
+replaceRegion wrote nothing and getBytes gave black. The blit encoder of these
+two copies says now that its buffer holds what the picture stores. A program's
+own copies stay refused.
+
+A copy of a whole picture between one that is stored as half-float and an
+imported surface with 10-bit codes went to the blit engine, which converts by
+its own scale, code / 1023: wrong colours and no error. It ends in an error of
+the command buffer now. Copies between two of the driver's own pictures, and
+between them and those of a window, are as before.
+
+Test: nmv2_objc_runtime_test, test_xr10_apps.
+---
+ .../NativeAdrenoMetalV2.mm                    | 16 +++-
+ .../tests/nmv2_objc_runtime_test.mm           | 85 +++++++++++++++++++
+ 2 files changed, 99 insertions(+), 2 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 4859bc2..78af307 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -12693,6 +12693,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+ @interface NMV2BlitCommandEncoder : NMV2Object <MTLBlitCommandEncoder> {
+ @public
+     NMV2CommandBuffer *_cmdBuf;
++    BOOL _bytesAsStored;  // nm-xr10-apps: a staged copy of the driver's own, its buffer holds what the picture stores
+ }
+ @property(copy, nullable) NSString *label;
+ @end
+@@ -15776,6 +15777,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+                             q != nil, cb != nil, blit != nil);
+             return;
+         }
++        ((NMV2BlitCommandEncoder *)blit)->_bytesAsStored = YES;  // a wide-colour upload was converted above
+         [blit copyFromBuffer:stage
+                 sourceOffset:0
+            sourceBytesPerRow:(NSUInteger)stageBpr
+@@ -16073,6 +16075,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+                             q != nil, cb != nil, blit != nil);
+             return;
+         }
++        ((NMV2BlitCommandEncoder *)blit)->_bytesAsStored = YES;  // -getBytes: converts a wide-colour readback
+         [blit copyFromTexture:(id<MTLTexture>)self
+                   sourceSlice:0
+                   sourceLevel:0
+@@ -28130,6 +28133,15 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
+             }
+             return;
+         }
++        // nm-xr10-apps: between half-float and the 10-bit codes of an imported surface the blit engine would convert, but by
++        // its own scale, code / 1023.
++        if (__builtin_expect(s->_nmPixelFormat != d->_nmPixelFormat && (nm_v2_xr10_stored_half(s) || nm_v2_xr10_stored_half(d)), 0)) {
++            NMV2_LOCK(_cmdBuf) {
++                _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
++                                                @"copyFromTexture:toTexture: a wide-colour (XR10) texture is stored as half-float");
++            }
++            return;
++        }
+         std::vector<NMV2CmdPhysAccess> acc;
+         nm_v2_append_texture_accesses(acc, s, NO);
+         nm_v2_append_texture_accesses(acc, d, YES);
+@@ -28697,7 +28709,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
+         }
+         return;
+     }
+-    if (__builtin_expect(nm_v2_xr10_stored_half(d), 0)) {
++    if (__builtin_expect(nm_v2_xr10_stored_half(d) && !_bytesAsStored, 0)) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                             @"copyFromBuffer:toTexture: a wide-colour (XR10) texture is stored as half-float");
+@@ -29208,7 +29220,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
+         }
+         return;
+     }
+-    if (__builtin_expect(nm_v2_xr10_stored_half(s), 0)) {
++    if (__builtin_expect(nm_v2_xr10_stored_half(s) && !_bytesAsStored, 0)) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+                                             @"copyFromTexture:toBuffer: a wide-colour (XR10) texture is stored as half-float");
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 35bf4b0..db4662d 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -4125,6 +4125,30 @@ static void test_depth_stencil_buffer_texture_copies(id<MTLDevice> dev) {
+     printf("PASS: depth/stencil buffer-texture copies green\n");
+ }
+ 
++// The copy between a buffer and a texture in the last batch the back end got: its command (0: there is none) and what it says.
++extern "C" int32_t nm_v2_host_test_copy_last_frozen_batch(NmV2Device *dev, uint8_t *out_buf, size_t buf_cap, size_t *out_len,
++                                                          uint64_t *out_as_gen);
++static uint16_t nmv2_last_buffer_texture_copy(id<MTLTexture> t, NmBufferTextureCopyPayload *out) {
++    const id box = object_getIvar((id)t, class_getInstanceVariable(object_getClass((id)t), "_backendBox"));
++    NmV2Device *raw = nullptr;
++    memcpy(&raw, (const uint8_t *)(__bridge const void *)box + ivar_getOffset(class_getInstanceVariable(object_getClass(box), "_dev")),
++           sizeof(raw));
++    std::vector<uint8_t> b(262144);
++    size_t n = 0;
++    uint64_t gen = 0;
++    assert(raw != nullptr && nm_v2_host_test_copy_last_frozen_batch(raw, b.data(), b.size(), &n, &gen) == NM_V2_OK);
++    assert(n >= sizeof(NmCommandBatchHeader));
++    const auto *h = reinterpret_cast<const NmCommandBatchHeader *>(b.data());
++    const auto *c = reinterpret_cast<const NmCommandRecord *>(b.data() + h->commands_offset);
++    for (uint32_t i = 0; i < h->command_count; ++i) {
++        if (c[i].opcode != NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE && c[i].opcode != NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER) continue;
++        assert(c[i].payload_bytes == sizeof(*out));
++        memcpy(out, b.data() + h->payload_offset + c[i].payload_offset, sizeof(*out));
++        return c[i].opcode;
++    }
++    return 0;
++}
++
+ // Stands for a CAMetalLayer, with the colour space rule of its -setPixelFormat: (macOS 27.3): a layer whose program has set none
+ // gets the default one of the format, a linear one for half-float.
+ static char gTestLinearSpace, gTestCodedSpace, gTestProgramSpace;   // only their addresses are used
+@@ -4207,6 +4231,67 @@ static void test_xr10_apps(id<MTLDevice> dev) {
+         [cb commit];
+         [cb waitUntilCompleted];
+         assert(cb.status == MTLCommandBufferStatusError && cb.error != nil);
++
++        // As a render target a Shared picture is compressed, so what the processor writes and reads goes through a staged copy of
++        // the driver's own. That one hands over half-float and must not be refused. Nothing executes here: the copy has to be in
++        // the batch, with the format the picture is stored in.
++        const NSUInteger rw = 64u, rh = 32u;
++        MTLTextureDescriptor *rd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:rw height:rh mipmapped:NO];
++        rd.storageMode = MTLStorageModeShared;
++        rd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
++        id<MTLTexture> rt = [dev newTextureWithDescriptor:rd], rt2 = [dev newTextureWithDescriptor:rd];
++        assert(rt != nil && rt2 != nil && nm_v2_host_test_texture_layout(rt) == NM_LAYOUT_UBWC_4);
++        std::vector<uint8_t> px(rw * rh * n, 0x33);
++        const MTLRegion all = MTLRegionMake2D(0, 0, rw, rh);
++        for (const uint16_t want : {(uint16_t)NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE, (uint16_t)NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER}) {
++            if (want == NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE) {
++                [rt replaceRegion:all mipmapLevel:0 withBytes:px.data() bytesPerRow:rw * n];
++            } else {
++                [rt getBytes:px.data() bytesPerRow:rw * n fromRegion:all mipmapLevel:0];
++            }
++            NmBufferTextureCopyPayload cp{};
++            assert(nmv2_last_buffer_texture_copy(rt, &cp) == want);
++            assert(cp.pixel_format == NM_FMT_RGBA16_FLOAT && cp.tex_layout == NM_LAYOUT_UBWC_4);
++            assert(cp.copy_width == rw && cp.copy_height == rh && cp.buf_bytes_per_row == rw * 8u);
++        }
++
++        // The program's own copies between a buffer and it stay refused, both ways. A whole picture goes to another one of the
++        // driver's own, but not to or from an imported surface, which has the 10-bit codes (there is none for BGRA10_XR).
++        id<MTLTexture> codes = nil;
++        if (!wide) {
++            IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef) @{
++                (id)kIOSurfaceWidth : @(rw), (id)kIOSurfaceHeight : @(rh), (id)kIOSurfaceBytesPerElement : @4,
++                (id)kIOSurfaceBytesPerRow : @(rw * 4u), (id)kIOSurfacePixelFormat : @((uint32_t)'w30r')
++            });
++            assert(surf != nullptr);
++            codes = [dev newTextureWithDescriptor:rd iosurface:surf plane:0];
++            CFRelease(surf);
++            assert(codes != nil);
++        }
++        id<MTLBuffer> bytes = [dev newBufferWithLength:rw * rh * n options:MTLResourceStorageModeShared];
++        const MTLOrigin o = MTLOriginMake(0, 0, 0);
++        const MTLSize sz = MTLSizeMake(rw, rh, 1);
++        for (int way = 0; way < (wide ? 3 : 5); ++way) {
++            id<MTLCommandBuffer> c = [q commandBuffer];
++            id<MTLBlitCommandEncoder> e = [c blitCommandEncoder];
++            if (way == 0) {
++                [e copyFromTexture:rt sourceSlice:0 sourceLevel:0 sourceOrigin:o sourceSize:sz toTexture:rt2 destinationSlice:0
++                    destinationLevel:0 destinationOrigin:o];
++            } else if (way == 1) {
++                [e copyFromBuffer:bytes sourceOffset:0 sourceBytesPerRow:rw * n sourceBytesPerImage:rw * n * rh sourceSize:sz
++                           toTexture:rt destinationSlice:0 destinationLevel:0 destinationOrigin:o];
++            } else if (way == 2) {
++                [e copyFromTexture:rt sourceSlice:0 sourceLevel:0 sourceOrigin:o sourceSize:sz toBuffer:bytes destinationOffset:0
++                    destinationBytesPerRow:rw * n destinationBytesPerImage:rw * n * rh];
++            } else {
++                [e copyFromTexture:(way == 3 ? rt : codes) sourceSlice:0 sourceLevel:0 sourceOrigin:o sourceSize:sz
++                           toTexture:(way == 3 ? codes : rt) destinationSlice:0 destinationLevel:0 destinationOrigin:o];
++            }
++            [e endEncoding];
++            [c commit];
++            [c waitUntilCompleted];
++            assert((c.error == nil) == (way == 0));
++        }
+     }
+     // The window. The colour space comes from CoreGraphics, which a program with a CAMetalLayer has and this test has not.
+     assert(dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY) != nullptr);
+-- 
+2.43.0
+

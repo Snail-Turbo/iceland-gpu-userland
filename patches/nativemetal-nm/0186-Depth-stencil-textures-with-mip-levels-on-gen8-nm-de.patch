@@ -1,0 +1,1480 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 19:25:37 +0200
+Subject: [PATCH 186/193] Depth/stencil textures with mip levels on gen8
+ (nm-depth-mips, built in, on)
+
+A depth or stencil texture with more than one level was refused (nil,
+tiled63_depth_mips_unsupported). Weather asks for one when its sky starts:
+Depth32Float_Stencil8, 16 x 16, 4 levels, Private. It gives up when it gets
+nil ("Unable to allocate render target").
+
+Taken now: Private, one sample, one 2D layer, in Depth32Float_Stencil8,
+Depth32Float, Depth16Unorm and Stencil8. Every other shape is refused as
+before, and textures without levels are unchanged.
+
+The layout is what Mesa's fdl/fd6_layout.c does for depth and stencil: all
+depth levels first, then all stencil levels, each level on 4 KiB. Views of
+levels and planes, passes into a level and copies per level work. A render
+pass is told where the stencil plane of its level is; a place that does not
+fit the layout is refused.
+
+Adapted from FlintyLemming/snapdragon-hackintosh-x1 888547a (MIT),
+NativeMetal-x1-ds-mips.patch: the order of the planes, the two words that
+carry the place of the stencil plane, the view per level, the names, and parts
+of the tests. The numbers are Mesa's (MIT). The layout, the sampler
+descriptors and written pictures were compared with Mesa's own code for the
+Adreno 840 on a PC and are equal.
+
+Tests: a8xx_perf_rules_test dsmips; nmv2_objc_runtime_test,
+test_depth_stencil_mip_levels.
+Log: "nmv2-depth-mips first texture of this process: ...", once; depth_mips=
+in the nmv2-apps line of WindowServer.
+Off: boot word nm-depth-mips=0 or NATIVE_METAL_DISABLE_DEPTH_MIPS=1.
+---
+ cpp/pm4-a740/include/pm4_a740/ubwc_a740.h     |  34 +++
+ cpp/pm4-a740/src/descriptors_a740.cpp         |   9 +-
+ cpp/pm4-a740/src/gmem_a740.cpp                |  23 +-
+ cpp/pm4-a740/src/sysmem_3d.cpp                |   8 +-
+ cpp/pm4-a740/src/ubwc_a740.cpp                |  97 +++++++
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   | 206 ++++++++++++-
+ .../NativeAdrenoMetalV2.mm                    | 154 +++++++++-
+ objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h   |   6 +
+ .../tests/nmv2_objc_runtime_test.mm           | 142 +++++++++
+ rust/metal-plan/src/batch_builder.rs          |   8 +-
+ rust/metal-plan/src/layout.rs                 |  62 ++++
+ rust/metal-plan/src/lib.rs                    |  42 +++
+ rust/native-metal-v2-ffi/src/lib.rs           | 274 +++++++++++++++++-
+ 13 files changed, 1040 insertions(+), 25 deletions(-)
+
+diff --git a/cpp/pm4-a740/include/pm4_a740/ubwc_a740.h b/cpp/pm4-a740/include/pm4_a740/ubwc_a740.h
+index 9f66ec8..5099145 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ubwc_a740.h
++++ b/cpp/pm4-a740/include/pm4_a740/ubwc_a740.h
+@@ -142,6 +142,40 @@ NmEmitStatus nm_a740_compute_d32s8_stencil_plane(uint32_t width,
+                                                  uint64_t *out_stencil_offset,
+                                                  NmA740Tiled63Layout *out_stencil_layout);
+ 
++#define NM_A740_DS_MAX_MIP_LEVELS UINT32_C(15)
++
++/* One layer of a 1x TILE6_3 depth/stencil texture with mip levels, packed as Mesa packs it
++ * (fdl/fd6_layout.c, MIT: depth and stencil are tile_all, so every level is tiled; the pitch of level n comes
++ * from the pitch of level 0). The sampler finds level n of a plane by itself from level 0 of that plane, so
++ * D32F_S8 keeps the levels of one plane together: [D0..Dn][S0..Sn]. Index 0 is the depth plane (or the only
++ * plane of D16 / D32F / S8), index 1 the stencil plane of D32F_S8. Offsets are from the start of the layer. */
++typedef struct NmA740DsMipLayout {
++    uint32_t mip_levels;
++    uint32_t layer_size;
++    uint32_t level_offset[2][NM_A740_DS_MAX_MIP_LEVELS];
++    uint32_t level_pitch[2][NM_A740_DS_MAX_MIP_LEVELS];
++    uint32_t level_size[2][NM_A740_DS_MAX_MIP_LEVELS];
++} NmA740DsMipLayout;
++
++NmEmitStatus nm_a740_compute_ds_mip_layout(uint32_t width,
++                                           uint32_t height,
++                                           uint16_t pixel_format,
++                                           uint32_t mip_levels,
++                                           NmA740DsMipLayout *out_layout);
++
++/* A level of such a D32F_S8 texture as an attachment: its stencil plane is not right behind its depth plane.
++ * Two words of the depth/stencil attachment's clear_value say where it is (word 0 is the depth clear value,
++ * the others are unused by a depth/stencil clear). Both 0: right behind the depth plane, as before. */
++#define NM_ATT_DS_STENCIL_OFFSET_4K 1u /* (stencil VA - attachment VA) / 4096 */
++#define NM_ATT_DS_STENCIL_PITCH     2u /* bytes */
++
++/* Offset from att->va and layout of the stencil plane of a D32F_S8 TILE6_3 attachment, whichever way it is laid
++ * out. A given location is checked against the plane it must hold and against att->size_bytes. */
++NmEmitStatus nm_a740_attachment_stencil_plane(const NmRenderPassAttachmentDesc *att,
++                                              uint32_t sample_count,
++                                              uint64_t *out_stencil_offset,
++                                              NmA740Tiled63Layout *out_stencil_layout);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/cpp/pm4-a740/src/descriptors_a740.cpp b/cpp/pm4-a740/src/descriptors_a740.cpp
+index f8ec5fd..7d2c57b 100644
+--- a/cpp/pm4-a740/src/descriptors_a740.cpp
++++ b/cpp/pm4-a740/src/descriptors_a740.cpp
+@@ -1353,9 +1353,16 @@ NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *p
+         pitchalign_rel = ubwc.pitchalign_rel;
+         pixel_va = params->gpu_va + ubwc.pixel_offset;
+     } else if (is_tiled63) {
++        // Levels only for a 1x one-layer 2D depth/stencil texture laid out by nm_a740_compute_ds_mip_layout: TILE_ALL
++        // below makes the sampler take every level as tiled, which is how that layout packs them.
++        const bool ds_mips =
++            (params->pixel_format == NM_FMT_DEPTH16_UNORM || params->pixel_format == NM_FMT_DEPTH32_FLOAT ||
++             params->pixel_format == NM_FMT_STENCIL8 || params->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) &&
++            params->tex_type == NM_A740_TEX_2D && samples == 1u && total_layers == 1u &&
++            (std::max(params->width, params->height) >> (mips - 1u)) != 0u;
+         if (params->tex_type == NM_A740_TEX_1D ||
+             params->tex_type == NM_A740_TEX_3D ||
+-            params->tex_type == NM_A740_TEX_BUFFER || mips > 1u) {
++            params->tex_type == NM_A740_TEX_BUFFER || (mips > 1u && !ds_mips)) {
+             return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+         }
+         NmEmitStatus tst = nm_a740_validate_tiled63_surface(
+diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
+index 9fdcf2a..903cb9c 100644
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -583,6 +583,12 @@ void extract_stencil_actions(const NmRenderPassAttachmentDesc &ds,
+     }
+ }
+ 
++// The attachment says where its stencil plane is (ubwc_a740.h). When that place does not hold the pass is refused; it
++// must never run with a null stencil base.
++bool ds_stencil_location_given(const NmRenderPassAttachmentDesc &ds) {
++    return ds.clear_value[NM_ATT_DS_STENCIL_OFFSET_4K] != 0u || ds.clear_value[NM_ATT_DS_STENCIL_PITCH] != 0u;
++}
++
+ // A 1x resolve target is written with Mesa's store_cp_blit (A2D CP_BLIT, exact render rectangle) instead of the fast
+ // BLIT_EVENT_STORE when BLIT_EVENT_STORE cannot average its format, or when it is a linear surface that is not padded
+ // to the 16x4 store grid (for example a 300x150 WebGL canvas IOSurface): BLIT_EVENT_STORE writes whole 16x4 blocks and
+@@ -695,8 +701,7 @@ bool attachment_safe_for_fast_gmem_resolve(const NmRenderPassAttachmentDesc &att
+         if (!is_s8_only) {
+             uint64_t st_off = 0ULL;
+             NmA740Tiled63Layout st_layout{};
+-            if (nm_a740_compute_d32s8_stencil_plane(
+-                    att.width, att.height, att.stride_bytes, eff_samples, &st_off, &st_layout) != NM_EMIT_OK) {
++            if (nm_a740_attachment_stencil_plane(&att, eff_samples, &st_off, &st_layout) != NM_EMIT_OK) {
+                 return false;
+             }
+             if (st_layout.pixel_pitch < static_cast<uint64_t>(aligned_w) * static_cast<uint64_t>(st_layout.cpp) ||
+@@ -942,8 +947,7 @@ NmEmitStatus emit_resolve_mem_blit(nm::pm4::IbWriter &writer,
+             if (tst != NM_EMIT_OK) return tst;
+             uint64_t st_off = 0ULL;
+             NmA740Tiled63Layout st_layout{};
+-            NmEmitStatus sst = nm_a740_compute_d32s8_stencil_plane(
+-                att.width, att.height, att.stride_bytes, eff_sys_samples, &st_off, &st_layout);
++            NmEmitStatus sst = nm_a740_attachment_stencil_plane(&att, eff_sys_samples, &st_off, &st_layout);
+             if (sst != NM_EMIT_OK) return sst;
+             pixel_va = att.va + st_off;
+             eff_pitch = st_layout.pixel_pitch;
+@@ -2097,9 +2101,8 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
+                         } else if (sep_stencil->pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+                             uint64_t st_off = 0ULL;
+                             NmA740Tiled63Layout st_layout{};
+-                            if (nm_a740_compute_d32s8_stencil_plane(
+-                                    sep_stencil->width, sep_stencil->height, sep_stencil->stride_bytes,
+-                                    samples, &st_off, &st_layout) == NM_EMIT_OK &&
++                            if (nm_a740_attachment_stencil_plane(
++                                    sep_stencil, samples, &st_off, &st_layout) == NM_EMIT_OK &&
+                                 sep_stencil->size_bytes >= st_off + st_layout.layer_size) {
+                                 st_va = sep_stencil->va + st_off;
+                                 st_pitch_val = st_layout.pixel_pitch;
+@@ -2111,8 +2114,7 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
+             } else if (is_tiled63) {
+                 uint64_t st_off = 0ULL;
+                 NmA740Tiled63Layout st_layout{};
+-                if (nm_a740_compute_d32s8_stencil_plane(
+-                        ds.width, ds.height, ds.stride_bytes, samples, &st_off, &st_layout) == NM_EMIT_OK &&
++                if (nm_a740_attachment_stencil_plane(&ds, samples, &st_off, &st_layout) == NM_EMIT_OK &&
+                     ds.size_bytes >= st_off + st_layout.layer_size) {
+                     st_va = ds.va + st_off;
+                     st_pitch_val = st_layout.pixel_pitch;
+@@ -2121,6 +2123,9 @@ NmEmitStatus emit_gmem_pass_preamble(IbWriter &writer,
+                     st_apitch_val = tiled.layer_size;
+                 }
+             }
++            if (st_va == 0ULL && ds_stencil_location_given(has_sep_stencil ? *sep_stencil : ds)) {
++                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++            }
+             const auto st_info = RB_STENCIL_BUFFER_INFO(
+                 NM_PM4_CHIP, .separate_stencil = true, .tilemode = TILE6_3);
+             const auto st_pitch = A6XX_RB_STENCIL_BUFFER_PITCH(.rb_stencil_buffer_pitch = st_pitch_val);
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index c6dd06a..e4d9aaa 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -1033,8 +1033,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+                     ds_stencil_h = ds.height;
+                 } else if (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+                     uint64_t st_off = 0ULL;
+-                    NmEmitStatus sst = nm_a740_compute_d32s8_stencil_plane(
+-                        ds.width, ds.height, ds.stride_bytes, samples, &st_off, &ds_stencil_tiled);
++                    NmEmitStatus sst = nm_a740_attachment_stencil_plane(&ds, samples, &st_off, &ds_stencil_tiled);
+                     if (sst != NM_EMIT_OK) {
+                         return sst;
+                     }
+@@ -1069,9 +1068,8 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
+                 ds_stencil_arr_pitch = sep_base_tiled.layer_size;
+             } else {
+                 uint64_t st_off = 0ULL;
+-                NmEmitStatus sst = nm_a740_compute_d32s8_stencil_plane(
+-                    sep_stencil->width, sep_stencil->height, sep_stencil->stride_bytes,
+-                    samples, &st_off, &ds_stencil_tiled);
++                NmEmitStatus sst =
++                    nm_a740_attachment_stencil_plane(sep_stencil, samples, &st_off, &ds_stencil_tiled);
+                 if (sst != NM_EMIT_OK) {
+                     return sst;
+                 }
+diff --git a/cpp/pm4-a740/src/ubwc_a740.cpp b/cpp/pm4-a740/src/ubwc_a740.cpp
+index 400de9a..93f784a 100644
+--- a/cpp/pm4-a740/src/ubwc_a740.cpp
++++ b/cpp/pm4-a740/src/ubwc_a740.cpp
+@@ -657,4 +657,101 @@ NmEmitStatus nm_a740_compute_d32s8_stencil_plane(uint32_t width,
+     return NM_EMIT_OK;
+ }
+ 
++NmEmitStatus nm_a740_compute_ds_mip_layout(uint32_t width,
++                                           uint32_t height,
++                                           uint16_t pixel_format,
++                                           uint32_t mip_levels,
++                                           NmA740DsMipLayout *out_layout) {
++    if (!out_layout) {
++        return NM_EMIT_ERR_INVALID_ARGUMENT;
++    }
++    std::memset(out_layout, 0, sizeof(*out_layout));
++    uint16_t plane_fmt[2] = {pixel_format, NM_FMT_NONE};
++    switch (pixel_format) {
++        case NM_FMT_DEPTH32_FLOAT_STENCIL8:
++            plane_fmt[0] = NM_FMT_DEPTH32_FLOAT;
++            plane_fmt[1] = NM_FMT_STENCIL8;
++            break;
++        case NM_FMT_DEPTH16_UNORM:
++        case NM_FMT_DEPTH32_FLOAT:
++        case NM_FMT_STENCIL8:
++            break;
++        default:
++            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++    }
++    const uint32_t max_dim = std::max(width, height);
++    if (mip_levels == 0u || mip_levels > NM_A740_DS_MAX_MIP_LEVELS || (max_dim >> (mip_levels - 1u)) == 0u) {
++        return NM_EMIT_ERR_INVALID_ARGUMENT;
++    }
++    uint64_t end = 0ULL;
++    for (uint32_t plane = 0u; plane < 2u && plane_fmt[plane] != NM_FMT_NONE; ++plane) {
++        NmA740Tiled63Layout level0{};
++        const NmEmitStatus st = nm_a740_compute_tiled63_layout(width, height, plane_fmt[plane], 1u, 1u, &level0);
++        if (st != NM_EMIT_OK) {
++            return st;
++        }
++        for (uint32_t l = 0u; l < mip_levels; ++l) {
++            // Mesa fdl_pitch(): from the pitch of level 0, not from the width of level l.
++            const uint32_t pitch = align_up_u32(std::max(1u, level0.pixel_pitch >> l), level0.pitch_align_bytes);
++            const uint32_t rows = align_up_u32(std::max(1u, height >> l), level0.height_align);
++            const uint64_t bytes = static_cast<uint64_t>(rows) * static_cast<uint64_t>(pitch);
++            if (end + bytes > UINT32_MAX) {
++                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++            }
++            out_layout->level_offset[plane][l] = static_cast<uint32_t>(end);
++            out_layout->level_pitch[plane][l] = pitch;
++            out_layout->level_size[plane][l] = static_cast<uint32_t>(bytes);
++            end += bytes;
++        }
++        end = align_up_u64(end, NM_A740_UBWC_BASE_ALIGN);
++    }
++    if (end > UINT32_MAX) {
++        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
++    }
++    out_layout->mip_levels = mip_levels;
++    out_layout->layer_size = static_cast<uint32_t>(end);
++    return NM_EMIT_OK;
++}
++
++NmEmitStatus nm_a740_attachment_stencil_plane(const NmRenderPassAttachmentDesc *att,
++                                              uint32_t sample_count,
++                                              uint64_t *out_stencil_offset,
++                                              NmA740Tiled63Layout *out_stencil_layout) {
++    if (!att || !out_stencil_offset || !out_stencil_layout) {
++        return NM_EMIT_ERR_INVALID_ARGUMENT;
++    }
++    // The plane as it is without levels: its natural pitch and height, and the end of the depth plane.
++    uint64_t depth_end = 0ULL;
++    const NmEmitStatus st = nm_a740_compute_d32s8_stencil_plane(
++        att->width, att->height, att->stride_bytes, sample_count, &depth_end, out_stencil_layout);
++    if (st != NM_EMIT_OK) {
++        return st;
++    }
++    const uint64_t offset = static_cast<uint64_t>(att->clear_value[NM_ATT_DS_STENCIL_OFFSET_4K]) << 12u;
++    const uint32_t pitch = att->clear_value[NM_ATT_DS_STENCIL_PITCH];
++    if (offset == 0ULL && pitch == 0u) {
++        *out_stencil_offset = depth_end;
++        return NM_EMIT_OK;
++    }
++    if (att->pixel_format != NM_FMT_DEPTH32_FLOAT_STENCIL8 || att->layout != NM_LAYOUT_TILED_6_3 ||
++        sample_count > 1u) {
++        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
++    }
++    if (offset < depth_end || pitch < out_stencil_layout->pixel_pitch ||
++        (pitch % out_stencil_layout->pitch_align_bytes) != 0u) {
++        return NM_EMIT_FAIL(NM_EMIT_ERR_INVALID_ALIGNMENT);
++    }
++    const uint64_t bytes = align_up_u64(
++        static_cast<uint64_t>(out_stencil_layout->pixel_height_aligned) * static_cast<uint64_t>(pitch),
++        NM_A740_UBWC_BASE_ALIGN);
++    if (bytes > UINT32_MAX || offset > att->size_bytes || bytes > att->size_bytes - offset) {
++        return NM_EMIT_FAIL(NM_EMIT_ERR_BOUNDS_OVERFLOW);
++    }
++    out_stencil_layout->pixel_pitch = pitch;
++    out_stencil_layout->layer_size = static_cast<uint32_t>(bytes);
++    out_stencil_layout->total_bo_bytes = bytes;
++    *out_stencil_offset = offset;
++    return NM_EMIT_OK;
++}
++
+ } // extern "C"
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index 4c0bd59..549a7e0 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -111,6 +111,10 @@
+ //   genclear-off only those cases, with no switch set (default off: the W4 stream, A2D clears only)
+ //   binvs-on    only the W7 G28 binning-pass pipeline state cases, with NATIVE_METAL_BINVS_STRIP=1 set
+ //   binvs-off   only those cases, with no switch set (default off: the W6 stream, inline_args[4] ignored)
++//   dsmips      only the depth/stencil textures with mip levels: layout numbers, every level as an attachment (combined
++//               and separate stencil, sysmem and GMEM), the sampler descriptor of the chain. Run it once with no switch
++//               and once with NATIVE_METAL_A840_SMALL_PASS_PIXELS=0 NATIVE_METAL_A840_SYSMEM_FIRST=0, which keeps the
++//               GMEM cases in GMEM
+ //   b2t         only the upload-versus-sampler address cases of mipmapped colour textures: 77 sizes and formats, each
+ //               created in the layout the creation gate (nm_chip_ubwc_mip_create_allowed) selects for the A840 with the
+ //               NM_A840_UBWC_MIP value in the environment (none: linear chain), level 0 uploaded by a buffer-to-texture
+@@ -3343,6 +3347,194 @@ void test_b2t_upload_vs_sampler() {
+           differ, cases);
+ }
+ 
++// Depth/stencil textures with mip levels (nm_a740_compute_ds_mip_layout). The layout numbers are what Mesa's
++// fd6_layout.c gives for the Adreno 840. Every level of a D32F_S8 texture is a pass target, as the combined attachment
++// and as the separate stencil of a D32F one: each depth, stencil, clear and tile load / store address in the stream must
++// be the one of that level and plane, with the pitch of that level. A place that cannot hold the stencil plane is
++// refused, and so are descriptors with levels for anything but a 1x one-layer 2D depth/stencil texture.
++void test_ds_mips() {
++    constexpr uint32_t kA840 = 0x44050a31u;
++    struct Want { uint16_t fmt; uint32_t w, h, n, layer, off0[4], pit0[4], off1[4], pit1[4]; };
++    const Want wants[] = {
++        {NM_FMT_DEPTH32_FLOAT_STENCIL8, 16, 16, 4, 32768, {0, 4096, 8192, 12288}, {256, 256, 256, 256},
++         {16384, 20480, 24576, 28672}, {128, 128, 128, 128}},
++        {NM_FMT_DEPTH32_FLOAT_STENCIL8, 257, 257, 4, 643072, {0, 348160, 446464, 479232}, {1280, 768, 512, 256},
++         {487424, 598016, 630784, 638976}, {384, 256, 128, 128}},
++        {NM_FMT_DEPTH32_FLOAT, 257, 257, 4, 487424, {0, 348160, 446464, 479232}, {1280, 768, 512, 256}, {}, {}},
++        {NM_FMT_DEPTH16_UNORM, 257, 257, 4, 299008, {0, 208896, 274432, 290816}, {768, 512, 256, 256}, {}, {}},
++        {NM_FMT_STENCIL8, 257, 257, 4, 155648, {0, 110592, 143360, 151552}, {384, 256, 128, 128}, {}, {}},
++    };
++    for (const Want &w : wants) {
++        NmA740DsMipLayout l{};
++        CHECK(nm_a740_compute_ds_mip_layout(w.w, w.h, w.fmt, w.n, &l) == NM_EMIT_OK && l.mip_levels == w.n &&
++                  l.layer_size == w.layer,
++              "dsmips fmt %u %ux%u: layer %u, want %u", w.fmt, w.w, w.h, l.layer_size, w.layer);
++        for (uint32_t i = 0; i < w.n; ++i) {
++            CHECK(l.level_offset[0][i] == w.off0[i] && l.level_pitch[0][i] == w.pit0[i] &&
++                      l.level_offset[1][i] == w.off1[i] && l.level_pitch[1][i] == w.pit1[i],
++                  "dsmips fmt %u %ux%u level %u: %u/%u %u/%u", w.fmt, w.w, w.h, i, l.level_offset[0][i],
++                  l.level_pitch[0][i], l.level_offset[1][i], l.level_pitch[1][i]);
++        }
++    }
++    NmA740DsMipLayout l{};
++    CHECK(nm_a740_compute_ds_mip_layout(16, 16, NM_FMT_DEPTH32_FLOAT, 6, &l) != NM_EMIT_OK &&
++              nm_a740_compute_ds_mip_layout(16, 16, NM_FMT_DEPTH32_FLOAT, 0, &l) != NM_EMIT_OK &&
++              nm_a740_compute_ds_mip_layout(16, 16, NM_FMT_DEPTH24_STENCIL8, 2, &l) != NM_EMIT_OK &&
++              nm_a740_compute_ds_mip_layout(16, 16, NM_FMT_RGBA8_UNORM, 2, &l) != NM_EMIT_OK,
++          "dsmips: a layout that must be refused was given");
++
++    // One pass over a level. sep: the depth plane of the level is the depth attachment (a D32F view) and the level of the
++    // D32F_S8 texture the separate stencil attachment. The attachment that carries the stencil place is `st`.
++    auto emit_level = [&](NmRenderPassAttachmentDesc st, bool sep, uint32_t mode, uint32_t load, uint32_t samples,
++                          std::vector<uint32_t> &words) {
++        NmRenderPassBeginPayload rp{};
++        rp.render_mode = mode;
++        rp.has_depth_stencil = 1;
++        rp.sample_count = samples;
++        rp.render_width = st.width;
++        rp.render_height = st.height;
++        rp.stencil_clear_value = 0x5Au;
++        rp.depth_stencil = st;
++        if (sep) {
++            rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
++            rp.depth_stencil.clear_value[NM_ATT_DS_STENCIL_OFFSET_4K] = 0u;
++            rp.depth_stencil.clear_value[NM_ATT_DS_STENCIL_PITCH] = 0u;
++        }
++        rp.depth_stencil.clear_value[0] = 0x3F800000u;
++        rp.depth_stencil.load_action = static_cast<uint16_t>(load);
++        rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
++        rp.depth_stencil.flags = NM_ATT_FLAG_HAS_STENCIL_ACTIONS | (load << NM_ATT_FLAG_STENCIL_LOAD_SHIFT) |
++                                 (NM_STORE_ACTION_STORE << NM_ATT_FLAG_STENCIL_STORE_SHIFT) |
++                                 (sep ? NM_ATT_FLAG_HAS_SEPARATE_STENCIL : 0u);
++        st.clear_value[0] = 0x5Au;
++        st.load_action = static_cast<uint16_t>(load);
++        st.store_action = NM_STORE_ACTION_STORE;
++        std::vector<uint8_t> payload(sizeof(rp) + (sep ? sizeof(st) : 0u));
++        std::memcpy(payload.data(), &rp, sizeof(rp));
++        if (sep) std::memcpy(payload.data() + sizeof(rp), &st, sizeof(st));
++        std::vector<NmResourceDescriptor> ress = {
++            make_res(4, NM_RES_TEXTURE_2D, st.va, st.size_bytes, NM_FMT_DEPTH32_FLOAT_STENCIL8, st.width, st.height,
++                     st.stride_bytes)};
++        ress[0].layout = NM_LAYOUT_TILED_6_3;
++        NmCommandRecord b{};
++        b.opcode = NM_CMD_BEGIN_PASS;
++        b.flags = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
++        b.pass_id = 1;
++        b.resource_count = 1;
++        b.payload_bytes = static_cast<uint32_t>(payload.size());
++        b.inline_args[0] = 1;
++        b.inline_args[1] = 1;
++        NmCommandRecord e{};
++        e.opcode = NM_CMD_END_PASS;
++        e.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
++        e.pass_id = 1;
++        e.inline_args[0] = 1;
++        words.clear();
++        return emit(kA840, true, build_batch({b, e}, ress, {NmRelocEntry{0, 0, 0, st.va, 2, 0}}, payload), &words);
++    };
++    const uint32_t pair_regs[] = {REG_A6XX_RB_DEPTH_BUFFER_BASE, REG_A6XX_RB_STENCIL_BUFFER_BASE,
++                                  REG_A6XX_RB_A2D_DEST_BUFFER_BASE, REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_BASE};
++    uint32_t streams = 0, tile_streams = 0, refused = 0;
++    struct Case { uint32_t w, h, n, level; };
++    for (const Case &c : {Case{16, 16, 4, 0}, Case{16, 16, 4, 2}, Case{16, 16, 4, 3}, Case{257, 257, 4, 1},
++                          Case{1696, 1000, 5, 0}, Case{1696, 1000, 5, 1}}) {
++        CHECK(nm_a740_compute_ds_mip_layout(c.w, c.h, NM_FMT_DEPTH32_FLOAT_STENCIL8, c.n, &l) == NM_EMIT_OK, "layout");
++        const uint64_t dva = kDepthVa + l.level_offset[0][c.level], sva = kDepthVa + l.level_offset[1][c.level];
++        const uint32_t dpitch = l.level_pitch[0][c.level], spitch = l.level_pitch[1][c.level];
++        NmRenderPassAttachmentDesc st{};
++        st.va = dva;
++        st.size_bytes = sva + l.level_size[1][c.level] - dva;
++        st.width = std::max(1u, c.w >> c.level);
++        st.height = std::max(1u, c.h >> c.level);
++        st.stride_bytes = dpitch;
++        st.pixel_format = NM_FMT_DEPTH32_FLOAT_STENCIL8;
++        st.layout = NM_LAYOUT_TILED_6_3;
++        st.clear_value[NM_ATT_DS_STENCIL_OFFSET_4K] = static_cast<uint32_t>((sva - dva) >> 12);
++        st.clear_value[NM_ATT_DS_STENCIL_PITCH] = spitch;
++        for (bool sep : {false, true})
++            for (uint32_t mode : {uint32_t(NM_RENDER_MODE_GMEM), uint32_t(NM_RENDER_MODE_SYSMEM)})
++                for (uint32_t load : {uint32_t(NM_LOAD_ACTION_CLEAR), uint32_t(NM_LOAD_ACTION_LOAD)}) {
++                    std::vector<uint32_t> words;
++                    const NmEmitStatus es = emit_level(st, sep, mode, load, 1u, words);
++                    CHECK(es == NM_EMIT_OK, "dsmips %ux%u level %u sep=%d mode %u load %u: rc=%d [%s]", c.w, c.h, c.level,
++                          sep, mode, load, (int)es, nm_pm4_a8xx_last_error_detail());
++                    if (es != NM_EMIT_OK) continue;
++                    ++streams;
++                    const auto regs = reg_writes(words);
++                    bool depth_seen = false, stencil_seen = false, tiles = false;
++                    for (size_t i = 0; i + 1u < regs.size(); ++i) {
++                        const uint32_t reg = regs[i].first;
++                        for (uint32_t pr : pair_regs) {
++                            if (reg != pr || regs[i + 1u].first != pr + 1u) continue;
++                            const uint64_t va = regs[i].second | (static_cast<uint64_t>(regs[i + 1u].second) << 32);
++                            if (va == 0ULL) continue; // reset value of an unused buffer
++                            const bool ok = pr == REG_A6XX_RB_DEPTH_BUFFER_BASE     ? va == dva
++                                            : pr == REG_A6XX_RB_STENCIL_BUFFER_BASE ? va == sva
++                                                                                    : (va == dva || va == sva);
++                            CHECK(ok, "dsmips %ux%u level %u sep=%d mode %u load %u: reg 0x%04x = +0x%llx", c.w, c.h,
++                                  c.level, sep, mode, load, pr, (unsigned long long)(va - kDepthVa));
++                            depth_seen = depth_seen || pr == REG_A6XX_RB_DEPTH_BUFFER_BASE;
++                            stencil_seen = stencil_seen || pr == REG_A6XX_RB_STENCIL_BUFFER_BASE;
++                            tiles = tiles || pr == REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_BASE;
++                        }
++                        if (reg == REG_A6XX_RB_DEPTH_BUFFER_PITCH && regs[i].second != 0u)
++                            CHECK(regs[i].second == dpitch >> 6, "dsmips level %u: depth pitch %u", c.level, regs[i].second);
++                        if (reg == REG_A6XX_RB_STENCIL_BUFFER_PITCH && regs[i].second != 0u)
++                            CHECK(regs[i].second == spitch >> 6, "dsmips level %u: stencil pitch %u", c.level,
++                                  regs[i].second);
++                    }
++                    CHECK(depth_seen && stencil_seen, "dsmips %ux%u level %u sep=%d mode %u load %u: no %s base", c.w, c.h,
++                          c.level, sep, mode, load, depth_seen ? "stencil" : "depth");
++                    tile_streams += tiles ? 1u : 0u;
++                    // A place that does not hold the plane: only one of the two words, a pitch off its unit, past the end
++                    // of the memory, inside the depth plane, and (combined) a multisampled pass.
++                    for (int bad = 0; bad < (sep ? 5 : 6); ++bad) {
++                        NmRenderPassAttachmentDesc x = st;
++                        if (bad == 0) x.clear_value[NM_ATT_DS_STENCIL_OFFSET_4K] = 0u;
++                        if (bad == 1) x.clear_value[NM_ATT_DS_STENCIL_PITCH] = 0u;
++                        if (bad == 2) x.clear_value[NM_ATT_DS_STENCIL_PITCH] += 64u;
++                        if (bad == 3) x.clear_value[NM_ATT_DS_STENCIL_OFFSET_4K] += 4096u;
++                        if (bad == 4) x.size_bytes -= 4096u;
++                        const NmEmitStatus bs = emit_level(x, sep, mode, load, bad == 5 ? 4u : 1u, words);
++                        CHECK(bs != NM_EMIT_OK, "dsmips level %u sep=%d mode %u load %u: bad place %d accepted", c.level, sep,
++                              mode, load, bad);
++                        refused += bs != NM_EMIT_OK ? 1u : 0u;
++                    }
++                }
++    }
++
++    CHECK(nm_a740_compute_ds_mip_layout(16, 16, NM_FMT_DEPTH32_FLOAT_STENCIL8, 4, &l) == NM_EMIT_OK, "layout");
++    NmA740TextureDescParams tp{};
++    tp.gpu_va = kDepthVa;
++    tp.width = tp.height = 16;
++    tp.depth_or_layers = 1;
++    tp.mip_levels = 4;
++    tp.sample_count = 1;
++    tp.stride_bytes = l.level_pitch[0][0];
++    tp.array_pitch_bytes = l.layer_size;
++    tp.pixel_format = NM_FMT_DEPTH32_FLOAT_STENCIL8;
++    tp.layout = NM_LAYOUT_TILED_6_3;
++    tp.tex_type = NM_A740_TEX_2D;
++    uint32_t d[16]{}, one[16]{};
++    CHECK(nm_chip_pack_texture_descriptor(kA840, &tp, d) == NM_EMIT_OK, "dsmips: descriptor of the chain refused");
++    NmA740TextureDescParams t1 = tp;
++    t1.mip_levels = 1;
++    CHECK(nm_chip_pack_texture_descriptor(kA840, &t1, one) == NM_EMIT_OK, "dsmips: descriptor of one level refused");
++    uint32_t words_changed = 0;
++    for (int i = 0; i < 16; ++i) words_changed += d[i] != one[i] ? 1u : 0u;
++    CHECK(words_changed == 1u, "dsmips: levels change %u descriptor words, want only the level count", words_changed);
++    for (int bad = 0; bad < 4; ++bad) {
++        NmA740TextureDescParams x = tp;
++        if (bad == 0) x.pixel_format = NM_FMT_RGBA8_UNORM;
++        if (bad == 1) { x.depth_or_layers = 2; x.tex_type = NM_A740_TEX_2D_ARRAY; }
++        if (bad == 2) x.mip_levels = 6;
++        if (bad == 3) { x.sample_count = 4; x.stride_bytes = 1024; x.tex_type = NM_A740_TEX_2D_MS; }
++        CHECK(nm_chip_pack_texture_descriptor(kA840, &x, d) != NM_EMIT_OK, "dsmips: bad descriptor %d accepted", bad);
++    }
++    std::printf("dsmips: %u pass streams (%u with tile loads / stores), %u bad places refused\n", streams, tile_streams,
++                refused);
++}
++
+ // iceland NM-P1 (rank 7): PR #71 ff59e20 pass profiler (gen8, opt-in). Modes: prof-on (caller
+ // arms the A8XX instance explicitly here; FFI env is the device path), prof-off (never armed:
+ // take() returns nothing and no CP_REG_TO_MEM timestamp writes appear). The A7XX instance is
+@@ -4115,14 +4307,14 @@ int main(int argc, char **argv) {
+                                          "cleanonly-on", "cleanonly-off", "fastsub-on", "fastsub-off",
+                                          "present-on", "present-off", "profext-on", "profext-off",
+                                          "ccuguard-on", "ccuguard-off", "genclear-on", "genclear-off",
+-                                         "binvs-on", "binvs-off", "unmrt-on", "unmrt-off", "b2t"};
++                                         "binvs-on", "binvs-off", "unmrt-on", "unmrt-off", "b2t", "dsmips"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+         std::fprintf(stderr,
+                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+                      "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
+-                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off|ccuguard-on|ccuguard-off|genclear-on|genclear-off|binvs-on|binvs-off|unmrt-on|unmrt-off|bsafe-on|bsafe-off|b2t [batch-dir]\n",
++                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off|ccuguard-on|ccuguard-off|genclear-on|genclear-off|binvs-on|binvs-off|unmrt-on|unmrt-off|bsafe-on|bsafe-off|b2t|dsmips [batch-dir]\n",
+                      argv[0]);
+         return 2;
+     }
+@@ -4170,6 +4362,16 @@ int main(int argc, char **argv) {
+                     "(77 sizes and formats, the layout the creation gate selects)\n");
+         return 0;
+     }
++    if (std::strcmp(argv[1], "dsmips") == 0) {
++        test_ds_mips();
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: dsmips: depth/stencil textures with mip levels: Mesa's layout numbers, every level as combined "
++                    "and separate stencil attachment at its own addresses and pitches, bad places refused\n");
++        return 0;
++    }
+     // iceland NM-P1: ubwc-mip-on/ubwc-mip-off run only the mipmapped-UBWC cases (caller sets
+     // NM_A840_UBWC_MIP=0 for ubwc-mip-off; the layout switch is read once per process).
+     const bool ubwc_mip_on = std::strcmp(argv[1], "ubwc-mip-on") == 0;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 3b84ae8..6850db3 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1247,6 +1247,16 @@ NM_V2_A840_FEATURE_ENV(border, "NM_A840_BORDER")
+ NM_V2_A840_FEATURE_ENV(dsresolve, "NM_A840_DSRESOLVE")
+ #undef NM_V2_A840_FEATURE_ENV
+ 
++// Depth/stencil textures with mip levels on gen8: 1x, one 2D layer, Private, D32F_S8 / D32F / D16 / S8. Weather's sky asks
++// for one (D32F_S8, 16 x 16, 4 levels) and ends when it gets nil. Method: FlintyLemming/snapdragon-hackintosh-x1 888547a
++// (MIT): all depth levels, then all stencil levels, one view per level. The layout is Mesa's (fdl/fd6_layout.c, MIT), checked
++// against Mesa's own code with its Adreno 840 description. Off, such a texture is refused as before (nil,
++// tiled63_depth_mips_unsupported). Built in (1); off: boot word nm-depth-mips=0 or NATIVE_METAL_DISABLE_DEPTH_MIPS=1.
++static BOOL nm_v2_a840_depth_mips_enabled(uint32_t chip_id) {
++    static const bool on = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_DEPTH_MIPS", "nm-depth-mips=0");
++    return (on && nm_chip_is_gen8(chip_id) != 0) ? YES : NO;
++}
++
+ // iceland NMF2 (NM_A840_MSAA8): 1/2/4 always; 8 only on gen8 with the switch on and only for
+ // formats of at most 64bpp (Mesa tu_formats.cc:654-657: CHIP >= A7XX and blocksizebits <= 64;
+ // NM keeps A7XX at 1/2/4 exactly as before).
+@@ -8931,6 +8941,9 @@ nmv2_ios_root_unlocked:
+                                    nmxOn("NATIVE_METAL_DISABLE_AIR_WAVE"),
+                                    nmxOn("NATIVE_METAL_DISABLE_CS_TPG"),
+                                    nm_v2_ws_offload_on() ? 1u : 0u);
++                            // The state of each word that only programs use (log only; Weather, Photos).
++                            os_log(nm_v2_os_log(), "nmv2-apps depth_mips=%u",
++                                   nmxOn("NATIVE_METAL_DISABLE_DEPTH_MIPS"));
+                             // WB (patches 0169-): the state of each WB word as this process sees it (log only).
+                             os_log(nm_v2_os_log(),
+                                    "nmv2-wb encode_sched=%u ref_policy=%d ref_prio=%d adopted=%u refused=%u qprio_forwards=%u",
+@@ -10865,6 +10878,10 @@ static void nm_v2_register_spi_protocols(void);
+     uint8_t _swizzle[4];
+     NmV2LinearMipLayout _mipLayout;
+     BOOL _hasMipLayout;
++    // nm-depth-mips: the level count a depth/stencil texture was created with (0: no such texture); its views keep it.
++    // _dsPlane: 0 the texture's format, 1 the depth plane and 2 the stencil plane of a D32F_S8 one.
++    uint32_t _dsMipLevels;
++    uint32_t _dsPlane;
+     uint16_t _nmPixelFormat;
+     uint16_t _layout;
+     uint32_t _hwSampleCount;
+@@ -10907,6 +10924,38 @@ static inline uint32_t nm_v2_tex_hw_sample_count(NMV2Texture *tex) {
+     return (tex->_desc && tex->_desc.sampleCount) ? (uint32_t)tex->_desc.sampleCount : 1u;
+ }
+ 
++// nm-depth-mips: as an attachment, a level of a D32F_S8 texture has its stencil plane behind all depth levels, not behind
++// its own depth plane; tell the emitter where (ubwc_a740.h). NO: the level is not where the layout says, do not draw.
++static BOOL nm_v2_set_ds_stencil_place(NMV2Texture *t, NmV2RenderAttachmentDesc *att) {
++    if (!t || t->_dsMipLevels == 0u || t->_nmPixelFormat != NM_FMT_DEPTH32_FLOAT_STENCIL8) return YES;
++    NMV2Texture *root = t;
++    while (root->_parentTexture) root = root->_parentTexture;
++    const NSUInteger n = t->_baseMipLevel;
++    NmA740DsMipLayout l{};
++    if (nm_a740_compute_ds_mip_layout((uint32_t)root->_desc.width, (uint32_t)root->_desc.height, t->_nmPixelFormat,
++                                      t->_dsMipLevels, &l) != NM_EMIT_OK ||
++        n >= l.mip_levels || t->_res.gpu_va != root->_res.gpu_va + l.level_offset[0][n] ||
++        t->_bytesPerRow != l.level_pitch[0][n]) {
++        return NO;
++    }
++    att->clear_value[NM_ATT_DS_STENCIL_OFFSET_4K] = (l.level_offset[1][n] - l.level_offset[0][n]) >> 12u;
++    att->clear_value[NM_ATT_DS_STENCIL_PITCH] = l.level_pitch[1][n];
++    return YES;
++}
++
++// nm-depth-mips: the blits address a tiled surface at level 0, so a level of a depth/stencil texture is copied as level 0
++// of a one-level view of it. Every other texture passes through. nil: there is no such level or slice.
++static NMV2Texture *nm_v2_ds_level_texture(NMV2Texture *t, NSUInteger slice, NSUInteger *level) {
++    if (t->_dsMipLevels == 0u || (*level == 0 && t->_desc.mipmapLevelCount <= 1)) return t;
++    if (slice != 0) return nil;
++    id<MTLTexture> v = [t newTextureViewWithPixelFormat:t->_desc.pixelFormat
++                                            textureType:MTLTextureType2D
++                                                 levels:NSMakeRange(*level, 1)
++                                                 slices:NSMakeRange(0, 1)];
++    *level = 0;
++    return (NMV2Texture *)v;
++}
++
+ @interface NMV2Heap : NMV2Object <MTLHeap> {
+ @public
+     NMV2Lock _lock;
+@@ -16136,7 +16185,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+     const BOOL isX32Stencil8View =
+         (sEnableD32FS8Views &&
+          (uint64_t)pixelFormat == 261ULL /* MTLPixelFormatX32_Stencil8 */ &&
+-         parentFmt == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
++         (parentFmt == NM_FMT_DEPTH32_FLOAT_STENCIL8 || (_dsMipLevels != 0u && _dsPlane == 2u)) &&
+          _layout == NM_LAYOUT_TILED_6_3);
+     const BOOL isD32PlaneView =
+         (sEnableD32FS8Views &&
+@@ -16203,7 +16252,36 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+     const NSUInteger viewW = (_desc.width >> levelRange.location) ? (_desc.width >> levelRange.location) : 1;
+     const NSUInteger viewH = (_desc.height >> levelRange.location) ? (_desc.height >> levelRange.location) : 1;
+ 
+-    if (_layout == NM_LAYOUT_UBWC_4) {
++    uint32_t dsPlane = 0u;
++    NmV2ResourceInfo dsView{};
++    if (_dsMipLevels != 0u) {
++        // nm-depth-mips: levels of one plane or of both. The back end takes place, size and pitch from the layout and
++        // makes the view from the texture itself, whatever view this one is.
++        dsPlane = isD32PlaneView ? 1u : (isX32Stencil8View ? 2u : _dsPlane);
++        NMV2Texture *root = self;
++        while (root->_parentTexture) root = root->_parentTexture;
++        NmV2ResourceInfo rootRes{};
++        NMV2_LOCK_RAW(root->_purgeLock) { rootRes = root->_res; }
++        const uint32_t first = (uint32_t)(_baseMipLevel + levelRange.location);
++        int32_t dvrc = NM_V2_ERR_UNSUPPORTED;
++        if (textureType == MTLTextureType2D && (isD32PlaneView || isX32Stencil8View || viewFmt == parentFmt)) {
++            dvrc = nm_v2_resource_create_ds_mip_view(
++                dev, rootRes.token_id, rootRes.token_generation, rootRes.token_kind, rootRes.token_flags,
++                NM_RES_TEXTURE_VIEW, _dsMipLevels, first, (uint32_t)levelRange.length, dsPlane, &dsView);
++        }
++        if (dvrc != NM_V2_OK) {
++            nm_v2_oslog_err("newTextureView:%lu -> nil (depth_mips_view rc=%d type=%lu levels=%u+%lu/%u)",
++                            (unsigned long)pixelFormat, dvrc, (unsigned long)textureType, first,
++                            (unsigned long)levelRange.length, _dsMipLevels);
++            return nil;
++        }
++        viewOffset = dsView.gpu_va - parentRes.gpu_va;
++        viewBytes = dsView.size_bytes;
++        hwW = (uint32_t)viewW;
++        hwH = (uint32_t)viewH;
++        hwStride = dsView.stride_bytes;
++        minLod = 0.0f;
++    } else if (_layout == NM_LAYOUT_UBWC_4) {
+         // Contract 7: UBWC_4 views only allow full-surface format/swizzle reinterpret.
+         if (levelRange.location != 0 || levelRange.length != parentMips ||
+             sliceRange.location != 0 || sliceRange.length != parentSlices) {
+@@ -16279,8 +16357,8 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+         return nil;
+     }
+ 
+-    NmV2ResourceInfo viewInfo{};
+-    const int32_t vrc = nm_v2_resource_create_view_with_layout(
++    NmV2ResourceInfo viewInfo = dsView;
++    const int32_t vrc = _dsMipLevels != 0u ? NM_V2_OK : nm_v2_resource_create_view_with_layout(
+             dev, parentRes.token_id, parentRes.token_generation, parentRes.token_kind, parentRes.token_flags,
+             NM_RES_TEXTURE_VIEW, _layout, viewOffset, viewBytes,
+             viewFmt, (uint32_t)viewW, (uint32_t)viewH, hwStride, &viewInfo);
+@@ -16354,6 +16432,8 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+     view->_minLodClamp = minLod;
+     view->_mipLayout = _mipLayout;
+     view->_hasMipLayout = (_hasMipLayout && (levelRange.length > 1 || sliceRange.length > 1 || textureType == MTLTextureType3D));
++    view->_dsMipLevels = _dsMipLevels;
++    view->_dsPlane = dsPlane;
+     view->_nmPixelFormat = viewFmt;
+     view->_layout = _layout;
+     view->_hwSampleCount = nm_v2_tex_hw_sample_count(self);
+@@ -26971,6 +27051,20 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+     rp.render_width = derivedWidth;
+     rp.render_height = derivedHeight;
+     rp.sample_count = passSampleCount ? passSampleCount : 1u;
++    // nm-depth-mips: the levels lie next to each other, so a pass may not reach past the one it draws to.
++    NMV2Texture *const dsTargets[2] = {depth0Tex ? depth0Tex : stencil0Tex, hasSepStencil ? stencil0Tex : nil};
++    for (int i = 0; i < 2; ++i) {
++        NMV2Texture *t = dsTargets[i];
++        if (!t || t->_dsMipLevels == 0u) continue;
++        if (renderArrayLen > 1u || derivedWidth > t->_desc.width || derivedHeight > t->_desc.height ||
++            !nm_v2_set_ds_stencil_place(t, i == 0 ? &rp.depth_stencil : &sepStencilAtt)) {
++            NMV2_LOCK(self) {
++                _error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
++                                       @"render area or array length does not fit the depth/stencil mip level");
++            }
++            return nil;
++        }
++    }
+ 
+     NMV2Buffer *visBuf = nil;
+     NmV2VisibilityPassDesc visDesc{};
+@@ -27819,6 +27913,15 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
+             destinationOrigin:destinationOrigin options:MTLBlitOptionStencilFromDepthStencil];
+         return;
+     }
++    s = nm_v2_ds_level_texture(s, sourceSlice, &sourceLevel);
++    d = nm_v2_ds_level_texture(d, destinationSlice, &destinationLevel);
++    if (!s || !d) {
++        NMV2_LOCK(_cmdBuf) {
++            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
++                                            @"copyFromTexture:toTexture: no such level or slice of the depth/stencil texture");
++        }
++        return;
++    }
+     if (s->_plane1Res.token_id != 0 || d->_plane1Res.token_id != 0) {
+         NMV2_LOCK(_cmdBuf) {
+             _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
+@@ -28453,6 +28556,13 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
+         }
+         return;
+     }
++    if (!(d = nm_v2_ds_level_texture(d, destinationSlice, &destinationLevel))) {
++        NMV2_LOCK(_cmdBuf) {
++            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
++                                            @"copyFromBuffer:toTexture: no such level or slice of the depth/stencil texture");
++        }
++        return;
++    }
+     const uint16_t fmt = d->_nmPixelFormat ? d->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)d->_desc.pixelFormat);
+     if (fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+         const BOOL wantDepth = (options == MTLBlitOptionDepthFromDepthStencil);
+@@ -28950,6 +29060,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
+         }
+         return;
+     }
++    if (!(s = nm_v2_ds_level_texture(s, sourceSlice, &sourceLevel))) {
++        NMV2_LOCK(_cmdBuf) {
++            _cmdBuf->_error = nm_make_error(NM_V2_ERR_INVALID_ARG,
++                                            @"copyFromTexture:toBuffer: no such level or slice of the depth/stencil texture");
++        }
++        return;
++    }
+     const uint16_t fmt = s->_nmPixelFormat ? s->_nmPixelFormat : nm_v2_map_mtl_pixel_format((uint64_t)s->_desc.pixelFormat);
+     if (fmt == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+         const BOOL wantDepth = (options == MTLBlitOptionDepthFromDepthStencil);
+@@ -33607,6 +33724,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+                      c.dst->_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
+                      c.src->_layout == NM_LAYOUT_TILED_6_3 && c.dst->_layout == NM_LAYOUT_TILED_6_3 &&
+                      (c.aspectMask == 1u || c.aspectMask == 2u));
++                if (singlePlaneD32S8 && (c.src->_dsMipLevels != 0u || c.dst->_dsMipLevels != 0u)) {
++                    // The byte copy below knows only a stencil plane right behind the depth plane.
++                    [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"single-plane D32S8 resolve of a texture with levels"];
++                    continue;
++                }
+                 if (singlePlaneD32S8) {
+                     if (blit) {
+                         [blit endEncoding];
+@@ -36050,8 +36172,15 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+     }
+ 
+     if (isDepthStencil) {
+-        // D1-P0.3: Tiled 6_3 depth/stencil mip pyramids are not yet implemented; reject mips > 1 honestly.
+-        if (mips > 1 || is3D) {
++        // Levels only as nm_v2_a840_depth_mips_enabled says (nm-depth-mips); every other shape is refused honestly.
++        NmA740DsMipLayout dsMip{};
++        const BOOL dsMips =
++            mips > 1 && nm_v2_a840_depth_mips_enabled(st->_devInfo.chip_id) &&
++            desc.textureType == MTLTextureType2D && layers == 1 && reqSampleCount == 1 &&
++            desc.storageMode == MTLStorageModePrivate &&
++            nm_a740_compute_ds_mip_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt, (uint32_t)mips,
++                                          &dsMip) == NM_EMIT_OK;
++        if ((mips > 1 && !dsMips) || is3D) {
+             nm_v2_log_nil_tex("newTextureWithDescriptor:", "tiled63_depth_mips_unsupported", desc, fmt, 0);
+             return nil;
+         }
+@@ -36062,6 +36191,10 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+             nm_v2_log_nil_tex("newTextureWithDescriptor:", "tiled63_layout_err", desc, fmt, (int32_t)tst);
+             return nil;
+         }
++        if (dsMips) {
++            tiled.layer_size = dsMip.layer_size;
++            tiled.total_bo_bytes = dsMip.layer_size;
++        }
+         NmV2ResourceInfo info{};
+         uint64_t poolEpoch = 0ULL;
+         const BOOL poolEligible = (layers == 1 &&
+@@ -36150,6 +36283,15 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+             tex->_ownedPoolAllocBytes = tiled.total_bo_bytes;
+         }
+         nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
++        if (dsMips) {
++            tex->_dsMipLevels = dsMip.mip_levels;
++            static std::atomic<bool> sFirst{false};
++            if (!sFirst.exchange(true, std::memory_order_relaxed)) {
++                os_log(nm_v2_os_log(), "nmv2-depth-mips first texture of this process: fmt=%u %lux%lu levels=%u bytes=%u",
++                       (unsigned)fmt, (unsigned long)desc.width, (unsigned long)desc.height, dsMip.mip_levels,
++                       dsMip.layer_size);
++            }
++        }
+         return tex;
+     }
+ 
+diff --git a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+index db1b763..8ee3c9a 100644
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -215,6 +215,12 @@ int32_t nm_v2_resource_create_view_with_layout(NmV2Device *dev,
+                                                uint16_t pixel_format, uint32_t width,
+                                                uint32_t height, uint32_t stride_bytes,
+                                                NmV2ResourceInfo *out_res);
++int32_t nm_v2_resource_create_ds_mip_view(NmV2Device *dev,
++                                          uint64_t parent_id, uint32_t parent_gen,
++                                          uint16_t parent_kind, uint16_t parent_flags,
++                                          uint16_t view_kind, uint32_t mip_levels,
++                                          uint32_t first_level, uint32_t level_count,
++                                          uint32_t plane, NmV2ResourceInfo *out_res);
+ int32_t nm_v2_resource_alloc_in_heap(NmV2Device *dev,
+                                      uint64_t heap_id, uint32_t heap_gen,
+                                      uint16_t heap_kind, uint16_t heap_flags,
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index e6c7e1d..f37ce22 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -4116,6 +4116,147 @@ static void test_depth_stencil_buffer_texture_copies(id<MTLDevice> dev) {
+     printf("PASS: depth/stencil buffer-texture copies green\n");
+ }
+ 
++// Depth/stencil textures with mip levels (nm-depth-mips, gen8): the texture Weather asks for, its views, a pass and copies
++// per level. Off (NATIVE_METAL_DISABLE_DEPTH_MIPS=1) and on A7XX such a texture is nil.
++static void test_depth_stencil_mip_levels(id<MTLDevice> dev) {
++    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
++                                                                                  width:16 height:16 mipmapped:NO];
++    td.mipmapLevelCount = 4;
++    td.storageMode = MTLStorageModePrivate;
++    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
++    id<MTLTexture> t = [dev newTextureWithDescriptor:td];
++    const char *off = getenv("NATIVE_METAL_DISABLE_DEPTH_MIPS");
++    if (!nmv2_mock_is_a840() || (off && off[0] == '1')) {
++        assert(t == nil);
++        printf("PASS: depth/stencil textures with mip levels are refused here\n");
++        return;
++    }
++    assert(t != nil && t.mipmapLevelCount == 4);
++    auto resOf = [](id<MTLTexture> x) {
++        NmV2ResourceInfo r{};
++        Ivar iv = class_getInstanceVariable(object_getClass((id)x), "_res");
++        assert(iv != nullptr);
++        memcpy(&r, (const uint8_t *)(__bridge const void *)x + ivar_getOffset(iv), sizeof(r));
++        return r;
++    };
++    const uint64_t va = resOf(t).gpu_va;
++    // 16 x 16: every level of both planes is 4 KiB, all depth levels first.
++    struct View { MTLPixelFormat fmt; NSUInteger level, count; uint64_t off, bytes; };
++    const View views[] = {
++        {MTLPixelFormatDepth32Float_Stencil8, 0, 4, 0, 0x8000},
++        {MTLPixelFormatDepth32Float_Stencil8, 1, 1, 0x1000, 0x5000},
++        {MTLPixelFormatDepth32Float, 0, 4, 0, 0x4000},
++        {MTLPixelFormatDepth32Float, 3, 1, 0x3000, 0x1000},
++        {MTLPixelFormatX32_Stencil8, 0, 4, 0x4000, 0x4000},
++        {MTLPixelFormatX32_Stencil8, 2, 1, 0x6000, 0x1000},
++    };
++    auto view = [](id<MTLTexture> x, MTLPixelFormat f, NSUInteger level, NSUInteger count) {
++        return [x newTextureViewWithPixelFormat:f textureType:MTLTextureType2D
++                                         levels:NSMakeRange(level, count) slices:NSMakeRange(0, 1)];
++    };
++    for (const View &v : views) {
++        id<MTLTexture> x = view(t, v.fmt, v.level, v.count);
++        assert(x != nil && x.width == (16u >> v.level) && x.mipmapLevelCount == v.count);
++        assert(resOf(x).gpu_va == va + v.off && resOf(x).size_bytes == v.bytes);
++    }
++    id<MTLTexture> s = view(t, MTLPixelFormatX32_Stencil8, 0, 4);
++    assert(s != nil && resOf(view(s, MTLPixelFormatX32_Stencil8, 1, 1)).gpu_va == va + 0x5000);
++    assert(view(s, MTLPixelFormatDepth32Float, 0, 1) == nil && view(t, MTLPixelFormatR32Float, 0, 1) == nil);
++    assert([t newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureType2DArray
++                                     levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1)] == nil);
++
++    id<MTLCommandQueue> q = [dev newCommandQueue];
++    for (int separate = 0; separate < 2; ++separate) {
++        for (NSUInteger l = 0; l < 4; ++l) {
++            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++            rp.depthAttachment.texture = separate ? view(t, MTLPixelFormatDepth32Float, 0, 4) : t;
++            rp.depthAttachment.level = l;
++            rp.depthAttachment.loadAction = MTLLoadActionClear;
++            rp.depthAttachment.storeAction = MTLStoreActionStore;
++            rp.stencilAttachment.texture = t;
++            rp.stencilAttachment.level = l;
++            rp.stencilAttachment.loadAction = MTLLoadActionClear;
++            rp.stencilAttachment.storeAction = MTLStoreActionStore;
++            id<MTLCommandBuffer> cb = [q commandBuffer];
++            id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
++            assert(e != nil);
++            [e endEncoding];
++            [cb commit];
++            [cb waitUntilCompleted];
++            assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
++            std::vector<uint32_t> w(16384, 0u);
++            uint32_t n = 0u;
++            assert(nm_v2_host_test_emit_last_batch_pm4(dev, w.data(), (uint32_t)w.size(), &n) && n <= w.size());
++            bool depthSeen = false, stencilSeen = false;
++            for (uint32_t i = 0; i < n;) {
++                const uint32_t cnt = (w[i] >> 28) == 4u ? (w[i] & 0x7Fu) : (w[i] & 0x7FFFu);
++                const uint32_t reg = (w[i] >> 8) & 0x3FFFFu;
++                for (uint32_t k = 0; (w[i] >> 28) == 4u && k < cnt; ++k) {
++                    const uint32_t v = w[i + 1u + k];
++                    if (reg + k == REG_A6XX_RB_DEPTH_BUFFER_BASE && v != 0u) {
++                        assert(v == (uint32_t)(va + 0x1000u * l));
++                        depthSeen = true;
++                    }
++                    if (reg + k == REG_A6XX_RB_STENCIL_BUFFER_BASE && v != 0u) {
++                        assert(v == (uint32_t)(va + 0x4000u + 0x1000u * l));
++                        stencilSeen = true;
++                    }
++                }
++                i += 1u + cnt;
++            }
++            assert(depthSeen && stencilSeen);
++        }
++    }
++    // A render area larger than the level would reach into the next one.
++    MTLRenderPassDescriptor *big = [MTLRenderPassDescriptor renderPassDescriptor];
++    big.depthAttachment.texture = t;
++    big.depthAttachment.level = 2;
++    big.renderTargetWidth = 16;
++    big.renderTargetHeight = 16;
++    assert([[q commandBuffer] renderCommandEncoderWithDescriptor:big] == nil);
++
++    // Copies of level 1 (8 x 8): buffer to texture and back per plane, texture to texture, and a level that does not exist.
++    id<MTLTexture> t2 = [dev newTextureWithDescriptor:td];
++    id<MTLBuffer> buf = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
++    assert(t2 != nil && buf != nil);
++    const MTLOrigin o = MTLOriginMake(0, 0, 0);
++    const MTLSize sz = MTLSizeMake(8, 8, 1);
++    for (NSUInteger level : {(NSUInteger)1, (NSUInteger)4}) {
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
++        for (MTLBlitOption opt : {MTLBlitOptionDepthFromDepthStencil, MTLBlitOptionStencilFromDepthStencil}) {
++            [bl copyFromBuffer:buf sourceOffset:0 sourceBytesPerRow:64 sourceBytesPerImage:512 sourceSize:sz toTexture:t
++              destinationSlice:0 destinationLevel:level destinationOrigin:o options:opt];
++            [bl copyFromTexture:t sourceSlice:0 sourceLevel:level sourceOrigin:o sourceSize:sz toBuffer:buf
++                 destinationOffset:0 destinationBytesPerRow:64 destinationBytesPerImage:512 options:opt];
++        }
++        [bl copyFromTexture:t sourceSlice:0 sourceLevel:level sourceOrigin:o sourceSize:sz toTexture:t2
++           destinationSlice:0 destinationLevel:level destinationOrigin:o];
++        [bl endEncoding];
++        [cb commit];
++        [cb waitUntilCompleted];
++        assert((cb.error == nil) == (level == 1));
++    }
++
++    // Still refused: layers, Shared memory, several samples, more levels than the size has.
++    MTLTextureDescriptor *bad[4] = {[td copy], [td copy], [td copy], [td copy]};
++    bad[0].textureType = MTLTextureType2DArray;
++    bad[0].arrayLength = 2;
++    bad[1].storageMode = MTLStorageModeShared;
++    bad[2].textureType = MTLTextureType2DMultisample;
++    bad[2].sampleCount = 4;
++    bad[3].mipmapLevelCount = 6;
++    for (MTLTextureDescriptor *b : bad) assert([dev newTextureWithDescriptor:b] == nil);
++    // Single-plane formats have levels too.
++    for (MTLPixelFormat f : {MTLPixelFormatDepth32Float, MTLPixelFormatDepth16Unorm, MTLPixelFormatStencil8}) {
++        MTLTextureDescriptor *d1 = [td copy];
++        d1.pixelFormat = f;
++        id<MTLTexture> x = [dev newTextureWithDescriptor:d1];
++        assert(x != nil && resOf(view(x, f, 2, 1)).gpu_va == resOf(x).gpu_va + 0x2000);
++    }
++    printf("PASS: depth/stencil textures with mip levels: views, passes and copies per level\n");
++}
++
+ // W2 (NMNATIVE R2 / A840CAP W2): encoder verbs with no implementation — count-buffer
+ // indirect draws, ICB execution, mesh dispatches — must fail LOUDLY (command-buffer
+ // error), not silently zero-stub. Verbs are sent through their IMPs so the test does
+@@ -5557,6 +5698,7 @@ int main() {
+         NMV2_RUN_TEST(test_r9_air_compiler_idle_teardown);
+ #endif
+         NMV2_RUN_TEST(test_depth_stencil_buffer_texture_copies, dev);
++        NMV2_RUN_TEST(test_depth_stencil_mip_levels, dev);
+         NMV2_RUN_TEST(test_w2_unsupported_encoder_verbs_fail_loudly, dev);
+         NMV2_RUN_TEST(test_argument_encoder_tier2_encoding, dev);
+         NMV2_RUN_TEST(test_r11_gl_drawable_vendor_and_spi_surface, dev);
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 81033c3..57e2233 100644
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -4381,7 +4381,13 @@ impl CommandPlan {
+                                     layout: st_rdesc.layout,
+                                     load_action: s_load as u16,
+                                     store_action: s_store as u16,
+-                                    clear_value: [rp.stencil_clear_value & 0xFF, 0, 0, 0],
++                                    // Words 1 and 2: where the stencil plane of a D32F_S8 level is (ubwc_a740.h).
++                                    clear_value: [
++                                        rp.stencil_clear_value & 0xFF,
++                                        st.clear_value[1],
++                                        st.clear_value[2],
++                                        0,
++                                    ],
+                                     sample_count: samples,
+                                     flags: 0,
+                                 });
+diff --git a/rust/metal-plan/src/layout.rs b/rust/metal-plan/src/layout.rs
+index 51455f1..9292b20 100644
+--- a/rust/metal-plan/src/layout.rs
++++ b/rust/metal-plan/src/layout.rs
+@@ -637,6 +637,68 @@ pub fn validate_tiled63_surface(
+ 
+ pub const ADRENO740_MAX_MIP_LEVELS: usize = 15;
+ 
++/// Rust mirror of `NmA740DsMipLayout` (`cpp/pm4-a740/include/pm4_a740/ubwc_a740.h`): one layer of a 1x `TILE6_3`
++/// depth/stencil texture with mip levels. Index 0 is the depth plane (or the only plane), index 1 the stencil plane of
++/// `Depth32FloatStencil8`, whose levels come after all depth levels.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct DsMipLayout {
++    pub mip_levels: u32,
++    pub layer_size: u32,
++    pub level_offset: [[u32; ADRENO740_MAX_MIP_LEVELS]; 2],
++    pub level_pitch: [[u32; ADRENO740_MAX_MIP_LEVELS]; 2],
++    pub level_size: [[u32; ADRENO740_MAX_MIP_LEVELS]; 2],
++}
++
++/// Same numbers as `nm_a740_compute_ds_mip_layout` (Mesa `fd6_layout.c`: every level tiled, its pitch from the pitch of
++/// level 0).
++pub fn compute_ds_mip_layout(
++    width: u32,
++    height: u32,
++    pixel_format: u16,
++    mip_levels: u32,
++) -> Option<DsMipLayout> {
++    let planes: &[u16] = if pixel_format == PixelFormat::Depth32FloatStencil8 as u16 {
++        &[PixelFormat::Depth32Float as u16, PixelFormat::Stencil8 as u16]
++    } else if pixel_format == PixelFormat::Depth16Unorm as u16 {
++        &[PixelFormat::Depth16Unorm as u16]
++    } else if pixel_format == PixelFormat::Depth32Float as u16 {
++        &[PixelFormat::Depth32Float as u16]
++    } else if pixel_format == PixelFormat::Stencil8 as u16 {
++        &[PixelFormat::Stencil8 as u16]
++    } else {
++        return None;
++    };
++    if mip_levels == 0
++        || mip_levels as usize > ADRENO740_MAX_MIP_LEVELS
++        || (width.max(height) >> (mip_levels - 1)) == 0
++    {
++        return None;
++    }
++    let mut out = DsMipLayout {
++        mip_levels,
++        layer_size: 0,
++        level_offset: [[0; ADRENO740_MAX_MIP_LEVELS]; 2],
++        level_pitch: [[0; ADRENO740_MAX_MIP_LEVELS]; 2],
++        level_size: [[0; ADRENO740_MAX_MIP_LEVELS]; 2],
++    };
++    let mut end = 0u64;
++    for (plane, &fmt) in planes.iter().enumerate() {
++        let level0 = compute_tiled63_layout(width, height, fmt, 1, 1)?;
++        for l in 0..mip_levels as usize {
++            let pitch = align_up_u32((level0.pixel_pitch >> l).max(1), level0.pitch_align_bytes);
++            let rows = align_up_u32((height >> l).max(1), level0.height_align);
++            let bytes = u64::from(rows) * u64::from(pitch);
++            out.level_offset[plane][l] = u32::try_from(end).ok()?;
++            out.level_pitch[plane][l] = pitch;
++            out.level_size[plane][l] = u32::try_from(bytes).ok()?;
++            end += bytes;
++        }
++        end = align_up_u64(end, ADRENO740_UBWC_BASE_ALIGN);
++    }
++    out.layer_size = u32::try_from(end).ok()?;
++    Some(out)
++}
++
+ /// Exact Adreno 740 linear mipmap + array-layer layout matching `nm_a740_compute_linear_mip_layout`
+ /// (`cpp/pm4-a740/src/descriptors_a740.cpp`) and pinned Mesa `85fda3b36405` (`fd6_layout.c` / `fdl_pitch`).
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+diff --git a/rust/metal-plan/src/lib.rs b/rust/metal-plan/src/lib.rs
+index 3403f43..e08063d 100644
+--- a/rust/metal-plan/src/lib.rs
++++ b/rust/metal-plan/src/lib.rs
+@@ -3885,6 +3885,48 @@ mod tests {
+         assert!(validate_command_batch(&frozen_b.batch_bytes, as_gen).is_ok());
+     }
+ 
++    /// Numbers of Mesa's fd6_layout.c for the same images (chip 0x44050a31, 6 CCUs); the C++ mirror is checked against
++    /// the same table in a8xx_perf_rules_test (mode dsmips).
++    #[test]
++    fn ds_mip_layout_matches_mesa_numbers() {
++        let l = |w, h, f: PixelFormat, m| crate::layout::compute_ds_mip_layout(w, h, f as u16, m);
++        let a = l(16, 16, PixelFormat::Depth32FloatStencil8, 4).unwrap();
++        assert_eq!(a.layer_size, 32768);
++        assert_eq!(a.level_offset[0][..4], [0, 4096, 8192, 12288]);
++        assert_eq!(a.level_pitch[0][..4], [256; 4]);
++        assert_eq!(a.level_offset[1][..4], [16384, 20480, 24576, 28672]);
++        assert_eq!(a.level_pitch[1][..4], [128; 4]);
++        let b = l(257, 257, PixelFormat::Depth32FloatStencil8, 4).unwrap();
++        assert_eq!(b.layer_size, 643072);
++        assert_eq!(b.level_offset[0][..4], [0, 348160, 446464, 479232]);
++        assert_eq!(b.level_pitch[0][..4], [1280, 768, 512, 256]);
++        assert_eq!(b.level_offset[1][..4], [487424, 598016, 630784, 638976]);
++        assert_eq!(b.level_pitch[1][..4], [384, 256, 128, 128]);
++        // One level is the surface without levels, for every format; the planes of D32F_S8 are the ones of D32F and S8.
++        for f in [
++            PixelFormat::Depth16Unorm,
++            PixelFormat::Depth32Float,
++            PixelFormat::Stencil8,
++            PixelFormat::Depth32FloatStencil8,
++        ] {
++            let one = l(1696, 1000, f, 1).unwrap();
++            let t = crate::layout::compute_tiled63_layout(1696, 1000, f as u16, 1, 1).unwrap();
++            assert_eq!((one.layer_size, one.level_pitch[0][0]), (t.layer_size, t.pixel_pitch));
++        }
++        let d = l(257, 257, PixelFormat::Depth32Float, 4).unwrap();
++        assert_eq!(d.level_offset[0], b.level_offset[0]);
++        assert_eq!(d.layer_size, b.level_offset[1][0]);
++        assert_eq!(d.level_size[1], [0; 15]);
++        // Refused: more levels than the size has, none, other formats, too large.
++        assert!(l(16, 16, PixelFormat::Depth32FloatStencil8, 5).is_some());
++        assert!(l(16, 16, PixelFormat::Depth32FloatStencil8, 6).is_none());
++        assert!(l(16, 16, PixelFormat::Depth32Float, 0).is_none());
++        assert!(l(16, 16, PixelFormat::Depth24Stencil8, 2).is_none());
++        assert!(l(16, 16, PixelFormat::Rgba8Unorm, 2).is_none());
++        assert!(l(16385, 16, PixelFormat::Depth32Float, 2).is_none());
++        assert!(l(16384, 16384, PixelFormat::Depth32FloatStencil8, 15).is_some());
++    }
++
+     #[test]
+     fn stage_b_run8_stencil8_and_persistent_d32s8_plan_and_gmem_fusion() {
+         use native_metal_schema::{attachment_flags, LoadAction, RenderMode, StoreAction};
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 89ce63f..fdc67d9 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -2643,6 +2643,53 @@ pub extern "C" fn nm_v2_resource_alloc_ex(
+     })
+ }
+ 
++/// Levels `first_level .. first_level + level_count` of a depth/stencil texture created with `mip_levels` levels.
++/// `plane`: 0 the format as it is, 1 the depth plane and 2 the stencil plane of a `Depth32FloatStencil8` texture.
++#[derive(Clone, Copy)]
++struct DsMipViewRange {
++    mip_levels: u32,
++    first_level: u32,
++    level_count: u32,
++    plane: u32,
++}
++
++/// Offset, size, format, width, height and pitch of such a view inside its texture, from the shared layout.
++fn ds_mip_view_place(
++    root: &NmResourceDescriptor,
++    samples: u32,
++    r: DsMipViewRange,
++) -> Option<(u64, u64, u16, u32, u32, u32)> {
++    if root.layout != ImageLayout::Tiled6_3 as u16 || samples != 1 || r.level_count == 0 {
++        return None;
++    }
++    let combined = root.pixel_format == PixelFormat::Depth32FloatStencil8 as u16;
++    let (start_plane, end_plane, pixel_format) = match r.plane {
++        0 => (0, usize::from(combined), root.pixel_format),
++        1 if combined => (0, 0, PixelFormat::Depth32Float as u16),
++        2 if combined => (1, 1, PixelFormat::Stencil8 as u16),
++        _ => return None,
++    };
++    let l = metal_plan::compute_ds_mip_layout(root.width, root.height, root.pixel_format, r.mip_levels)?;
++    let end_level = r.first_level.checked_add(r.level_count)?;
++    if end_level > r.mip_levels
++        || root.stride_bytes != l.level_pitch[0][0]
++        || root.gpu_addr.size_bytes < u64::from(l.layer_size)
++    {
++        return None;
++    }
++    let (first, last) = (r.first_level as usize, end_level as usize - 1);
++    let start = u64::from(l.level_offset[start_plane][first]);
++    let end = u64::from(l.level_offset[end_plane][last]) + u64::from(l.level_size[end_plane][last]);
++    Some((
++        start,
++        end - start,
++        pixel_format,
++        (root.width >> r.first_level).max(1),
++        (root.height >> r.first_level).max(1),
++        l.level_pitch[start_plane][first],
++    ))
++}
++
+ fn resource_create_view_impl(
+     dev: *mut NmV2Device,
+     parent_id: u64,
+@@ -2657,6 +2704,7 @@ fn resource_create_view_impl(
+     width: u32,
+     height: u32,
+     stride_bytes: u32,
++    ds_mips: Option<DsMipViewRange>,
+     out_res: *mut NmV2ResourceInfo,
+ ) -> i32 {
+     if dev.is_null() || out_res.is_null() || parent_id == 0 || view_size_bytes == 0 {
+@@ -2689,11 +2737,44 @@ fn resource_create_view_impl(
+         );
+         return NM_V2_ERR_FAULT;
+     }
++    // Levels of a depth/stencil texture: place, size and pitch come from the shared layout, never from the caller, and
++    // only over the texture itself (the layout says nothing about a view of a view).
++    let (byte_offset, view_size_bytes, pixel_format, width, height, stride_bytes) = match ds_mips {
++        None => (byte_offset, view_size_bytes, pixel_format, width, height, stride_bytes),
++        Some(r) => {
++            let samples = g
++                .tiled_sample_counts
++                .get(&parent_desc.token.id)
++                .copied()
++                .unwrap_or(1u32);
++            let place = if g.root_bo_token(parent_tok) == parent_tok {
++                ds_mip_view_place(&parent_desc, samples, r)
++            } else {
++                None
++            };
++            let Some(place) = place else {
++                g.last_error = format!(
++                    "depth/stencil level view refused levels={}+{}/{} plane={} fmt={} {}x{}",
++                    r.first_level,
++                    r.level_count,
++                    r.mip_levels,
++                    r.plane,
++                    parent_desc.pixel_format,
++                    parent_desc.width,
++                    parent_desc.height
++                );
++                return NM_V2_ERR_UNSUPPORTED;
++            };
++            place
++        }
++    };
+     // Contract 7: UBWC_4 parents only allow full-surface same-layout views (format/swizzle
+     // reinterpret); TILE6_3 parents allow full-surface views OR level-0 slice views aligned to
+     // the A740 macrotile `layer_size` (e.g. RenderBox/QuartzCore multi-slice Stencil8/D32S8).
+     // Linear or arbitrary sub-range views over tiled/UBWC backing are strictly rejected.
+-    if parent_desc.layout == ImageLayout::Ubwc4 as u16
++    if ds_mips.is_some() {
++        // Checked by ds_mip_view_place.
++    } else if parent_desc.layout == ImageLayout::Ubwc4 as u16
+         || parent_desc.layout == ImageLayout::Tiled6_3 as u16
+     {
+         let parent_bpp = metal_plan::bytes_per_pixel(parent_desc.pixel_format);
+@@ -2901,6 +2982,51 @@ pub extern "C" fn nm_v2_resource_create_view(
+             width,
+             height,
+             stride_bytes,
++            None,
++            out_res,
++        )
++    })
++}
++
++/// A view of levels `first_level .. first_level + level_count` of a depth/stencil texture that was created with
++/// `mip_levels` levels (`nm_a740_compute_ds_mip_layout`). `plane`: 0 the format as it is, 1 the depth plane and 2 the
++/// stencil plane of a D32F_S8 texture. The parent is the texture itself, not a view of it.
++#[unsafe(no_mangle)]
++#[allow(clippy::too_many_arguments)]
++pub extern "C" fn nm_v2_resource_create_ds_mip_view(
++    dev: *mut NmV2Device,
++    parent_id: u64,
++    parent_gen: u32,
++    parent_kind: u16,
++    parent_flags: u16,
++    view_kind: u16,
++    mip_levels: u32,
++    first_level: u32,
++    level_count: u32,
++    plane: u32,
++    out_res: *mut NmV2ResourceInfo,
++) -> i32 {
++    guard_ffi(|| {
++        resource_create_view_impl(
++            dev,
++            parent_id,
++            parent_gen,
++            parent_kind,
++            parent_flags,
++            view_kind,
++            ImageLayout::Tiled6_3 as u16,
++            0,
++            1,
++            0,
++            0,
++            0,
++            0,
++            Some(DsMipViewRange {
++                mip_levels,
++                first_level,
++                level_count,
++                plane,
++            }),
+             out_res,
+         )
+     })
+@@ -2941,6 +3067,7 @@ pub extern "C" fn nm_v2_resource_create_view_with_layout(
+             width,
+             height,
+             stride_bytes,
++            None,
+             out_res,
+         )
+     })
+@@ -13987,6 +14114,151 @@ mod tests {
+         nm_v2_device_destroy(dev);
+     }
+ 
++    /// Views of single levels of a D32F_S8 texture with levels, and one level as the combined and as the separate
++    /// stencil attachment: the place of the stencil plane reaches the pass payload.
++    #[test]
++    fn depth_stencil_mip_level_views_and_attachments() {
++        let mut dev: *mut NmV2Device = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++        let fmt = PixelFormat::Depth32FloatStencil8 as u16;
++        let l = metal_plan::compute_ds_mip_layout(257, 257, fmt, 4).unwrap();
++        let mut root = NmV2ResourceInfo::default();
++        assert_eq!(
++            nm_v2_resource_alloc_with_layout(
++                dev, ResourceKind::Texture2D as u16, u64::from(l.layer_size), 4096, fmt,
++                ImageLayout::Tiled6_3 as u16, 257, 257, l.level_pitch[0][0], 0, &mut root,
++            ),
++            NM_V2_OK
++        );
++        let view_of = |t: &NmV2ResourceInfo, mips, first, count, plane| {
++            let mut v = NmV2ResourceInfo::default();
++            let rc = nm_v2_resource_create_ds_mip_view(
++                dev, t.token_id, t.token_generation, t.token_kind, t.token_flags,
++                ResourceKind::TextureView as u16, mips, first, count, plane, &mut v,
++            );
++            (rc, v)
++        };
++        // Combined level 1: from its depth level to the end of its stencil level.
++        let (rc, both1) = view_of(&root, 4, 1, 1, 0);
++        assert_eq!(rc, NM_V2_OK);
++        assert_eq!(both1.gpu_va, root.gpu_va + 348160);
++        assert_eq!(both1.size_bytes, u64::from(598016 + l.level_size[1][1] - 348160));
++        assert_eq!(both1.stride_bytes, 768);
++        let (rc, depth) = view_of(&root, 4, 0, 4, 1);
++        assert_eq!(rc, NM_V2_OK);
++        assert_eq!((depth.gpu_va, depth.size_bytes, depth.stride_bytes), (root.gpu_va, 487424, 1280));
++        let (rc, stencil23) = view_of(&root, 4, 2, 2, 2);
++        assert_eq!(rc, NM_V2_OK);
++        assert_eq!(
++            (stencil23.gpu_va, stencil23.size_bytes, stencil23.stride_bytes),
++            (root.gpu_va + 630784, u64::from(643072u32 - 630784), 128)
++        );
++        // Refused: levels that do not exist, more levels than the memory holds, no level, an unknown plane, a view of a
++        // view.
++        for (t, mips, first, count, plane) in [
++            (&root, 4, 4, 1, 0), (&root, 4, 3, 2, 0), (&root, 9, 0, 1, 0), (&root, 4, 0, 0, 0), (&root, 4, 0, 1, 3),
++            (&root, 4, u32::MAX, 2, 0), (&both1, 1, 0, 1, 0),
++        ] {
++            let (rc, v) = view_of(t, mips, first, count, plane);
++            assert_eq!((rc, v.token_id), (NM_V2_ERR_UNSUPPORTED, 0), "{mips} {first}+{count} plane {plane}");
++        }
++
++        let place = [(l.level_offset[1][1] - l.level_offset[0][1]) >> 12, l.level_pitch[1][1]];
++        let att = |r: &NmV2ResourceInfo, load: LoadAction, word0: u32, place: [u32; 2]| NmV2RenderAttachmentDesc {
++            token_id: r.token_id,
++            token_generation: r.token_generation,
++            token_kind: r.token_kind,
++            token_flags: r.token_flags,
++            load_action: load as u32,
++            store_action: StoreAction::Store as u32,
++            clear_value: [word0, place[0], place[1], 0],
++        };
++        let (rc, depth1) = view_of(&root, 4, 1, 1, 1);
++        assert_eq!(rc, NM_V2_OK);
++        let mut rp = NmV2RenderPassDesc::default();
++        rp.render_width = 128;
++        rp.render_height = 128;
++        rp.has_depth_stencil = 1;
++        rp.sample_count = 1;
++        rp.render_mode = RenderMode::Sysmem as u32;
++        rp.stencil_clear_value = 0x5A;
++        rp.stencil_flags = native_metal_schema::attachment_flags::HAS_STENCIL_ACTIONS
++            | ((LoadAction::Clear as u32) << native_metal_schema::attachment_flags::STENCIL_LOAD_SHIFT)
++            | ((StoreAction::Store as u32) << native_metal_schema::attachment_flags::STENCIL_STORE_SHIFT);
++        let sep = att(&both1, LoadAction::Clear, 0x5A, place);
++        for separate in [false, true] {
++            rp.depth_stencil = if separate {
++                att(&depth1, LoadAction::Clear, 0x3F80_0000, [0; 2])
++            } else {
++                att(&both1, LoadAction::Clear, 0x3F80_0000, place)
++            };
++            let sep_ptr = if separate { &sep as *const _ } else { core::ptr::null() };
++            let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
++            assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
++            assert_eq!(
++                nm_v2_batch_begin_render_pass_mrt_full(batch, &rp, core::ptr::null(), 0, sep_ptr, 1, core::ptr::null()),
++                NM_V2_OK
++            );
++            assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
++            let mut fence = 0u64;
++            assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
++            assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000_000), NM_V2_OK);
++            nm_v2_batch_destroy(batch);
++            let mut b = vec![0u8; 1 << 20];
++            let (mut len, mut as_g) = (0usize, 0u64);
++            assert_eq!(
++                nm_v2_host_test_copy_last_frozen_batch(dev, b.as_mut_ptr(), b.len(), &mut len, &mut as_g),
++                NM_V2_OK
++            );
++            let hdr = unsafe {
++                core::ptr::read_unaligned(b.as_ptr().cast::<native_metal_schema::NmCommandBatchHeader>())
++            };
++            let cmd_size = core::mem::size_of::<native_metal_schema::NmCommandRecord>();
++            let pl_off = (0..hdr.command_count as usize)
++                .map(|i| unsafe {
++                    core::ptr::read_unaligned(
++                        b[hdr.commands_offset as usize + i * cmd_size..]
++                            .as_ptr()
++                            .cast::<native_metal_schema::NmCommandRecord>(),
++                    )
++                })
++                .find(|c| c.opcode == native_metal_schema::CommandOpcode::BeginPass as u16)
++                .map(|c| hdr.payload_offset as usize + c.payload_offset as usize)
++                .unwrap();
++            let pl = unsafe {
++                core::ptr::read_unaligned(
++                    b[pl_off..].as_ptr().cast::<native_metal_schema::NmRenderPassBeginPayload>(),
++                )
++            };
++            let st = if separate {
++                assert_eq!(pl.depth_stencil.va, root.gpu_va + 348160);
++                assert_eq!(pl.depth_stencil.clear_value, [0x3F80_0000, 0, 0, 0]);
++                let off = pl_off + core::mem::size_of::<native_metal_schema::NmRenderPassBeginPayload>();
++                let s = unsafe {
++                    core::ptr::read_unaligned(
++                        b[off..].as_ptr().cast::<native_metal_schema::NmRenderPassAttachmentDesc>(),
++                    )
++                };
++                assert_eq!(s.clear_value[0], 0x5A);
++                s
++            } else {
++                assert_eq!(pl.depth_stencil.clear_value[0], 0x3F80_0000);
++                pl.depth_stencil
++            };
++            assert_eq!((st.va, st.size_bytes), (both1.gpu_va, both1.size_bytes));
++            assert_eq!((st.width, st.height, st.stride_bytes), (128, 128, 768));
++            assert_eq!(st.va + (u64::from(st.clear_value[1]) << 12), root.gpu_va + 598016);
++            assert_eq!(st.clear_value[2], 256);
++        }
++        for r in [&both1, &depth, &stencil23, &depth1, &root] {
++            assert_eq!(
++                nm_v2_resource_destroy(dev, r.token_id, r.token_generation, r.token_kind, r.token_flags),
++                NM_V2_OK
++            );
++        }
++        nm_v2_device_destroy(dev);
++    }
++
+     #[test]
+     fn stage_b_run9_followup_regressions() {
+         let mut dev: *mut NmV2Device = core::ptr::null_mut();
+-- 
+2.43.0
+
