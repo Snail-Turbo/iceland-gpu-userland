@@ -1,0 +1,294 @@
+From 7eb873dd5153c3c4714570c2497be8b22b1aaf22 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:04:06 +0200
+Subject: [PATCH 177/177] nm-gpubench: mipcheck scene (per-level upload and
+ read-back of a mipmapped texture, optional sampling frames)
+
+A Private 256x256 RGBA8 texture with its 9 levels: one command buffer
+fills every level by a blit from a buffer, a second reads every level
+texel by texel through a compute shader. Reports the wrong texels per
+level (a texel the read never wrote counts as wrong) and the status and
+error of both command buffers.
+
+--mip-frames N also times N frames of one 1024x1024 BGRA8 pass whose
+full-screen triangle samples all 9 levels (trilinear, the level chosen
+by the x position), so the sampling cost of the texture's layout can be
+compared between driver settings with the same binary, for example
+NM_A840_UBWC_MIP=1 against the default.
+---
+ tools/nm-gpubench/README.md      |   4 +-
+ tools/nm-gpubench/nm_gpubench.mm | 200 ++++++++++++++++++++++++++++++-
+ 2 files changed, 202 insertions(+), 2 deletions(-)
+
+diff --git a/tools/nm-gpubench/README.md b/tools/nm-gpubench/README.md
+index 46f0726..2359f36 100644
+--- a/tools/nm-gpubench/README.md
++++ b/tools/nm-gpubench/README.md
+@@ -9,7 +9,8 @@ Shaders are compiled once at startup (`newLibraryWithSource:`, safe math mode).
+ ```sh
+ tools/nm-gpubench/build.sh                  # arm64e (tablet), ad-hoc signed, 4 KiB pages
+ ARCH=arm64 tools/nm-gpubench/build.sh       # plain arm64
+-tools/nm-gpubench/out/nm-gpubench [--iters N] [--warmup N] [--only a,b] [--json out.json]
++tools/nm-gpubench/out/nm-gpubench [--iters N] [--warmup N] [--only a,b] [--json out.json] [--mip-frames N]
++tools/nm-gpubench/out/nm-gpubench --only mipcheck --mip-frames 300 --warmup 10   # mipmapped texture check + sampling cost
+ NM_GPU_TIMESTAMPS=1 tools/nm-gpubench/out/nm-gpubench --json nm.json   # NativeMetal real GPU timestamps
+ ```
+ 
+@@ -25,6 +26,7 @@ Defaults: `--iters 60`, `--warmup 5`. Run it where the process can open a Metal
+ | `pass_fusion_matrix` | no | 64×64 BGRA8; 8 combos of depth (Depth32Float, cleared to 1.0, LessEqual) × separate command buffers × linear (buffer-backed, shared) target; pass 1 Clear+Store, pass 2 Load+Store, with the render area limited to 31×29 at the origin by `renderTargetWidth/Height` and a 31×29 viewport and scissor | inside: blended colour (tolerance 2). Pixels beyond the 32×32 tile halo: the sentinel exactly. Halo pixels: the sentinel or the clear colour exactly |
+ | `optc_boundary_sentinel` | no | 61×57 linear BGRA8 target in a buffer with padded rows (≥40 B per row), 256 B (aligned) before and 256 B after, all filled with canary bytes; a full pass, then scissored odd strips at the right and bottom edges, a 2×2 corner, a viewport touching the right and bottom edges, and an 11×11 blit into the bottom-right corner | canary bytes untouched (`corrupted/total`); image pixels against the CPU value, tolerance 2 |
+ | `optc_rt_sentinel` | no | same layout; clear-only pass, full blend, framebuffer-fetch passes, and opaque writes to the top row and the last column | same |
++| `mipcheck` | with `--mip-frames N` | Private 256×256 RGBA8 texture with its 9 levels; one command buffer fills every level by a blit from a buffer, a second reads every level texel by texel through a compute shader (`texture.read(coord, level)`); with `--mip-frames N`, N timed frames of one 1024×1024 BGRA8 pass whose full-screen triangle samples all 9 levels (trilinear, level chosen by the x position) | every texel of every level against the value written (exact; a texel the read never wrote counts as wrong); wrong texels per level, and the status and error of both command buffers. The timed frames sample whatever the upload left, so they compare the cost of the texture's layout between driver settings (for example `NM_A840_UBWC_MIP=1` against the default), not its content |
+ | `fetch_blend_order` | no | 512×512 BGRA8; one pass, ONE draw of 256 large overlapping right triangles, programmable blend `out = fb·0.5 + c_tri·0.5` with a flat per-triangle colour | all pixels against the triangles applied in submission order, tolerance 2; 5 repetitions, worst one reported |
+ 
+ Notes on the references:
+diff --git a/tools/nm-gpubench/nm_gpubench.mm b/tools/nm-gpubench/nm_gpubench.mm
+index 56d0f21..e6b110b 100644
+--- a/tools/nm-gpubench/nm_gpubench.mm
++++ b/tools/nm-gpubench/nm_gpubench.mm
+@@ -300,6 +300,7 @@ JV statsJson(const Stats &s) {
+ struct Config {
+     int iters = 60;
+     int warmup = 5;
++    int mipFrames = 0;  // mipcheck: timed frames sampling the mipmapped texture (0 = correctness only)
+     std::vector<std::string> only;
+     std::string jsonPath;
+ };
+@@ -1266,6 +1267,199 @@ struct FetchBlendOrder : Scenario {
+     }
+ };
+ 
++// ----------------------------------------------------------------------------
++// H. mipcheck
++// ----------------------------------------------------------------------------
++
++// A Private 256x256 RGBA8 texture with its full chain of 9 levels: every level filled by a blit from a buffer
++// (one command buffer, as an app uploads), then every level read back texel by texel through a compute shader
++// (texture.read(coord, level)) into a buffer. Reports the wrong texels per level and the status / error of both
++// command buffers. With --mip-frames N it also times N frames that sample the texture (one 1024x1024 BGRA8 pass per
++// frame, a full-screen triangle whose fragment shader samples all 9 levels, the level chosen by the x position),
++// so the cost of the texture's layout can be compared between driver settings (for example NM_A840_UBWC_MIP=1 against
++// the default) with the same binary. The timed frames sample whatever the upload left in the texture.
++const char *kMipCheckSource = R"MSL(
++#include <metal_stdlib>
++using namespace metal;
++
++struct MipReadParams { uint level; uint width; uint height; uint offset; };
++kernel void mipcheck_read_cs(texture2d<float, access::read> t [[texture(0)]],
++                             device uint *out [[buffer(0)]],
++                             constant MipReadParams &p [[buffer(1)]],
++                             uint2 gid [[thread_position_in_grid]]) {
++    if (gid.x >= p.width || gid.y >= p.height) return;
++    uint4 v = uint4(rint(saturate(t.read(gid, p.level)) * 255.0));
++    out[p.offset + gid.y * p.width + gid.x] = v.x | (v.y << 8) | (v.z << 16) | (v.w << 24);
++}
++
++struct MipFsTri { float4 pos [[position]]; };
++vertex MipFsTri mipcheck_vs(uint vid [[vertex_id]]) {
++    float2 uv = float2(float((vid << 1) & 2u), float(vid & 2u));
++    MipFsTri o;
++    o.pos = float4(uv * 2.0 - 1.0, 0.5, 1.0);
++    return o;
++}
++struct MipSampleParams { float2 inv_size; float max_level; float pad; };
++fragment float4 mipcheck_fs(MipFsTri in [[stage_in]], texture2d<float> t [[texture(0)]],
++                            constant MipSampleParams &p [[buffer(0)]]) {
++    constexpr sampler s(coord::normalized, filter::linear, mip_filter::linear, address::repeat);
++    float2 uv = in.pos.xy * p.inv_size;
++    return t.sample(s, uv * 4.0, level(uv.x * p.max_level));
++}
++)MSL";
++
++struct MipCheck : Scenario {
++    static constexpr int S = 256, LEVELS = 9, TW = 1024, TH = 1024;
++    struct ReadParams { uint32_t level, width, height, offset; };
++    struct SampleParams { float invSize[2]; float maxLevel; float pad; };
++    id<MTLTexture> tex, target;
++    id<MTLBuffer> upload, readback;
++    id<MTLComputePipelineState> readPso;
++    id<MTLRenderPipelineState> samplePso;
++    MTLRenderPassDescriptor *rp;
++    size_t levelOffset[LEVELS + 1] = {};  // in texels, also the byte offset / 4 of each level in both buffers
++
++    static int dim(int level) { return std::max(S >> level, 1); }
++    // A value per texel that differs between levels, so a level read from another level's pixels is wrong.
++    static uint32_t texel(int level, int x, int y) {
++        uint32_t r = (uint32_t)(x * 7 + level * 31) & 255u, g = (uint32_t)(y * 5 + level * 17) & 255u;
++        uint32_t b = (uint32_t)(level * 37 + (x ^ y)) & 255u, a = (uint32_t)(255 - level * 16) & 255u;
++        return r | (g << 8) | (b << 16) | (a << 24);
++    }
++    const char *name() const override { return "mipcheck"; }
++    const char *desc() const override {
++        return "Private 256x256 RGBA8 texture with 9 levels: each level filled by a blit, each level read back "
++               "through a compute shader; wrong texels per level and command buffer errors (--mip-frames N also "
++               "times N frames sampling all levels into a 1024x1024 BGRA8 target)";
++    }
++    void setup(Ctx &c) override {
++        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
++                                                                                      width:S height:S mipmapped:YES];
++        td.storageMode = MTLStorageModePrivate;
++        td.usage = MTLTextureUsageShaderRead;
++        tex = [c.dev newTextureWithDescriptor:td];
++        if (!tex) fail("newTextureWithDescriptor 256x256 RGBA8 9 levels");
++        if ((int)tex.mipmapLevelCount != LEVELS)
++            fail("texture has " + std::to_string((long)tex.mipmapLevelCount) + " levels, expected 9");
++        for (int l = 0; l < LEVELS; ++l) levelOffset[l + 1] = levelOffset[l] + (size_t)dim(l) * dim(l);
++        upload = makeBuffer(c, levelOffset[LEVELS] * 4);
++        readback = makeBuffer(c, levelOffset[LEVELS] * 4);
++        uint32_t *u = (uint32_t *)upload.contents;
++        for (int l = 0; l < LEVELS; ++l)
++            for (int y = 0; y < dim(l); ++y)
++                for (int x = 0; x < dim(l); ++x) u[levelOffset[l] + (size_t)y * dim(l) + x] = texel(l, x, y);
++        NSError *err = nil;
++        MTLCompileOptions *opt = [MTLCompileOptions new];
++        opt.mathMode = MTLMathModeSafe;
++        id<MTLLibrary> lib = [c.dev newLibraryWithSource:@(kMipCheckSource) options:opt error:&err];
++        if (!lib) fail("mipcheck shader compile", err);
++        id<MTLFunction> cs = [lib newFunctionWithName:@"mipcheck_read_cs"];
++        if (!cs) fail("missing shader function mipcheck_read_cs");
++        readPso = [c.dev newComputePipelineStateWithFunction:cs error:&err];
++        if (!readPso) fail("compute pipeline mipcheck_read_cs", err);
++        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
++        d.label = @"mipcheck_fs";
++        d.vertexFunction = [lib newFunctionWithName:@"mipcheck_vs"];
++        d.fragmentFunction = [lib newFunctionWithName:@"mipcheck_fs"];
++        if (!d.vertexFunction || !d.fragmentFunction) fail("missing shader function mipcheck_vs / mipcheck_fs");
++        d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
++        samplePso = [c.dev newRenderPipelineStateWithDescriptor:d error:&err];
++        if (!samplePso) fail("pipeline mipcheck_fs", err);
++        target = makeTexture(c, MTLPixelFormatBGRA8Unorm, TW, TH, MTLTextureUsageRenderTarget);
++        rp = colorPass(target, MTLLoadActionDontCare, MTLStoreActionStore);
++    }
++    static JV cbJson(id<MTLCommandBuffer> cb, std::string &line) {
++        const long status = (long)cb.status;
++        std::string err = cb.error ? nsstr(cb.error.localizedDescription) : std::string();
++        line = "status " + std::to_string(status) + (err.empty() ? std::string() : " error \"" + err + "\"");
++        return JV::object().set("status", JV::integer(status))
++            .set("completed", JV::boolean(cb.status == MTLCommandBufferStatusCompleted))
++            .set("error", err.empty() ? JV::null() : JV::str(err));
++    }
++    void run(Ctx &c, const Config &cfg, Result &r) override {
++        // Fill: one command buffer, one blit encoder, one copy per level.
++        id<MTLCommandBuffer> fill = [c.q commandBuffer];
++        id<MTLBlitCommandEncoder> bl = [fill blitCommandEncoder];
++        for (int l = 0; l < LEVELS; ++l) {
++            const NSUInteger n = (NSUInteger)dim(l);
++            [bl copyFromBuffer:upload sourceOffset:levelOffset[l] * 4 sourceBytesPerRow:n * 4
++                sourceBytesPerImage:n * n * 4 sourceSize:MTLSizeMake(n, n, 1)
++                         toTexture:tex destinationSlice:0 destinationLevel:(NSUInteger)l
++                 destinationOrigin:MTLOriginMake(0, 0, 0)];
++        }
++        [bl endEncoding];
++        [fill commit];
++        [fill waitUntilCompleted];
++        // Read: a sentinel in every slot first, so a texel the shader never wrote counts as wrong.
++        uint32_t *out = (uint32_t *)readback.contents;
++        for (size_t i = 0; i < levelOffset[LEVELS]; ++i) out[i] = 0xDEADBEEFu;
++        id<MTLCommandBuffer> rd = [c.q commandBuffer];
++        id<MTLComputeCommandEncoder> ce = [rd computeCommandEncoder];
++        [ce setComputePipelineState:readPso];
++        [ce setTexture:tex atIndex:0];
++        [ce setBuffer:readback offset:0 atIndex:0];
++        for (int l = 0; l < LEVELS; ++l) {
++            ReadParams p{(uint32_t)l, (uint32_t)dim(l), (uint32_t)dim(l), (uint32_t)levelOffset[l]};
++            [ce setBytes:&p length:sizeof p atIndex:1];
++            const NSUInteger g = (NSUInteger)(dim(l) + 7) / 8;
++            [ce dispatchThreadgroups:MTLSizeMake(g, g, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
++        }
++        [ce endEncoding];
++        [rd commit];
++        [rd waitUntilCompleted];
++        std::string fillLine, readLine;
++        JV fillJ = cbJson(fill, fillLine), readJ = cbJson(rd, readLine);
++        JV levels = JV::array();
++        long long wrongAll = 0, unwritten = 0;
++        std::string perLevel;
++        for (int l = 0; l < LEVELS; ++l) {
++            long long wrong = 0, sentinel = 0;
++            for (int y = 0; y < dim(l); ++y)
++                for (int x = 0; x < dim(l); ++x) {
++                    const uint32_t got = out[levelOffset[l] + (size_t)y * dim(l) + x];
++                    if (got == 0xDEADBEEFu) ++sentinel;
++                    if (got != texel(l, x, y)) ++wrong;
++                }
++            wrongAll += wrong;
++            unwritten += sentinel;
++            levels.push(JV::object().set("level", JV::integer(l)).set("size", JV::integer(dim(l)))
++                            .set("texels", JV::integer((long long)dim(l) * dim(l)))
++                            .set("wrong_texels", JV::integer(wrong)).set("unwritten_texels", JV::integer(sentinel)));
++            perLevel += (l ? " " : "") + std::to_string(l) + ":" + std::to_string(wrong);
++            fprintf(stderr, "  mipcheck level %d (%dx%d): %lld wrong of %d texels (%lld never written by the read)\n",
++                    l, dim(l), dim(l), wrong, dim(l) * dim(l), sentinel);
++        }
++        fprintf(stderr, "  mipcheck fill command buffer: %s\n  mipcheck read command buffer: %s\n", fillLine.c_str(),
++                readLine.c_str());
++        const bool cbOk = fill.status == MTLCommandBufferStatusCompleted && rd.status == MTLCommandBufferStatusCompleted;
++        r.pass = cbOk && wrongAll == 0;
++        r.correctness.set("width", JV::integer(S)).set("height", JV::integer(S)).set("levels", JV::integer(LEVELS))
++            .set("pixel_format", JV::str("RGBA8Unorm")).set("storage", JV::str("private"))
++            .set("checked_texels", JV::integer((long long)levelOffset[LEVELS]))
++            .set("wrong_texels", JV::integer(wrongAll)).set("unwritten_texels", JV::integer(unwritten))
++            .set("per_level", levels).set("fill_command_buffer", fillJ).set("read_command_buffer", readJ);
++        r.verdict = "wrong texels per level " + perLevel + "; fill " + fillLine + ", read " + readLine;
++        // Optional cost measurement: N frames sampling the texture (the timed loop's rules: one command buffer per
++        // frame, create, encode, commit, wait).
++        if (cfg.mipFrames > 0) {
++            Config tc = cfg;
++            tc.iters = cfg.mipFrames;
++            SampleParams sp{{1.f / TW, 1.f / TH}, (float)(LEVELS - 1), 0.f};
++            r.timed = true;
++            r.samples = runTimed(c, tc, [&](id<MTLCommandBuffer> cb) {
++                id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
++                [e setRenderPipelineState:samplePso];
++                [e setFragmentTexture:tex atIndex:0];
++                [e setFragmentBytes:&sp length:sizeof sp atIndex:0];
++                drawFullScreen(e);
++                [e endEncoding];
++            });
++            r.correctness.set("sample_frames", JV::integer(cfg.mipFrames))
++                .set("sample_target", JV::str("1024x1024 BGRA8Unorm private"));
++        }
++    }
++};
++
+ // ============================================================================
+ // Output
+ // ============================================================================
+@@ -1333,8 +1527,9 @@ void usage(FILE *f) {
+             "  --warmup N   untimed warmup iterations (default 5)\n"
+             "  --only LIST  comma-separated scenario names\n"
+             "  --json PATH  write the JSON document to PATH instead of stdout\n"
++            "  --mip-frames N  mipcheck also times N frames sampling its texture (default 0: correctness only)\n"
+             "scenarios: pass_fusion_plain_1k fetch_blend_heavy blur_chain_offscreen pass_fusion_matrix\n"
+-            "           optc_boundary_sentinel optc_rt_sentinel fetch_blend_order\n"
++            "           optc_boundary_sentinel optc_rt_sentinel fetch_blend_order mipcheck\n"
+             "Human summary goes to stderr. Exit status: 0 all pass, 1 a check failed/errored, 2 usage, 3 no device.\n");
+ }
+ 
+@@ -1360,6 +1555,7 @@ int main(int argc, char **argv) {
+             };
+             if (a == "--iters") { if (!parseInt(next(), cfg.iters) || cfg.iters < 1) { usage(stderr); return 2; } }
+             else if (a == "--warmup") { if (!parseInt(next(), cfg.warmup)) { usage(stderr); return 2; } }
++            else if (a == "--mip-frames") { if (!parseInt(next(), cfg.mipFrames)) { usage(stderr); return 2; } }
+             else if (a == "--only") {
+                 std::string list = next();
+                 size_t pos = 0;
+@@ -1382,6 +1578,7 @@ int main(int argc, char **argv) {
+         all.emplace_back(new OptcSentinel(false));
+         all.emplace_back(new OptcSentinel(true));
+         all.emplace_back(new FetchBlendOrder);
++        all.emplace_back(new MipCheck);
+         for (const std::string &n : cfg.only) {
+             bool known = std::any_of(all.begin(), all.end(), [&](const auto &s) { return n == s->name(); });
+             if (!known) { fprintf(stderr, "unknown scenario %s\n", n.c_str()); usage(stderr); return 2; }
+@@ -1447,6 +1644,7 @@ int main(int argc, char **argv) {
+            .set("os", JV::str(os))
+            .set("env", JV::object().set("NM_GPU_TIMESTAMPS", ts ? JV::str(ts) : JV::null()))
+            .set("config", JV::object().set("iters", JV::integer(cfg.iters)).set("warmup", JV::integer(cfg.warmup))
++                              .set("mip_frames", JV::integer(cfg.mipFrames))
+                               .set("only", only).set("percentiles", JV::str("nearest-rank over all samples")))
+            .set("all_pass", JV::boolean(allPass));
+         JV list = JV::array();
+-- 
+2.43.0
+
