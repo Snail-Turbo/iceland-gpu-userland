@@ -393,11 +393,12 @@ LICENSE-BASIS.md.
     IOSurfaceIsInUse rule is not taken; built in (off: nm-capskip=0). No text is copied.
     Copyright (c) 2026, UniXNU contributors.
 
-41. Patch 0179 takes the method of mccding/Snapdragon8Elite-Hackintosh commit 17ff3d2c2b,
+41. Patches 0179 and 0183 take the method of mccding/Snapdragon8Elite-Hackintosh commit 17ff3d2c2b,
     metal-v2/stage4-tools/patch-surface-use-count.py (MIT, the terms of item 1), its per-command-buffer part only:
     an IOSurface that a command buffer uses holds an IOSurface use count from commit until the buffer has finished.
     Adapted to this driver: WindowServer only, reads only, collected by the access recorder, given back exactly once
-    on every way out (completion, failure, unretired fence, dealloc). Written fresh for
+    on every way out (completion, failure, unretired fence, dealloc), and since patch 0183 after 40 ms at the
+    latest. Written fresh for
     objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm and nm_surface_use_count.h; built in (off: nm-usecount=0).
     No text is copied.
     Copyright (c) 2026 mccding and the Snapdragon8Elite-Hackintosh contributors.

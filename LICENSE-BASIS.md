@@ -295,7 +295,7 @@ carry SPDX `MIT`. No GPL code is used.
 |---|---|---|
 | 0178 | `.mm`, `objc/NativeAdrenoMetalV2/{nm_ws_capture_skip.h,tests/nm_ws_capture_skip_test.cpp}` (SPDX MIT) | the method of UniXNU/NativeMetal pull request 95, commit f99ddcd97e, first rule only (BSD-2-Clause-Patent): a capture-shaped WindowServer write on the main thread inside a frame update younger than 150 ms does not wait for the GPU, but its command buffer still waits for its submission and takes no offload path; the begin / finish hook is installed in every WindowServer process, under one lock with the ca-free-wakeup hook; written fresh, the IOSurfaceIsInUse rule not taken, built in (off: `nm-capskip=0`) |
 
-## Patch 0179 (22 Dec 2026, from mccding/Snapdragon8Elite-Hackintosh 17ff3d2c2b)
+## Patches 0179 and 0183 (22 Dec 2026, from mccding/Snapdragon8Elite-Hackintosh 17ff3d2c2b)
 
 Method only, from material under MIT (`NOTICE` item 41); the code is written fresh in files that carry SPDX `MIT`.
 No GPL code is used.
@@ -303,6 +303,7 @@ No GPL code is used.
 | Patch | Files | Basis |
 |---|---|---|
 | 0179 | `.mm`, `objc/NativeAdrenoMetalV2/{nm_surface_use_count.h,tests/nm_surface_use_count_test.cpp}` (SPDX MIT) | the method of mccding/Snapdragon8Elite-Hackintosh commit 17ff3d2c2b, `metal-v2/stage4-tools/patch-surface-use-count.py` (MIT), per-command-buffer part only: in WindowServer every IOSurface a command buffer reads holds one use count from -commit (or the submission) until the buffer has finished, failed or gone away, given back exactly once; written fresh, the lifetime hold and the submit wait of that file not taken, built in (off: `nm-usecount=0`) |
+| 0183 | `.mm`, `objc/NativeAdrenoMetalV2/{nm_surface_use_count.h,tests/nm_surface_use_count_test.cpp}` (SPDX MIT) | this project's own follow-up to 0179 on the same method: every hold ends after 40 ms at the latest (`lowered_late`), counter `sole_holder` (others had the surface in use before the raise, nobody after the lower), surfaces made with `kIOSurfaceProhibitUseCount` never touched (`prohibited`), the raise also at -commitAndWaitUntilSubmitted, the source of the two CPU copies at the submission collected; host test with the hold limit, `sole_holder` and prohibited surfaces |
 
 ## Patches 0180-0182 (22 Dec 2026, this project's own measurement tool)
 
