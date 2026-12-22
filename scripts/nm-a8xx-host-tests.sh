@@ -28,6 +28,8 @@
 #                         random collect / commit / submit / complete / fail / device lost / drop / dealloc rounds
 #                         on a clock with the 40 ms hold limit; every count back at 0, never below 0, never
 #                         lowered twice, no hold past 40 ms; sole_holder; prohibited surfaces never touched
+#   scanout_verdict_test  patch 0184: the nm-gpubench scanoutubwc verdict (yes / no / not measured), the same rule
+#                         for a single run and for --scanout-compare
 #   air_tag_a / _b        patch 0032: the build tag in the AIR disk cache's key and file header (two tags, real
 #                         air_cache.cpp: different keys, MISMATCH across tags, HIT within one; no tag = no compile)
 # Nothing runs on a GPU. Inputs: ./nm (NativeMetal with the patch series), $RUST, $SDK_PATH. Logs: artifacts/nm.
@@ -110,6 +112,10 @@ NM_A840_UBWC_MIP=0 "$W/a8xx_perf_rules_test" b2t 2>&1 | tee -a "$log"
 "${cxx[@]}" "$N/objc/NativeAdrenoMetalV2/tests/nm_surface_use_count_test.cpp" -o "$W/nm_surface_use_count_test" 2>&1 \
     | tee -a "$log"
 "$W/nm_surface_use_count_test" 2>&1 | tee -a "$log"
+# Patch 0184: the nm-gpubench scanoutubwc verdict: yes only with both desktop ratios (fixed-function and framebuffer
+# fetch) <= 0.5 in system memory, pass counter 1 / 0, same pictures and stable blocks; every other case not measured.
+"${cxx[@]}" "$N/tools/nm-gpubench/tests/scanout_verdict_test.cpp" -o "$W/scanout_verdict_test" 2>&1 | tee -a "$log"
+"$W/scanout_verdict_test" 2>&1 | tee -a "$log"
 
 # Patch 0032: the build tag in the AIR compiler revision (the disk shader cache's key and file header). air-to-nir's
 # real air_cache.cpp, built twice with two tags: the keys differ, a file written under tag A is refused (MISMATCH)

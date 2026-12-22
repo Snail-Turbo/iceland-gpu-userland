@@ -305,7 +305,7 @@ No GPL code is used.
 | 0179 | `.mm`, `objc/NativeAdrenoMetalV2/{nm_surface_use_count.h,tests/nm_surface_use_count_test.cpp}` (SPDX MIT) | the method of mccding/Snapdragon8Elite-Hackintosh commit 17ff3d2c2b, `metal-v2/stage4-tools/patch-surface-use-count.py` (MIT), per-command-buffer part only: in WindowServer every IOSurface a command buffer reads holds one use count from -commit (or the submission) until the buffer has finished, failed or gone away, given back exactly once; written fresh, the lifetime hold and the submit wait of that file not taken, built in (off: `nm-usecount=0`) |
 | 0183 | `.mm`, `objc/NativeAdrenoMetalV2/{nm_surface_use_count.h,tests/nm_surface_use_count_test.cpp}` (SPDX MIT) | this project's own follow-up to 0179 on the same method: every hold ends after 40 ms at the latest (`lowered_late`), counter `sole_holder` (others had the surface in use before the raise, nobody after the lower), surfaces made with `kIOSurfaceProhibitUseCount` never touched (`prohibited`), the raise also at -commitAndWaitUntilSubmitted, the source of the two CPU copies at the submission collected; host test with the hold limit, `sole_holder` and prohibited surfaces |
 
-## Patches 0180-0182 (22 Dec 2026, this project's own measurement tool)
+## Patches 0180-0182 and 0184 (22 Dec 2026, this project's own measurement tool)
 
 No third-party code: the scene is this project's own, in a file that carries SPDX `MIT`. The measurement method (the
 same blended full-screen draw into a compressed and a plain target) is that of mateusseiboth/darwin-lisa 067608d0
@@ -316,6 +316,7 @@ same blended full-screen draw into a compressed and a plain target) is that of m
 | 0180 | `tools/nm-gpubench/{nm_gpubench.mm,README.md}` (SPDX MIT) | own code: nm-gpubench scene `scanoutubwc`, a 3392x2400 blended frame timed into a Private (UBWC) and a linear buffer-backed BGRA8 target, verdict `SCANOUT-UBWC worth=yes` at a ratio of at most 0.5; measurement only |
 | 0181 | `tools/nm-gpubench/{nm_gpubench.mm,README.md,build.sh}` (SPDX MIT) | own code: scanoutubwc contents flat / desktop / noise, a linear IOSurface target (the buffer-backed one kept), framebuffer-fetch blending, pass path and UBWC passes from the plug-in's emitter counters, `--scanout-compare` against a `NATIVE_METAL_DISABLE_UBWC=1` run; measurement only |
 | 0182 | `tools/nm-gpubench/{nm_gpubench.mm,README.md}` (SPDX MIT) | own code: scanoutubwc times an empty frame per target (the same pass, clear only, no draws) and subtracts it from each content's median before the ratios, labelled "submit to completion, minus empty frame"; measurement only |
+| 0184 | `tools/nm-gpubench/{nm_gpubench.mm,README.md,scanout_verdict.h,tests/scanout_verdict_test.cpp}` (SPDX MIT) | own code: one scanoutubwc verdict rule (yes / no / not measured) for the single run and `--scanout-compare`: a verdict only when every frame used ran in system memory (run with `NATIVE_METAL_FORCE_SYSMEM=1`, value recorded), the UBWC pass counter says 1 for the compressed and 0 for the IOSurface target, the pictures agree and the two blocks of each target agree within 10 %; yes only when the fixed-function and the framebuffer-fetch ratio are both at most 0.5; the same text in every layer; the scene runs only when `--only` names it; host test `scanout_verdict_test`; measurement only |
 
 ## UniXNU/NativeMetal at f884d7ea60
 

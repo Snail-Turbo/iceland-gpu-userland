@@ -1,0 +1,844 @@
+From 259f53f0a28f41a6784d44040748eb7b6c51a9fb Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 12:03:33 +0200
+Subject: [PATCH 184/184] nm-gpubench scanoutubwc: one verdict rule in system
+ memory with both blend kinds, block medians, same text per layer
+
+The verdict now answers the question for the desktop's own path:
+
+- System memory. WindowServer draws in system memory, while the bench process gets tile memory for these passes. The
+  scene is run and documented with NATIVE_METAL_FORCE_SYSMEM=1 and stores that value (and NATIVE_METAL_DISABLE_UBWC)
+  in the JSON. The empty frame's path is probed as well. A verdict is given only when the content frames and the empty
+  frames of the compressed and the IOSurface target all report system memory.
+- Two ratios. Nearly all WindowServer passes read their target (framebuffer fetch or a loaded target), so the answer
+  is yes only when the desktop ratio compressed/iosurface is at most 0.5 for fixed-function AND for framebuffer-fetch
+  blending. Both ratios are printed.
+- One verdict function (scanout_verdict.h) returns yes, no or not measured, and is used by the single run and by
+  --scanout-compare. Not measured, with every reason, unless: the off switch is unset in the plain run (and 1 in the
+  second run); all frames used ran in system memory; the UBWC pass counter is known and says 1 for the compressed and
+  0 for the IOSurface target (0 and 0 in the second run); the pictures agree; the blocks agree; the ratios are finite;
+  and the second run's own ratios lie within 0.9 to 1.1. The 5 % timing rule is gone, since the pass counter is direct
+  proof.
+- Blocks. Each target is timed in two blocks; its time is the mean of the two block medians, and two blocks of one
+  target that differ by more than 10 % give not measured. The block medians are printed and stored.
+- NM_GPU_TIMESTAMPS is removed from the README commands. The driver does not read it.
+- Desktop content: the text third draws the same text in every layer, with 48 px margins, every fourth line empty, word
+  gaps and ragged line ends, as a window draws its text once on an opaque background.
+- The verdict line says that the ratio covers writing the target only, not a whole frame.
+- The scene is heavy, so it runs only when --only names it.
+
+Host test tools/nm-gpubench/tests/scanout_verdict_test.cpp covers the verdict rule. Cases that must give not measured:
+unknown path, tile memory, an empty frame on another path, wrong pictures, 0 against 0 compressed passes, an unknown
+pass counter, unstable blocks, a missing ratio, the off switch in the plain run, a second run without the off switch,
+a second run's own ratio of 0.55, and a second run still compressed. Measured answers: yes, no for either ratio, and a
+measured no at a 2.5 % gain.
+---
+ tools/nm-gpubench/README.md                   |  14 +-
+ tools/nm-gpubench/nm_gpubench.mm              | 338 +++++++++++-------
+ tools/nm-gpubench/scanout_verdict.h           | 110 ++++++
+ .../tests/scanout_verdict_test.cpp            | 129 +++++++
+ 4 files changed, 463 insertions(+), 128 deletions(-)
+ create mode 100755 tools/nm-gpubench/scanout_verdict.h
+ create mode 100755 tools/nm-gpubench/tests/scanout_verdict_test.cpp
+
+diff --git a/tools/nm-gpubench/README.md b/tools/nm-gpubench/README.md
+index 9d30389..824a784 100644
+--- a/tools/nm-gpubench/README.md
++++ b/tools/nm-gpubench/README.md
+@@ -11,10 +11,10 @@ tools/nm-gpubench/build.sh                  # arm64e (tablet), ad-hoc signed, 4
+ ARCH=arm64 tools/nm-gpubench/build.sh       # plain arm64
+ tools/nm-gpubench/out/nm-gpubench [--iters N] [--warmup N] [--only a,b] [--json out.json] [--mip-frames N]
+ tools/nm-gpubench/out/nm-gpubench --only mipcheck --mip-frames 300 --warmup 10   # mipmapped texture check + sampling frames (default gate only)
+-NM_GPU_TIMESTAMPS=1 tools/nm-gpubench/out/nm-gpubench --json nm.json   # NativeMetal real GPU timestamps
+-NM_GPU_TIMESTAMPS=1 tools/nm-gpubench/out/nm-gpubench --only scanoutubwc --iters 60 --json plain.json
+-NM_GPU_TIMESTAMPS=1 NATIVE_METAL_DISABLE_UBWC=1 tools/nm-gpubench/out/nm-gpubench --only scanoutubwc --iters 60 --json noubwc.json
+-tools/nm-gpubench/out/nm-gpubench --scanout-compare plain.json noubwc.json   # final scanoutubwc verdict
++tools/nm-gpubench/out/nm-gpubench --json nm.json   # every scenario except scanoutubwc
++NATIVE_METAL_FORCE_SYSMEM=1 tools/nm-gpubench/out/nm-gpubench --only scanoutubwc --iters 120 --warmup 20 --json plain.json
++NATIVE_METAL_FORCE_SYSMEM=1 NATIVE_METAL_DISABLE_UBWC=1 tools/nm-gpubench/out/nm-gpubench --only scanoutubwc --iters 120 --warmup 20 --json noubwc.json
++tools/nm-gpubench/out/nm-gpubench --scanout-compare plain.json noubwc.json   # scanoutubwc verdict from both runs
+ ```
+ 
+ Defaults: `--iters 60`, `--warmup 5`. Run it where the process can open a Metal device: inside some sandboxes `MTLCreateSystemDefaultDevice` returns nil. Exit status: 0 all checks pass, 1 a check failed or errored, 2 usage error, 3 no Metal device.
+@@ -30,10 +30,10 @@ Defaults: `--iters 60`, `--warmup 5`. Run it where the process can open a Metal
+ | `optc_boundary_sentinel` | no | 61×57 linear BGRA8 target in a buffer with padded rows (≥40 B per row), 256 B (aligned) before and 256 B after, all filled with canary bytes; a full pass, then scissored odd strips at the right and bottom edges, a 2×2 corner, a viewport touching the right and bottom edges, and an 11×11 blit into the bottom-right corner | canary bytes untouched (`corrupted/total`); image pixels against the CPU value, tolerance 2 |
+ | `optc_rt_sentinel` | no | same layout; clear-only pass, full blend, framebuffer-fetch passes, and opaque writes to the top row and the last column | same |
+ | `mipcheck` | with `--mip-frames N` | Private 256×256 RGBA8 texture with its 9 levels; one command buffer fills every level by a blit from a buffer, a second reads every level texel by texel through a compute shader (`texture.read(coord, level)`); with `--mip-frames N`, N timed frames of one 1024×1024 BGRA8 pass whose full-screen triangle samples all 9 levels (trilinear, level chosen by the x position) | every texel of every level against the value written (exact; a texel the read never wrote counts as wrong); wrong texels per level, and the status and error of both command buffers. The timed frames are valid only with the default (`NM_A840_UBWC_MIP` unset or 0): with the gate open the upload fails and the frames sample a texture that was never filled |
+-| `scanoutubwc` | yes | 3392×2400 BGRA8 (the built-in panel); one Clear+Store pass of 4 full-screen draws per frame. Contents generated in the shader from the pixel position: `flat` (one colour per layer, best case), `desktop` (about a third each of large flat panels, a smooth wallpaper gradient and 1-2 px text-like strokes), `noise` (a different value per pixel, worst case). Blending: fixed-function 50% (`ff`) and framebuffer fetch (`fetch`, `[[color(0)]]`, same picture). Targets: `compressed` (Private, UBWC by the driver), `iosurface` (linear IOSurface 'BGRA' as WindowServer allocates, `newTextureWithDescriptor:iosurface:plane:0`), `buffer` (linear, buffer-backed). Per content and blend the targets run compressed, iosurface, buffer, buffer, iosurface, compressed with `--iters`/2 each. Before the contents, each target times an empty frame (the same pass, clear only, no draws); its median is subtracted from each content's median before the ratios, and these numbers are labelled "submit to completion, minus empty frame" (gpu_ms is submit to completion, not true GPU time). stderr: the empty frame per target, then per target the median minus the empty frame, the median and p95 submit to completion, the pass path (tile memory or system memory, and UBWC passes, from the NativeMetal emitter counters when the plug-in exports them, else `path unknown`), ratios compressed/iosurface and compressed/buffer (both minus the empty frame), and `SCANOUT-UBWC provisional worth=yes` when the desktop fixed-function ratio compressed/iosurface is at most 0.5 and the two targets took the same path. The timing table shows the compressed target, desktop content | flat: all targets against the CPU value, tolerance 2; desktop and noise: the three targets against each other, exact |
++| `scanoutubwc` | yes (only with `--only scanoutubwc`) | 3392×2400 BGRA8 (the built-in panel); one Clear+Store pass of 4 full-screen draws per frame. Contents generated in the shader from the pixel position: `flat` (one colour per layer, best case), `desktop` (about a third each of large flat panels, a smooth wallpaper gradient and text: 1-2 px strokes in 8×16 cells, the same text in every layer, with margins, empty lines, word gaps and ragged line ends), `noise` (a different value per pixel, worst case). Blending: fixed-function 50% (`ff`) and framebuffer fetch (`fetch`, `[[color(0)]]`, same picture). Targets: `compressed` (Private, UBWC by the driver), `iosurface` (linear IOSurface 'BGRA' as WindowServer allocates, `newTextureWithDescriptor:iosurface:plane:0`), `buffer` (linear, buffer-backed). Each target is timed in two blocks per content and blend (order compressed, iosurface, buffer, buffer, iosurface, compressed, `--iters`/2 each); its time is the mean of the two block medians. Before the contents, each target's empty frame (the same pass, clear only, no draws) is timed the same way; its time is subtracted before the ratios, labelled "submit to completion, minus empty frame" (gpu_ms is submit to completion, not true GPU time). stderr: per target the time minus the empty frame, both block medians, p95, the pass path of the content and of the empty frame (tile memory or system memory, and UBWC passes, from the NativeMetal emitter counters when the plug-in exports them, else `path unknown`), the ratios compressed/iosurface and compressed/buffer, then `SCANOUT-UBWC worth=yes|no|not measured` with both desktop ratios (see below). The timing table shows the compressed target, desktop content | flat: all targets against the CPU value, tolerance 2; desktop and noise: the three targets against each other, exact |
+ | `fetch_blend_order` | no | 512×512 BGRA8; one pass, ONE draw of 256 large overlapping right triangles, programmable blend `out = fb·0.5 + c_tri·0.5` with a flat per-triangle colour | all pixels against the triangles applied in submission order, tolerance 2; 5 repetitions, worst one reported |
+ 
+-`--scanout-compare PLAIN.json NOUBWC.json` prints `SCANOUT-UBWC not measured` when the compressed target's desktop time (fixed-function) changes by 5 % or less between the plain run and the `NATIVE_METAL_DISABLE_UBWC=1` run (then the plain run was not compressed), otherwise `SCANOUT-UBWC worth=yes|no` from the plain run's desktop ratio (at most 0.5 = yes).
++Verdict (`scanout_verdict.h`, the same rule for the single run and for `--scanout-compare PLAIN.json NOUBWC.json`): WindowServer draws in system memory and its passes read their target, so run both runs with `NATIVE_METAL_FORCE_SYSMEM=1` (its value is stored in the JSON). `worth=yes` only when the desktop ratio compressed/iosurface is at most 0.5 for fixed-function AND for framebuffer-fetch blending; `no` otherwise; `not measured`, with every reason, unless: `NATIVE_METAL_DISABLE_UBWC` is unset in the plain run (and 1 in the second run); the desktop content frames and the empty frames of the compressed and the IOSurface target all report system memory; the UBWC pass counter is known and says 1 for the compressed and 0 for the IOSurface target (0 and 0 in the second run); the pictures agree; the two blocks of each target agree within 10 %; both ratios are finite, and the second run's own ratios lie within 0.9 to 1.1. The ratio covers writing the target only, not a whole WindowServer frame. For true GPU time per pass, a separate run with `NATIVE_METAL_PROFILE_PASSES=1` prints the driver's `[NM-PROF` lines; in that run the scene's own times and ratios are void.
+ 
+ Notes on the references:
+ 
+@@ -44,7 +44,7 @@ Notes on the references:
+ 
+ ## Output
+ 
+-stderr carries a header (device, OS, the `NM_GPU_TIMESTAMPS` value echoed as is), a timing table (gpu and wall p50/p95/p99, encode p50, how many samples have `gpu_ms > 0`), and a PASS/FAIL line per scenario.
++stderr carries a header (device, OS, the `NM_GPU_TIMESTAMPS` value echoed as is; the NativeMetal driver does not read that variable), a timing table (gpu and wall p50/p95/p99, encode p50, how many samples have `gpu_ms > 0`), and a PASS/FAIL line per scenario.
+ 
+ stdout, or the `--json` path, carries one JSON document:
+ 
+diff --git a/tools/nm-gpubench/nm_gpubench.mm b/tools/nm-gpubench/nm_gpubench.mm
+index 6be1f1a..080240d 100644
+--- a/tools/nm-gpubench/nm_gpubench.mm
++++ b/tools/nm-gpubench/nm_gpubench.mm
+@@ -34,6 +34,8 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "scanout_verdict.h"
++
+ namespace {
+ 
+ // ============================================================================
+@@ -507,6 +509,7 @@ struct Result {
+ struct Scenario {
+     virtual ~Scenario() = default;
+     virtual const char *name() const = 0;
++    virtual bool onlyWhenNamed() const { return false; }   // true: runs only when --only names it
+     virtual const char *desc() const = 0;
+     virtual void setup(Ctx &c) = 0;  // create every GPU object used by run()
+     virtual void run(Ctx &c, const Config &cfg, Result &r) = 0;
+@@ -1475,20 +1478,30 @@ struct MipCheck : Scenario {
+ //   buffer      a linear texture on a shared MTLBuffer (same rows; third column).
+ // Three contents with the same draws, generated in the shader from the pixel position:
+ //   flat     one colour per layer (best case for compression);
+-//   desktop  about a third each of large flat panels, a smooth photo-like gradient (wallpaper) and fine text-like
+-//            detail (1-2 px dark strokes in 8x16 cells on a light background);
++//   desktop  about a third each of large flat panels, a smooth photo-like gradient (wallpaper) and text (1-2 px dark
++//            strokes in 8x16 cells on a light background, the same text in every layer, with margins, empty lines,
++//            word gaps and ragged line ends, as a window draws its text once);
+ //   noise    a different value for every pixel (worst case).
+ // Two blend kinds: fixed-function (dst = 0.5 dst + 0.5 src) and programmable blending with framebuffer fetch
+ // ([[color(0)]], the mechanism fetch_blend_heavy uses; the shader returns 0.5 fb + 0.5 content, so both kinds draw the
+-// same picture). GPU time per frame from GPUStartTime / GPUEndTime. Per content and blend kind the targets are timed in
+-// the order compressed, iosurface, buffer, buffer, iosurface, compressed with --iters/2 each, so drift falls on all.
++// same picture). Time per frame: GPUStartTime to GPUEndTime as the driver reports it, i.e. submit to completion, not
++// true GPU time. Per content and blend kind the targets are timed in two blocks, in the order compressed, iosurface,
++// buffer, buffer, iosurface, compressed with --iters/2 each; a target's time is the mean of its two block medians, and
++// two blocks of one target that differ by more than 10 % make the result "not measured". Each target's empty frame
++// (the same pass, clear only, no draws) is timed the same way first and subtracted before the ratios.
+ // Pass path: when the NativeMetal plug-in's emitter counters can be looked up in the process
+-// (nm_pm4_a8xx_get_pass_emit_stats, nm_pm4_a8xx_get_a840_ubwc_passes), one untimed frame per target tells whether its
+-// pass ran in tile memory (GMEM) or system memory and whether the pass was begun with a UBWC target; otherwise
+-// "path unknown". A ratio counts only when the compressed and the IOSurface target took the same path (or the path is
+-// unknown, then it is marked so). Single-run verdict, provisional:
+-//   SCANOUT-UBWC provisional worth=yes|no   from the desktop content, fixed-function blend, compressed / iosurface
+-// The final verdict needs a second run with NATIVE_METAL_DISABLE_UBWC=1 and --scanout-compare (below).
++// (nm_pm4_a8xx_get_pass_emit_stats, nm_pm4_a8xx_get_a840_ubwc_passes), one untimed frame per target and per content
++// frame and empty frame tells whether its pass ran in tile memory (GMEM) or system memory and whether it was begun with
++// a UBWC target; otherwise "path unknown".
++// WindowServer draws in system memory, so run the scene with NATIVE_METAL_FORCE_SYSMEM=1 (the driver honours it in
++// every process); the value is recorded. The verdict (scanout_verdict.h, the same rule for this single run and for
++// --scanout-compare with a NATIVE_METAL_DISABLE_UBWC=1 run):
++//   SCANOUT-UBWC worth=yes|no|not measured   from the desktop content, compressed / iosurface, fixed-function AND
++//                                            framebuffer fetch (WindowServer's passes read their target)
++// yes only when both ratios are at most 0.5; "not measured" unless every content and empty frame the ratios use ran in
++// system memory, the pass counter says 1 UBWC pass for the compressed and 0 for the IOSurface target, the pictures
++// agree and the blocks agree. The ratio covers writing the target only, not a whole WindowServer frame. The scene is
++// heavy (about 1,500 submissions at panel size), so it runs only when --only names it.
+ // Correctness: flat against the CPU value (tolerance 2) on all targets; desktop and noise: the three targets against
+ // each other (exact).
+ 
+@@ -1531,14 +1544,22 @@ static float4 scan_content(float2 pos, constant ScanParams &p) {
+         return float4(0.5 + 0.5 * sin(uv.x * 3.1 + ph), 0.5 + 0.5 * sin(uv.y * 2.3 + uv.x + ph),
+                       0.5 + 0.5 * cos((uv.x + uv.y) * 1.7 + ph), 0.5);
+     }
+-    // text-like: 8x16 cells, 1 px vertical / diagonal strokes and 2 px horizontal strokes, 3 px line gap
+-    uint cx = x & 7u, cy = y & 15u;
+-    uint g = scan_hash((x >> 3) * 0x27d4eb2du ^ (y >> 4) * 0x165667b1u ^ p.layer);
++    // text: the same text in every layer (a window draws its text once on an opaque background); 8x16 cells, 1 px
++    // vertical / diagonal strokes and 2 px horizontal strokes, 3 px line gap; 48 px margins, every fourth line empty,
++    // word gaps, ragged line ends
++    uint tx = x - 2u * third, tw = p.width - 2u * third;
++    uint row = y >> 4, col = tx >> 3;
++    uint cols = (tw - 96u) >> 3;
++    uint lineLen = cols / 2u + scan_hash(row * 0x9e3779b1u + 0x5bd1e995u) % (cols / 2u);
++    uint g = scan_hash(col * 0x27d4eb2du ^ row * 0x165667b1u);
++    bool inText = tx >= 48u && tx + 48u < tw && y >= 48u && y + 48u < p.height && (row & 3u) != 3u &&
++                  col - 6u < lineLen && ((g >> 9) % 6u) != 0u;
++    uint cx = tx & 7u, cy = y & 15u;
+     uint hy = 6u + ((g >> 4) & 3u);
+     bool ink = (((g & 1u) != 0u) && cx == 1u + ((g >> 1) & 3u)) ||
+                (((g & 8u) != 0u) && (cy == hy || cy == hy + 1u) && cx < 6u) ||
+                (((g & 64u) != 0u) && cx == cy / 2u);
+-    if (cy >= 13u) ink = false;
++    if (cy >= 13u || !inText) ink = false;
+     return ink ? float4(0.08, 0.08, 0.10, 0.5) : float4(0.96, 0.96, 0.94, 0.5);
+ }
+ fragment float4 scan_ff_fs(FsTri in [[stage_in]], constant ScanParams &p [[buffer(0)]]) {
+@@ -1601,15 +1622,16 @@ struct ScanoutUbwc : Scenario {
+         if (surf) CFRelease(surf);
+     }
+     const char *name() const override { return "scanoutubwc"; }
++    bool onlyWhenNamed() const override { return true; }
+     const char *desc() const override {
+         return "3392x2400 BGRA8, one Clear+Store pass of 4 full-screen draws per frame; contents flat / desktop / "
+                "noise, fixed-function and framebuffer-fetch blending; timed into a Private (UBWC) target, a linear "
+-               "IOSurface ('BGRA', WindowServer's screen-buffer kind) and a linear buffer-backed texture; pass path "
+-               "from the plug-in's emitter counters; an empty frame per target (the same pass, clear only, no "
+-               "draws) is timed and subtracted from each content's median before the ratios (submit to completion, "
+-               "minus empty frame; gpu_ms is not true GPU time); SCANOUT-UBWC provisional worth from desktop, "
+-               "fixed-function, compressed/iosurface <= 0.5 (final verdict: --scanout-compare with a "
+-               "NATIVE_METAL_DISABLE_UBWC=1 run)";
++               "IOSurface ('BGRA', WindowServer's screen-buffer kind) and a linear buffer-backed texture, two blocks "
++               "per target; pass path of every content and empty frame from the plug-in's emitter counters; an empty "
++               "frame per target (the same pass, clear only, no draws) is subtracted before the ratios (submit to "
++               "completion, minus empty frame); SCANOUT-UBWC worth=yes only when the desktop ratios compressed/"
++               "iosurface of fixed-function AND framebuffer fetch are both <= 0.5 in system memory "
++               "(NATIVE_METAL_FORCE_SYSMEM=1), otherwise no or not measured; runs only with --only scanoutubwc";
+     }
+     id<MTLRenderPipelineState> pipeline(Ctx &c, const char *fs, bool fixedBlend) {
+         MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+@@ -1698,14 +1720,14 @@ struct ScanoutUbwc : Scenario {
+         return g;
+     }
+     // One untimed frame: which memory the pass ran in, and whether it was begun with a UBWC target.
+-    std::string probePath(Ctx &c, int t, int content, int blend, long long &ubwcPasses) {
++    std::string probePath(Ctx &c, const EncodeFn &enc, long long &ubwcPasses) {
+         ubwcPasses = -1;
+         NmPassEmitStats a{}, b{};
+         uint64_t ua = 0, ub = 0;
+         if (probe.getPass) probe.getPass(&a);
+         if (probe.getUbwc) ua = probe.getUbwc();
+         id<MTLCommandBuffer> cb = [c.q commandBuffer];
+-        encode(cb, t, content, blend);
++        enc(cb);
+         submitWait(cb, "scanoutubwc path probe");
+         if (probe.getUbwc) { ub = probe.getUbwc(); ubwcPasses = (long long)(ub - ua); }
+         if (!probe.getPass) return "path unknown";
+@@ -1722,15 +1744,44 @@ struct ScanoutUbwc : Scenario {
+         if (t == 1) return (const uint8_t *)IOSurfaceGetBaseAddress(surf) + (size_t)y * iosBpr;
+         return (const uint8_t *)linBuf.contents + (size_t)y * linBpr;
+     }
++    // Two blocks per target in the order compressed, iosurface, buffer, buffer, iosurface, compressed.
++    struct Timed {
++        std::vector<Sample> s[NT];
++        double block[NT][2];
++        double time[NT];     // mean of the two block medians
++        bool stable[NT];     // the two blocks agree within 10 %
++    };
++    Timed timeBlocks(Ctx &c, const Config &half, const std::function<void(id<MTLCommandBuffer>, int)> &enc) {
++        Timed tm;
++        static constexpr int kOrder[2 * NT] = {0, 1, 2, 2, 1, 0};
++        int k[NT] = {0, 0, 0};
++        for (int t : kOrder) {
++            std::vector<Sample> part = runTimed(c, half, [&](id<MTLCommandBuffer> cb) { enc(cb, t); });
++            tm.block[t][k[t]++] = computeStats(gpuMs(part)).p50;
++            tm.s[t].insert(tm.s[t].end(), part.begin(), part.end());
++        }
++        for (int t = 0; t < NT; ++t) {
++            tm.time[t] = scanBlockTime(tm.block[t][0], tm.block[t][1]);
++            tm.stable[t] = scanBlocksAgree(tm.block[t][0], tm.block[t][1]);
++        }
++        return tm;
++    }
++    static JV blocksJson(const Timed &tm, int t) {
++        return JV::array().push(JV::num(tm.block[t][0])).push(JV::num(tm.block[t][1]));
++    }
+     void run(Ctx &c, const Config &cfg, Result &r) override {
+         r.timed = true;
+         Config half = cfg;
+         half.iters = std::max(1, (cfg.iters + 1) / 2);
+         const char *envUbwc = getenv("NATIVE_METAL_DISABLE_UBWC");
+-        fprintf(stderr, "scanoutubwc: NATIVE_METAL_DISABLE_UBWC=%s, emitter counters %s, iosurface bpr %zu, "
+-                        "buffer bpr %zu\n",
+-                envUbwc ? envUbwc : "<unset>", probe.getPass ? "found" : "not found (path unknown)", iosBpr,
+-                linBpr);
++        const char *envSys = getenv("NATIVE_METAL_FORCE_SYSMEM");
++        fprintf(stderr, "scanoutubwc: NATIVE_METAL_DISABLE_UBWC=%s, NATIVE_METAL_FORCE_SYSMEM=%s, emitter counters %s, "
++                        "iosurface bpr %zu, buffer bpr %zu\n",
++                envUbwc ? envUbwc : "<unset>", envSys ? envSys : "<unset>",
++                probe.getPass ? "found" : "not found (path unknown)", iosBpr, linBpr);
++        if (!envSys || strcmp(envSys, "1") != 0)
++            fprintf(stderr, "scanoutubwc: NATIVE_METAL_FORCE_SYSMEM is not 1: frames may run in tile memory, which "
++                            "WindowServer does not use; the verdict will be 'not measured'\n");
+         int flatExp[4];
+         clearToBytes(clear, flatExp);
+         for (const RGBA &k : col) {
+@@ -1739,40 +1790,41 @@ struct ScanoutUbwc : Scenario {
+         }
+         // gpu_ms is submit to completion, not true GPU time: it carries the fixed cost of a frame (submission, the
+         // pass's clear and store, completion). Each target's empty frame (same pass, clear only, no draws) is timed
+-        // first, in the same order as the contents, and its median is subtracted from each content's median before
+-        // the ratios. Labelled "submit to completion, minus empty frame".
++        // first, in two blocks like the contents, and its time is subtracted from each content's time before the
++        // ratios. Labelled "submit to completion, minus empty frame".
+         static constexpr const char *kNetLabel = "submit to completion, minus empty frame";
+-        Stats emptySt[NT];
+-        {
+-            std::vector<Sample> es[NT];
+-            const int order[2 * NT] = {0, 1, 2, 2, 1, 0};
+-            for (int t : order) {
+-                std::vector<Sample> part = runTimed(c, half, [&](id<MTLCommandBuffer> cb) { encodeEmpty(cb, t); });
+-                es[t].insert(es[t].end(), part.begin(), part.end());
+-            }
+-            for (int t = 0; t < NT; ++t) {
+-                emptySt[t] = computeStats(gpuMs(es[t]));
+-                fprintf(stderr, "scanoutubwc empty frame    %-10s submit to completion median %s p95 %s n=%zu\n",
+-                        kTarget[t], ms3(emptySt[t].p50).c_str(), ms3(emptySt[t].p95).c_str(), emptySt[t].n);
+-            }
++        const Timed empty = timeBlocks(c, half, [&](id<MTLCommandBuffer> cb, int t) { encodeEmpty(cb, t); });
++        std::string emptyPath[NT];
++        long long emptyUbwc[NT];
++        for (int t = 0; t < NT; ++t) {
++            emptyPath[t] = probePath(c, [&](id<MTLCommandBuffer> cb) { encodeEmpty(cb, t); }, emptyUbwc[t]);
++            const Stats es = computeStats(gpuMs(empty.s[t]));
++            fprintf(stderr,
++                    "scanoutubwc empty frame    %-10s submit to completion %s ms (blocks %s / %s%s), p95 %s n=%zu  "
++                    "%s%s\n",
++                    kTarget[t], ms3(empty.time[t]).c_str(), ms3(empty.block[t][0]).c_str(),
++                    ms3(empty.block[t][1]).c_str(), empty.stable[t] ? "" : ", differ by more than 10 %",
++                    ms3(es.p95).c_str(), es.n, emptyPath[t].c_str(),
++                    emptyUbwc[t] < 0 ? "" : (std::string(", ubwc passes ") + std::to_string(emptyUbwc[t])).c_str());
+         }
+         bool allOk = true;
+-        double verdictRatio = NAN;
+-        std::string verdictComparable = "unknown";
++        ScanRunFacts facts;
++        facts.present = true;
++        facts.envDisableUbwc = envUbwc ? envUbwc : "";
++        facts.envForceSysmem = envSys ? envSys : "";
++        for (int t = 0; t < 2; ++t) facts.emptyPath[t] = emptyPath[t];
++        bool stableUsed = empty.stable[0] && empty.stable[1];
+         JV combos = JV::array();
+         JV flatKeys = JV::object();
+         for (int content = 0; content < NC; ++content) {
+             for (int blend = 0; blend < NB; ++blend) {
+-                std::vector<Sample> s[NT];
+-                const int order[2 * NT] = {0, 1, 2, 2, 1, 0};
+-                for (int t : order) {
+-                    std::vector<Sample> part =
+-                        runTimed(c, half, [&](id<MTLCommandBuffer> cb) { encode(cb, t, content, blend); });
+-                    s[t].insert(s[t].end(), part.begin(), part.end());
+-                }
++                const Timed tm =
++                    timeBlocks(c, half, [&](id<MTLCommandBuffer> cb, int t) { encode(cb, t, content, blend); });
+                 std::string path[NT];
+                 long long ubwcPasses[NT];
+-                for (int t = 0; t < NT; ++t) path[t] = probePath(c, t, content, blend, ubwcPasses[t]);
++                for (int t = 0; t < NT; ++t)
++                    path[t] = probePath(c, [&](id<MTLCommandBuffer> cb) { encode(cb, t, content, blend); },
++                                        ubwcPasses[t]);
+                 // All targets hold this combination's probe frame now.
+                 id<MTLCommandBuffer> cb = [c.q commandBuffer];
+                 blitTextureToBuffer(cb, tex[0], MTLOriginMake(0, 0, 0), MTLSizeMake(W, H, 1), readback, 0,
+@@ -1803,12 +1855,12 @@ struct ScanoutUbwc : Scenario {
+                 allOk = allOk && ok;
+ 
+                 Stats st[NT];
+-                for (int t = 0; t < NT; ++t) st[t] = computeStats(gpuMs(s[t]));
+-                // content median minus the target's empty-frame median; NaN when either is missing or the rest is <= 0
++                for (int t = 0; t < NT; ++t) st[t] = computeStats(gpuMs(tm.s[t]));
++                // content time minus the target's empty-frame time; NaN when either is missing or the rest is <= 0
+                 double net[NT];
+                 for (int t = 0; t < NT; ++t) {
+-                    const double d = st[t].p50 - emptySt[t].p50;
+-                    net[t] = (st[t].n && emptySt[t].n && std::isfinite(d) && d > 0) ? d : NAN;
++                    const double d = tm.time[t] - empty.time[t];
++                    net[t] = (std::isfinite(d) && d > 0) ? d : NAN;
+                 }
+                 auto ratio = [&](int t) {
+                     return (std::isfinite(net[0]) && std::isfinite(net[t])) ? net[0] / net[t] : NAN;
+@@ -1819,26 +1871,35 @@ struct ScanoutUbwc : Scenario {
+                 const std::string tag = std::string(kContent[content]) + "/" + kBlend[blend];
+                 for (int t = 0; t < NT; ++t)
+                     fprintf(stderr,
+-                            "scanoutubwc %-14s %-10s %s: median %s (submit to completion median %s p95 %s n=%zu, "
+-                            "empty frame %s)  %s%s\n",
+-                            tag.c_str(), kTarget[t], kNetLabel, ms3(net[t]).c_str(), ms3(st[t].p50).c_str(),
+-                            ms3(st[t].p95).c_str(), st[t].n, ms3(emptySt[t].p50).c_str(), path[t].c_str(),
++                            "scanoutubwc %-14s %-10s %s: %s (blocks %s / %s ms%s, p95 %s n=%zu, empty frame %s)  "
++                            "%s%s\n",
++                            tag.c_str(), kTarget[t], kNetLabel, ms3(net[t]).c_str(), ms3(tm.block[t][0]).c_str(),
++                            ms3(tm.block[t][1]).c_str(), tm.stable[t] ? "" : ", differ by more than 10 %",
++                            ms3(st[t].p95).c_str(), st[t].n, ms3(empty.time[t]).c_str(), path[t].c_str(),
+                             ubwcPasses[t] < 0 ? ""
+                                               : (std::string(", ubwc passes ") + std::to_string(ubwcPasses[t])).c_str());
+                 fprintf(stderr, "scanoutubwc %-14s ratio (%s) compressed/iosurface %s, compressed/buffer %s, same "
+-                                "path: %s%s\n",
+-                        tag.c_str(), kNetLabel, ms3(rIos).c_str(), ms3(rBuf).c_str(), comparable.c_str(),
+-                        comparable == "no" ? " (ratio does not count)" : "");
+-                if (content == 1 && blend == 0) { verdictRatio = rIos; verdictComparable = comparable; }
++                                "path: %s\n",
++                        tag.c_str(), kNetLabel, ms3(rIos).c_str(), ms3(rBuf).c_str(), comparable.c_str());
++                if (content == 1) {
++                    facts.ratio[blend] = rIos;
++                    for (int t = 0; t < 2; ++t) {
++                        facts.path[blend][t] = path[t];
++                        facts.ubwcPasses[blend][t] = ubwcPasses[t];
++                    }
++                    stableUsed = stableUsed && tm.stable[0] && tm.stable[1];
++                }
+ 
+                 JV j = JV::object();
+                 j.set("content", JV::str(kContent[content])).set("blend", JV::str(kBlend[blend]));
+                 for (int t = 0; t < NT; ++t) {
+                     JV tj = JV::object();
+                     JV samples = JV::array();
+-                    for (const Sample &x : s[t]) samples.push(JV::num(x.gpuMs));
+-                    tj.set("gpu_ms", statsJson(st[t])).set("empty_frame_gpu_ms", statsJson(emptySt[t]))
+-                        .set("median_minus_empty_frame_ms", JV::num(net[t])).set("path", JV::str(path[t]))
++                    for (const Sample &x : tm.s[t]) samples.push(JV::num(x.gpuMs));
++                    tj.set("gpu_ms", statsJson(st[t])).set("block_medians_ms", blocksJson(tm, t))
++                        .set("blocks_agree", JV::boolean(tm.stable[t])).set("time_ms", JV::num(tm.time[t]))
++                        .set("empty_frame_time_ms", JV::num(empty.time[t]))
++                        .set("time_minus_empty_frame_ms", JV::num(net[t])).set("path", JV::str(path[t]))
+                         .set("ubwc_passes_in_probe", ubwcPasses[t] < 0 ? JV::null() : JV::integer(ubwcPasses[t]))
+                         .set("samples_gpu_ms", samples);
+                     if (t > 0)
+@@ -1852,45 +1913,59 @@ struct ScanoutUbwc : Scenario {
+                     .set("ok", JV::boolean(ok));
+                 combos.push(j);
+                 const std::string fk = std::string("scanout_") + kContent[content] + "_" + kBlend[blend] + "_";
+-                flatKeys.set(fk + "compressed_p50_ms", JV::num(st[0].p50))
+-                    .set(fk + "iosurface_p50_ms", JV::num(st[1].p50))
++                flatKeys.set(fk + "compressed_time_ms", JV::num(tm.time[0]))
++                    .set(fk + "iosurface_time_ms", JV::num(tm.time[1]))
+                     .set(fk + "compressed_minus_empty_ms", JV::num(net[0]))
+                     .set(fk + "iosurface_minus_empty_ms", JV::num(net[1])).set(fk + "ratio", JV::num(rIos))
+-                    .set(fk + "same_path", JV::str(comparable))
+-                    .set(fk + "compressed_ubwc_passes", ubwcPasses[0] < 0 ? JV::null() : JV::integer(ubwcPasses[0]));
+-                if (content == 1) r.samples.insert(r.samples.end(), s[0].begin(), s[0].end());
++                    .set(fk + "compressed_path", JV::str(path[0])).set(fk + "iosurface_path", JV::str(path[1]))
++                    .set(fk + "compressed_ubwc_passes", ubwcPasses[0] < 0 ? JV::null() : JV::integer(ubwcPasses[0]))
++                    .set(fk + "iosurface_ubwc_passes", ubwcPasses[1] < 0 ? JV::null() : JV::integer(ubwcPasses[1]))
++                    .set(fk + "blocks_agree", JV::boolean(tm.stable[0] && tm.stable[1]));
++                if (content == 1) r.samples.insert(r.samples.end(), tm.s[0].begin(), tm.s[0].end());
+             }
+         }
+-        const bool worth = std::isfinite(verdictRatio) && verdictRatio <= 0.5 && verdictComparable != "no";
+-        std::string line = std::string("SCANOUT-UBWC provisional worth=") + (worth ? "yes" : "no") + " ratio " +
+-                           ms3(verdictRatio) + " (" + kNetLabel +
+-                           "; desktop, fixed-function, compressed/iosurface; same path: " +
+-                           verdictComparable + "); confirm with --scanout-compare against a NATIVE_METAL_DISABLE_UBWC=1 run";
++        facts.imagesAgree = allOk;
++        facts.blocksStable = stableUsed;
++        std::string why;
++        const ScanVerdict v = scanVerdict(facts, nullptr, why);
++        std::string line = std::string("SCANOUT-UBWC worth=") + scanVerdictText(v) + " ratios ff " +
++                           ms3(facts.ratio[0]) + " fetch " + ms3(facts.ratio[1]) +
++                           " (single run; desktop, compressed/iosurface, " + kNetLabel +
++                           ", block medians; writing the target only, not a whole frame)" +
++                           (v == SCAN_VERDICT_NOT_MEASURED ? ": " + why : std::string()) +
++                           "; with a NATIVE_METAL_DISABLE_UBWC=1 run: --scanout-compare";
+         fprintf(stderr, "%s\n", line.c_str());
+         r.pass = allOk;
+-        for (int t = 0; t < NT; ++t)
+-            flatKeys.set(std::string("scanout_empty_frame_") + kTarget[t] + "_p50_ms", JV::num(emptySt[t].p50));
++        for (int t = 0; t < NT; ++t) {
++            flatKeys.set(std::string("scanout_empty_frame_") + kTarget[t] + "_time_ms", JV::num(empty.time[t]))
++                .set(std::string("scanout_empty_frame_") + kTarget[t] + "_path", JV::str(emptyPath[t]))
++                .set(std::string("scanout_empty_frame_") + kTarget[t] + "_ubwc_passes",
++                     emptyUbwc[t] < 0 ? JV::null() : JV::integer(emptyUbwc[t]))
++                .set(std::string("scanout_empty_frame_") + kTarget[t] + "_blocks_agree", JV::boolean(empty.stable[t]));
++        }
+         flatKeys.set("scanout_ratio_basis", JV::str(kNetLabel));
+         flatKeys.set("scanout_env_NATIVE_METAL_DISABLE_UBWC", envUbwc ? JV::str(envUbwc) : JV::null())
+-            .set("scanout_provisional_worth", JV::str(worth ? "yes" : "no"));
++            .set("scanout_env_NATIVE_METAL_FORCE_SYSMEM", envSys ? JV::str(envSys) : JV::null())
++            .set("scanout_images_agree", JV::boolean(allOk)).set("scanout_blocks_stable", JV::boolean(stableUsed))
++            .set("scanout_verdict", JV::str(scanVerdictText(v))).set("scanout_verdict_why", JV::str(why));
+         r.correctness.set("width", JV::integer(W)).set("height", JV::integer(H)).set("layers", JV::integer(LAYERS))
+             .set("iosurface_bytes_per_row", JV::integer((long long)iosBpr))
+             .set("buffer_bytes_per_row", JV::integer((long long)linBpr))
+             .set("emitter_counters", JV::boolean(probe.getPass != nullptr))
+-            .set("order", JV::str("per content and blend: compressed, iosurface, buffer, buffer, iosurface, "
+-                                  "compressed (iters/2 each)"))
++            .set("order", JV::str("per content and blend, and for the empty frames: compressed, iosurface, buffer, "
++                                  "buffer, iosurface, compressed (iters/2 each, two blocks per target)"))
+             .set("timing_table_shows", JV::str("compressed target, desktop content, both blends"))
+-            .set("timing", JV::str("gpu_ms is submit to completion, not true GPU time; ratios use each content's "
+-                                   "median minus the target's empty-frame median (submit to completion, minus "
+-                                   "empty frame)"))
++            .set("timing", JV::str("gpu_ms is submit to completion, not true GPU time; a target's time is the mean "
++                                   "of its two block medians; ratios use each content's time minus the target's "
++                                   "empty-frame time (submit to completion, minus empty frame)"))
+             .set("compare", flatKeys).set("combinations", combos);
+         r.verdict = line + (allOk ? ", images agree" : ", IMAGE MISMATCH (see correctness.combinations)");
+     }
+ };
+ 
+-// --scanout-compare PLAIN.json NOUBWC.json: the scene run twice, plain and with NATIVE_METAL_DISABLE_UBWC=1. When the
+-// compressed target's desktop time (fixed-function) is the same within 5 % in both runs, the plain run was not
+-// compressed: "SCANOUT-UBWC not measured". Otherwise the plain run's desktop ratio gives the verdict (<= 0.5: yes).
++// --scanout-compare PLAIN.json NOUBWC.json: the scene run twice, plain and with NATIVE_METAL_DISABLE_UBWC=1 (both
++// with NATIVE_METAL_FORCE_SYSMEM=1). The verdict comes from scanout_verdict.h with the facts of both runs: the plain
++// run's ratios decide, the second run must show no compression and its own ratios within 0.9 to 1.1.
+ bool scanReadFile(const char *path, std::string &out) {
+     FILE *f = fopen(path, "rb");
+     if (!f) return false;
+@@ -1923,40 +1998,60 @@ std::string scanJsonText(const std::string &doc, const std::string &key) {
+     if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') return raw.substr(1, raw.size() - 2);
+     return raw;
+ }
++// The facts of one run from its JSON ("scanout_..." keys); present only when both desktop ratio keys are there.
++ScanRunFacts scanFactsFromJson(const std::string &doc) {
++    ScanRunFacts f;
++    std::string raw;
++    f.present = scanJsonValue(doc, "scanout_desktop_ff_ratio", raw) && scanJsonValue(doc, "scanout_desktop_fetch_ratio", raw);
++    auto text = [&](const std::string &k) {
++        const std::string v = scanJsonText(doc, k);
++        return (v == "null" || v == "?") ? std::string() : v;
++    };
++    f.envDisableUbwc = text("scanout_env_NATIVE_METAL_DISABLE_UBWC");
++    f.envForceSysmem = text("scanout_env_NATIVE_METAL_FORCE_SYSMEM");
++    static const char *const kB[2] = {"ff", "fetch"};
++    static const char *const kT[2] = {"compressed", "iosurface"};
++    for (int b = 0; b < 2; ++b) {
++        const std::string pre = std::string("scanout_desktop_") + kB[b] + "_";
++        double v = NAN;
++        if (scanJsonNumber(doc, pre + "ratio", v)) f.ratio[b] = v;
++        for (int t = 0; t < 2; ++t) {
++            f.path[b][t] = text(pre + kT[t] + "_path");
++            double n = NAN;
++            if (scanJsonNumber(doc, pre + kT[t] + "_ubwc_passes", n)) f.ubwcPasses[b][t] = (long long)n;
++        }
++    }
++    for (int t = 0; t < 2; ++t) f.emptyPath[t] = text(std::string("scanout_empty_frame_") + kT[t] + "_path");
++    f.imagesAgree = text("scanout_images_agree") == "true";
++    f.blocksStable = text("scanout_blocks_stable") == "true";
++    return f;
++}
++void scanPrintFacts(const char *label, const char *path, const ScanRunFacts &f) {
++    fprintf(stderr,
++            "%s %s: NATIVE_METAL_DISABLE_UBWC=%s NATIVE_METAL_FORCE_SYSMEM=%s; desktop ratios ff %s fetch %s; ubwc "
++            "passes compressed/iosurface ff %lld/%lld fetch %lld/%lld; paths ff %s / %s, fetch %s / %s, empty %s / %s; "
++            "pictures %s; blocks %s\n",
++            label, path, f.envDisableUbwc.empty() ? "<unset>" : f.envDisableUbwc.c_str(),
++            f.envForceSysmem.empty() ? "<unset>" : f.envForceSysmem.c_str(), ScanoutUbwc::ms3(f.ratio[0]).c_str(),
++            ScanoutUbwc::ms3(f.ratio[1]).c_str(), f.ubwcPasses[0][0], f.ubwcPasses[0][1], f.ubwcPasses[1][0],
++            f.ubwcPasses[1][1], f.path[0][0].c_str(), f.path[0][1].c_str(), f.path[1][0].c_str(),
++            f.path[1][1].c_str(), f.emptyPath[0].c_str(), f.emptyPath[1].c_str(),
++            f.imagesAgree ? "agree" : "differ", f.blocksStable ? "agree" : "differ");
++}
+ int scanoutCompare(const char *plainPath, const char *noUbwcPath) {
+     std::string a, b;
+     if (!scanReadFile(plainPath, a)) { fprintf(stderr, "scanout-compare: cannot read %s\n", plainPath); return 1; }
+     if (!scanReadFile(noUbwcPath, b)) { fprintf(stderr, "scanout-compare: cannot read %s\n", noUbwcPath); return 1; }
+-    double ca = NAN, cb = NAN, ratio = NAN;
+-    if (!scanJsonNumber(a, "scanout_desktop_ff_compressed_p50_ms", ca) ||
+-        !scanJsonNumber(b, "scanout_desktop_ff_compressed_p50_ms", cb) ||
+-        !scanJsonNumber(a, "scanout_desktop_ff_ratio", ratio) || !(cb > 0)) {
+-        fprintf(stderr, "scanout-compare: a desktop timing is missing (scanoutubwc not run, or no GPU timestamps)\n");
+-        return 1;
+-    }
+-    const std::string envA = scanJsonText(a, "scanout_env_NATIVE_METAL_DISABLE_UBWC");
+-    const std::string envB = scanJsonText(b, "scanout_env_NATIVE_METAL_DISABLE_UBWC");
+-    const std::string same = scanJsonText(a, "scanout_desktop_ff_same_path");
+-    fprintf(stderr, "plain   %s: compressed desktop median %.3f ms, NATIVE_METAL_DISABLE_UBWC=%s, ubwc passes %s\n",
+-            plainPath, ca, envA.c_str(), scanJsonText(a, "scanout_desktop_ff_compressed_ubwc_passes").c_str());
+-    fprintf(stderr, "no-UBWC %s: compressed desktop median %.3f ms, NATIVE_METAL_DISABLE_UBWC=%s, ubwc passes %s\n",
+-            noUbwcPath, cb, envB.c_str(), scanJsonText(b, "scanout_desktop_ff_compressed_ubwc_passes").c_str());
+-    if (envA == "1" || envB != "1")
+-        fprintf(stderr, "warning: expected the plain run without and the second run with NATIVE_METAL_DISABLE_UBWC=1\n");
+-    const double change = (ca - cb) / cb;
+-    fprintf(stderr, "change of the compressed target's desktop time: %+.1f %%\n", change * 100.0);
+-    if (std::fabs(change) <= 0.05) {
+-        printf("SCANOUT-UBWC not measured (compressed target's desktop time %.3f vs %.3f ms, within 5 %%: the plain "
+-               "run was not compressed)\n", ca, cb);
+-        return 0;
+-    }
+-    if (same == "no") {
+-        printf("SCANOUT-UBWC not measured (plain run: the compressed and the IOSurface target took different paths)\n");
+-        return 0;
+-    }
+-    printf("SCANOUT-UBWC worth=%s ratio %.3f (plain run, submit to completion, minus empty frame; desktop, "
+-           "fixed-function, compressed/iosurface; same path: %s)\n",
+-           ratio <= 0.5 ? "yes" : "no", ratio, same.c_str());
++    const ScanRunFacts fa = scanFactsFromJson(a), fb = scanFactsFromJson(b);
++    scanPrintFacts("plain  ", plainPath, fa);
++    scanPrintFacts("no-UBWC", noUbwcPath, fb);
++    std::string why;
++    const ScanVerdict v = scanVerdict(fa, &fb, why);
++    printf("SCANOUT-UBWC worth=%s ratios ff %s fetch %s (plain run against a NATIVE_METAL_DISABLE_UBWC=1 run; desktop, "
++           "compressed/iosurface, submit to completion minus empty frame, block medians; writing the target only, not "
++           "a whole frame)%s%s\n",
++           scanVerdictText(v), ScanoutUbwc::ms3(fa.ratio[0]).c_str(), ScanoutUbwc::ms3(fa.ratio[1]).c_str(),
++           v == SCAN_VERDICT_NOT_MEASURED ? ": " : "", v == SCAN_VERDICT_NOT_MEASURED ? why.c_str() : "");
+     return 0;
+ }
+ 
+@@ -2030,11 +2125,11 @@ void usage(FILE *f) {
+             "  --json PATH  write the JSON document to PATH instead of stdout\n"
+             "  --mip-frames N  mipcheck also times N frames sampling its texture (default 0: correctness only);\n"
+             "               the timings are valid only with the default (NM_A840_UBWC_MIP unset or 0)\n"
+-            "  --scanout-compare PLAIN.json NOUBWC.json  final scanoutubwc verdict from two runs, the second with\n"
+-            "               NATIVE_METAL_DISABLE_UBWC=1 (no Metal device needed)\n"
++            "  --scanout-compare PLAIN.json NOUBWC.json  scanoutubwc verdict from two runs, the second with\n"
++            "               NATIVE_METAL_DISABLE_UBWC=1, both with NATIVE_METAL_FORCE_SYSMEM=1 (no Metal device needed)\n"
+             "scenarios: pass_fusion_plain_1k fetch_blend_heavy blur_chain_offscreen pass_fusion_matrix\n"
+             "           optc_boundary_sentinel optc_rt_sentinel fetch_blend_order mipcheck\n"
+-            "           scanoutubwc\n"
++            "           scanoutubwc (only when --only names it)\n"
+             "Human summary goes to stderr. Exit status: 0 all pass, 1 a check failed/errored, 2 usage, 3 no device.\n");
+ }
+ 
+@@ -2096,7 +2191,8 @@ int main(int argc, char **argv) {
+         }
+         std::vector<Scenario *> selected;
+         for (auto &s : all)
+-            if (cfg.only.empty() || std::find(cfg.only.begin(), cfg.only.end(), s->name()) != cfg.only.end())
++            if (cfg.only.empty() ? !s->onlyWhenNamed()
++                                 : std::find(cfg.only.begin(), cfg.only.end(), s->name()) != cfg.only.end())
+                 selected.push_back(s.get());
+ 
+         Ctx ctx;
+diff --git a/tools/nm-gpubench/scanout_verdict.h b/tools/nm-gpubench/scanout_verdict.h
+new file mode 100755
+index 0000000..c44911f
+--- /dev/null
++++ b/tools/nm-gpubench/scanout_verdict.h
+@@ -0,0 +1,110 @@
++// SPDX-License-Identifier: MIT
++// nm-gpubench scanoutubwc: the one verdict rule, used by the single run and by --scanout-compare (with the second,
++// NATIVE_METAL_DISABLE_UBWC=1 run). Pure C++, shared with its host test.
++//
++// The question is whether WindowServer's screen buffers would gain from compression. WindowServer draws in system
++// memory, and nearly all of its passes read their target (framebuffer fetch or a loaded target). So a verdict is given
++// only when every frame that the ratios use ran in system memory (run the scene with NATIVE_METAL_FORCE_SYSMEM=1), and
++// the answer is yes only when the fixed-function AND the framebuffer-fetch ratio are both at most 0.5. Otherwise it is
++// "not measured", with every reason that applies:
++//   - the plain run has NATIVE_METAL_DISABLE_UBWC unset (or 0); the second run, if given, has it at 1;
++//   - the desktop content frames (fixed-function and fetch) and the empty frame of the compressed and the IOSurface
++//     target all report "system memory";
++//   - the plug-in's UBWC pass counter is known: 1 for the compressed target and 0 for the IOSurface target in the plain
++//     run, 0 for both in the second run (the counter is direct proof, so no timing rule decides compression);
++//   - the pictures of all targets agree;
++//   - each target was timed in two blocks whose medians differ by at most 10 % (blocks of the same target);
++//   - both ratios are finite and above 0; the second run's own ratios lie within 0.9 to 1.1 (both targets linear).
++#ifndef NM_GPUBENCH_SCANOUT_VERDICT_H
++#define NM_GPUBENCH_SCANOUT_VERDICT_H
++
++#include <cmath>
++#include <string>
++
++static constexpr double kScanBlockTolerance = 0.10;   // two block medians of one target may differ by this much
++static constexpr double kScanWorthRatio = 0.5;        // compressed / iosurface at most this: worth it
++static constexpr double kScanControlLow = 0.9, kScanControlHigh = 1.1;   // the second run's own ratio
++
++enum ScanVerdict { SCAN_VERDICT_YES = 0, SCAN_VERDICT_NO = 1, SCAN_VERDICT_NOT_MEASURED = 2 };
++
++static inline const char *scanVerdictText(ScanVerdict v) {
++    return v == SCAN_VERDICT_YES ? "yes" : (v == SCAN_VERDICT_NO ? "no" : "not measured");
++}
++
++// Two block medians of one target agree (both finite, above 0, within kScanBlockTolerance of the smaller one).
++static inline bool scanBlocksAgree(double a, double b) {
++    if (!std::isfinite(a) || !std::isfinite(b) || a <= 0 || b <= 0) return false;
++    const double lo = a < b ? a : b, hi = a < b ? b : a;
++    return hi - lo <= kScanBlockTolerance * lo;
++}
++// The time of a target from its two block medians (their mean), NaN when either is missing.
++static inline double scanBlockTime(double a, double b) {
++    return (std::isfinite(a) && std::isfinite(b)) ? 0.5 * (a + b) : NAN;
++}
++
++// What one run of the scene reports; index b: 0 fixed-function, 1 framebuffer fetch (desktop content); index t: 0 the
++// compressed target, 1 the IOSurface target.
++struct ScanRunFacts {
++    bool present = false;              // the run's facts were found (the scene ran, the keys are in the JSON)
++    std::string envDisableUbwc;        // NATIVE_METAL_DISABLE_UBWC as set, "" when unset
++    std::string envForceSysmem;        // NATIVE_METAL_FORCE_SYSMEM as set, "" when unset (recorded, not decisive)
++    double ratio[2] = {NAN, NAN};      // compressed / iosurface, each minus its empty frame
++    std::string path[2][2];            // content frame path of [b][t]: "system memory", "tile (GMEM)", ...
++    std::string emptyPath[2];          // empty frame path of [t]
++    long long ubwcPasses[2][2] = {{-1, -1}, {-1, -1}};   // UBWC passes in the probe frame of [b][t], -1 unknown
++    bool imagesAgree = false;          // all targets drew the same picture (every content and blend)
++    bool blocksStable = false;         // every block pair the ratios use agrees (scanBlocksAgree)
++};
++
++static inline void scanWhy(std::string &why, const std::string &prefix, const char *text) {
++    if (!why.empty()) why += "; ";
++    why += prefix + text;
++}
++
++// The facts of one run; `second` marks the NATIVE_METAL_DISABLE_UBWC=1 run.
++static inline void scanCheckRun(const ScanRunFacts &f, bool second, std::string &why) {
++    const std::string pre = second ? "second run: " : "";
++    if (!f.present) { scanWhy(why, pre, "no scanoutubwc facts"); return; }
++    const bool ubwcOff = f.envDisableUbwc == "1";
++    const bool ubwcDefault = f.envDisableUbwc.empty() || f.envDisableUbwc == "0";
++    if (second ? !ubwcOff : !ubwcDefault)
++        scanWhy(why, pre, second ? "NATIVE_METAL_DISABLE_UBWC is not 1" : "NATIVE_METAL_DISABLE_UBWC is set");
++    bool sys = true, passes = true;
++    for (int b = 0; b < 2; ++b) {
++        for (int t = 0; t < 2; ++t) {
++            if (f.path[b][t] != "system memory") sys = false;
++            const long long want = (!second && t == 0) ? 1 : 0;
++            if (f.ubwcPasses[b][t] != want) passes = false;
++        }
++    }
++    for (int t = 0; t < 2; ++t)
++        if (f.emptyPath[t] != "system memory") sys = false;
++    if (!sys) scanWhy(why, pre, "not every content and empty frame ran in system memory (NATIVE_METAL_FORCE_SYSMEM=1?)");
++    if (!passes)
++        scanWhy(why, pre, second ? "UBWC passes not 0 for both targets (or unknown)"
++                                 : "UBWC passes not 1 for the compressed and 0 for the IOSurface target (or unknown)");
++    if (!f.imagesAgree) scanWhy(why, pre, "pictures differ");
++    if (!f.blocksStable) scanWhy(why, pre, "two blocks of one target differ by more than 10 %");
++    for (int b = 0; b < 2; ++b) {
++        const double r = f.ratio[b];
++        if (!std::isfinite(r) || r <= 0) {
++            scanWhy(why, pre, b == 0 ? "fixed-function ratio missing" : "framebuffer-fetch ratio missing");
++        } else if (second && (r < kScanControlLow || r > kScanControlHigh)) {
++            scanWhy(why, pre, b == 0 ? "own fixed-function ratio outside 0.9-1.1"
++                                     : "own framebuffer-fetch ratio outside 0.9-1.1");
++        }
++    }
++}
++
++// The verdict from the plain run, checked against the second run when one is given. `why` lists every reason for
++// "not measured".
++static inline ScanVerdict scanVerdict(const ScanRunFacts &plain, const ScanRunFacts *second, std::string &why) {
++    why.clear();
++    scanCheckRun(plain, false, why);
++    if (second) scanCheckRun(*second, true, why);
++    if (!why.empty()) return SCAN_VERDICT_NOT_MEASURED;
++    return (plain.ratio[0] <= kScanWorthRatio && plain.ratio[1] <= kScanWorthRatio) ? SCAN_VERDICT_YES
++                                                                                    : SCAN_VERDICT_NO;
++}
++
++#endif  // NM_GPUBENCH_SCANOUT_VERDICT_H
+diff --git a/tools/nm-gpubench/tests/scanout_verdict_test.cpp b/tools/nm-gpubench/tests/scanout_verdict_test.cpp
+new file mode 100755
+index 0000000..bf6f1cf
+--- /dev/null
++++ b/tools/nm-gpubench/tests/scanout_verdict_test.cpp
+@@ -0,0 +1,129 @@
++// SPDX-License-Identifier: MIT
++// Host test of the nm-gpubench scanoutubwc verdict (scanout_verdict.h): the cases that must give "not measured", the
++// measured yes and no, the two-ratio rule and the block rule.
++#include <cmath>
++#include <cstdio>
++#include <string>
++
++#include "../scanout_verdict.h"
++
++namespace {
++int g_fail = 0;
++int g_checks = 0;
++void check(bool ok, const char *what) {
++    ++g_checks;
++    if (!ok) {
++        std::fprintf(stderr, "FAIL: %s\n", what);
++        ++g_fail;
++    }
++}
++
++ScanRunFacts goodPlain(double ff, double fetch) {
++    ScanRunFacts f;
++    f.present = true;
++    f.envForceSysmem = "1";
++    f.ratio[0] = ff;
++    f.ratio[1] = fetch;
++    for (int b = 0; b < 2; ++b) {
++        for (int t = 0; t < 2; ++t) {
++            f.path[b][t] = "system memory";
++            f.ubwcPasses[b][t] = t == 0 ? 1 : 0;
++        }
++    }
++    f.emptyPath[0] = f.emptyPath[1] = "system memory";
++    f.imagesAgree = true;
++    f.blocksStable = true;
++    return f;
++}
++ScanRunFacts goodSecond() {
++    ScanRunFacts f = goodPlain(1.0, 0.98);
++    f.envDisableUbwc = "1";
++    f.ubwcPasses[0][0] = f.ubwcPasses[1][0] = 0;
++    return f;
++}
++ScanVerdict v1(const ScanRunFacts &p) {
++    std::string why;
++    return scanVerdict(p, nullptr, why);
++}
++ScanVerdict v2(const ScanRunFacts &p, const ScanRunFacts &s) {
++    std::string why;
++    return scanVerdict(p, &s, why);
++}
++}  // namespace
++
++int main() {
++    // blocks
++    check(scanBlocksAgree(1.0, 1.09) && scanBlocksAgree(1.09, 1.0) && !scanBlocksAgree(1.0, 1.11) &&
++              !scanBlocksAgree(4.6, 6.3) && !scanBlocksAgree(NAN, 1.0) && !scanBlocksAgree(0.0, 0.0),
++          "two block medians agree within 10 % only");
++    check(scanBlockTime(4.0, 5.0) == 4.5 && std::isnan(scanBlockTime(NAN, 1.0)), "block time is the mean of both");
++
++    // measured answers
++    check(v1(goodPlain(0.40, 0.45)) == SCAN_VERDICT_YES, "both ratios at most 0.5: yes");
++    check(v1(goodPlain(0.50, 0.50)) == SCAN_VERDICT_YES, "0.5 is still yes");
++    check(v1(goodPlain(0.45, 0.75)) == SCAN_VERDICT_NO, "fetch gains too little: no");
++    check(v1(goodPlain(0.75, 0.45)) == SCAN_VERDICT_NO, "fixed-function gains too little: no");
++    check(v1(goodPlain(0.975, 0.98)) == SCAN_VERDICT_NO, "compressed (passes 1 vs 0) with a 2.5 % gain: a measured no");
++    check(v2(goodPlain(0.40, 0.45), goodSecond()) == SCAN_VERDICT_YES, "with a good second run: yes");
++    check(v2(goodPlain(0.40, 0.65), goodSecond()) == SCAN_VERDICT_NO, "with a good second run: no");
++
++    // not measured
++    ScanRunFacts p;
++    p = goodPlain(0.4, 0.4); p.path[0][0] = "path unknown";
++    check(v1(p) == SCAN_VERDICT_NOT_MEASURED, "path unknown");
++    p = goodPlain(0.4, 0.4); p.path[1][1] = "tile (GMEM)";
++    check(v1(p) == SCAN_VERDICT_NOT_MEASURED, "a content frame in tile memory");
++    p = goodPlain(0.4, 0.4); p.emptyPath[0] = "tile (GMEM)";
++    check(v1(p) == SCAN_VERDICT_NOT_MEASURED, "an empty frame on another path");
++    p = goodPlain(0.4, 0.4); p.imagesAgree = false; p.path[0][0] = "path unknown";
++    check(v1(p) == SCAN_VERDICT_NOT_MEASURED, "wrong picture with unknown path");
++    p = goodPlain(0.4, 0.4); p.imagesAgree = false;
++    check(v1(p) == SCAN_VERDICT_NOT_MEASURED, "wrong picture");
++    p = goodPlain(0.4, 0.4); p.ubwcPasses[0][0] = 0;
++    check(v1(p) == SCAN_VERDICT_NOT_MEASURED, "0 against 0 compressed passes");
++    p = goodPlain(0.4, 0.4); p.ubwcPasses[1][0] = -1;
++    check(v1(p) == SCAN_VERDICT_NOT_MEASURED, "pass counter unknown");
++    p = goodPlain(0.4, 0.4); p.ubwcPasses[0][1] = 1;
++    check(v1(p) == SCAN_VERDICT_NOT_MEASURED, "the IOSurface target compressed");
++    p = goodPlain(0.4, 0.4); p.blocksStable = false;
++    check(v1(p) == SCAN_VERDICT_NOT_MEASURED, "blocks differ by more than 10 %");
++    p = goodPlain(NAN, 0.4);
++    check(v1(p) == SCAN_VERDICT_NOT_MEASURED, "ratio missing (content minus empty frame <= 0)");
++    p = goodPlain(0.4, 0.4); p.envDisableUbwc = "1";
++    check(v1(p) == SCAN_VERDICT_NOT_MEASURED, "plain run with the off switch");
++    p = goodPlain(0.4, 0.4); p.present = false;
++    check(v1(p) == SCAN_VERDICT_NOT_MEASURED, "no facts");
++    ScanRunFacts s = goodSecond(); s.envDisableUbwc = "";
++    check(v2(goodPlain(0.4, 0.4), s) == SCAN_VERDICT_NOT_MEASURED, "second run without the off switch");
++    s = goodSecond(); s.ratio[0] = 0.55;
++    check(v2(goodPlain(0.4, 0.4), s) == SCAN_VERDICT_NOT_MEASURED, "second run's own ratio 0.55");
++    s = goodSecond(); s.ubwcPasses[0][0] = 1;
++    check(v2(goodPlain(0.4, 0.4), s) == SCAN_VERDICT_NOT_MEASURED, "second run still compressed");
++    s = goodSecond(); s.path[1][0] = "tile (GMEM)";
++    check(v2(goodPlain(0.4, 0.4), s) == SCAN_VERDICT_NOT_MEASURED, "second run in tile memory");
++    s = goodSecond(); s.imagesAgree = false;
++    check(v2(goodPlain(0.4, 0.4), s) == SCAN_VERDICT_NOT_MEASURED, "second run with a wrong picture");
++    {
++        std::string why;
++        ScanRunFacts q = goodPlain(0.4, 0.4);
++        q.path[0][0] = "path unknown";
++        q.imagesAgree = false;
++        q.blocksStable = false;
++        scanVerdict(q, nullptr, why);
++        check(why.find("system memory") != std::string::npos && why.find("pictures differ") != std::string::npos &&
++                  why.find("10 %") != std::string::npos,
++              "every reason is listed");
++        check(std::string(scanVerdictText(SCAN_VERDICT_NOT_MEASURED)) == "not measured" &&
++                  std::string(scanVerdictText(SCAN_VERDICT_YES)) == "yes" &&
++                  std::string(scanVerdictText(SCAN_VERDICT_NO)) == "no",
++              "verdict words");
++    }
++    if (g_fail) {
++        std::fprintf(stderr, "FAIL: %d of %d check(s)\n", g_fail, g_checks);
++        return 1;
++    }
++    std::printf("PASS: nm-gpubench scanoutubwc verdict: %d checks (yes only with both ratios <= 0.5 in system memory, "
++                "pass counter 1/0, same pictures, stable blocks; every other case not measured)\n",
++                g_checks);
++    return 0;
++}
+-- 
+2.43.0
+
