@@ -1,0 +1,860 @@
+From b02236d7b09893dfdd6a6792c16a4ed581f2df4b Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 13:45:21 +0200
+Subject: [PATCH 185/185] WindowServer use count: CAMetalLayer drawables are
+ not held, raise booked before the hold timer
+
+When WindowServer makes a texture of an IOSurface, the surface name
+(kIOSurfaceName) is read once; QuartzCore names the surfaces of
+CAMetalLayer drawables "CAMetalLayer Display Drawable". Such a texture
+gives no surface to hold, and its reads are counted in the nmv2-usecount
+line as metal_skipped. No name, another name, or an error reading it:
+the surface is held as before.
+
+Nobody counts a drawable, and the app's next write to it is GPU work
+that the one GPU ring runs after our read in submission order, so a hold
+could only make WindowServer skip the drawable; after a late completion
+a Metal window could then stand still until something else on that
+display is updated. This relies on the one ring in submission order and
+must be looked at again with a second ring or preemption. An app that
+writes into its drawable with the CPU is not protected, as without the
+hold.
+
+The raise is booked in the balance before the 40 ms timer starts, so the
+timer's lower can never be booked first. The idle-cache owner test asks
+first whether a surface was made with kIOSurfaceProhibitUseCount and
+treats such a surface as owned by someone else, instead of asking its
+use count.
+
+Comments corrected: WindowServer looks again at a skipped picture only
+when something on that display is updated; sole_holder speaks only for
+CPU-painted windows, and only as a difference between two phases.
+
+nm-gpubench scanoutubwc: a desktop content block whose p75 minus p25 is
+more than 10 % of its median gives "not measured" (something else was
+drawing); the single run prints "SCANOUT-UBWC provisional worth=", the
+final line comes from --scanout-compare; the verdict comment says that
+above 0.5 the answer is no.
+
+Host tests: a flagged surface is never collected, retained, asked or
+counted, in fixed cases and in the seeded random rounds; the drawable
+name rule; verdict cases for 0.51, a second run with unstable or spread
+blocks, a second run's fetch ratio of 0.55 and 1.2, ratios infinite and
+0, and the IOSurface target's empty frame in tile memory.
+---
+ .../NativeAdrenoMetalV2.mm                    | 74 +++++++++++++----
+ .../nm_surface_use_count.h                    | 66 ++++++++++++----
+ .../tests/nm_surface_use_count_test.cpp       | 79 ++++++++++++++++---
+ tools/nm-gpubench/README.md                   |  4 +-
+ tools/nm-gpubench/nm_gpubench.mm              | 43 ++++++----
+ tools/nm-gpubench/scanout_verdict.h           | 16 +++-
+ .../tests/scanout_verdict_test.cpp            | 38 ++++++++-
+ 7 files changed, 255 insertions(+), 65 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index a22e6fb..3b84ae8 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -4296,8 +4296,11 @@ static inline NMV2ChipIdentity nm_v2_chip_identity(uint32_t chip_id) {
+     return {@"Qualcomm Adreno 740 (NativeMetal V2)", @"Qualcomm Adreno 740", @"Adreno740"};
+ }
+ 
++static bool nm_v2_uc_prohibited(IOSurfaceRef s);   // nm-usecount, below
++// A surface made with kIOSurfaceProhibitUseCount aborts the process on IOSurfaceGetUseCount: it is asked first and
++// counts as owned by someone else.
+ static inline BOOL nm_v2_iosurface_has_external_owner(IOSurfaceRef s) {
+-    return (s != nullptr) && (CFGetRetainCount(s) > 1 || IOSurfaceGetUseCount(s) > 0);
++    return (s != nullptr) && (CFGetRetainCount(s) > 1 || nm_v2_uc_prohibited(s) || IOSurfaceGetUseCount(s) > 0);
+ }
+ // S18 F152: "owned, or an orphan inside its grace" - what the idle-cache rules below ask instead of the bare owner test.
+ // With nm-impkeep=0 (or outside WindowServer) it is exactly nm_v2_iosurface_has_external_owner.
+@@ -10869,6 +10872,7 @@ static void nm_v2_register_spi_protocols(void);
+     BOOL _isImmutableGpuRo; // #912 P0-1: inherited from immutable-RO parent buffer (blocks BOTH GPU & CPU writes)
+     BOOL _aliasable;
+     BOOL _iosurfaceUseCounted;
++    BOOL _iosurfaceMetalDrawable;  // nm-usecount: _iosurface is a CAMetalLayer drawable (read once, WindowServer only)
+     BOOL _isBufferShadow;
+     NSUInteger _bufShadowOrigBpr;
+     NSUInteger _bufShadowLastRowBytes;
+@@ -13030,19 +13034,25 @@ static NmWsCapDecision nm_v2_ws_capture_decide_now(void);   // defined with the
+ // nm_surface_use_count.h): in WindowServer every IOSurface a command buffer reads (also the source of a copy the CPU
+ // does at the submission) holds one use count from -commit / -commitAndWaitUntilSubmitted (or the submission) until the
+ // buffer has finished, failed or gone away, and never longer than 40 ms. WindowServer decides by IOSurfaceIsInUse()
+-// when a picture may be drawn into again: a CPU-painted window asks before it draws, and CAMetalLayer leaves the count
+-// of its drawables to WindowServer, which asks before it gives a drawable back; so Metal-drawn windows are covered too,
+-// they are the main case. WindowServer does not look again at a drawable it skipped, so the hold ends after 40 ms at
+-// the latest (lowered_late), before the display stops waiting for the GPU. Surfaces made with
++// when a picture may be drawn into again; a CPU-painted window asks before it draws. WindowServer looks again at a
++// picture it skipped only when something on that display is updated, and the display waits 50 ms for the GPU, so the
++// hold ends after 40 ms at the latest (lowered_late). Metal windows are not held: a texture WindowServer makes of a
++// CAMetalLayer drawable (the surface name QuartzCore gives it, read once when the texture is made) gives no surface
++// (metal_skipped). Nobody else counts a drawable, and the app's next write to it is GPU work that the one GPU ring runs
++// after our read anyway; a hold could only make WindowServer skip the drawable, and a late completion could then stop
++// a Metal window on a still screen until something else on that display is updated. This relies on the one GPU ring
++// in submission order; with a second ring or preemption it must be looked at again. Surfaces made with
+ // kIOSurfaceProhibitUseCount are never touched (prohibited). Built in (1); off: boot word nm-usecount=0 or
+ // NATIVE_METAL_DISABLE_USECOUNT=1. Not in other processes. One line every 10 s in WindowServer:
+ //   nmv2-usecount raised=<n> lowered=<n> held=<n> held_max=<n> sole_holder=<n> lowered_late=<n> seed_changed=<n>
+ //                 lowered_error=<n> lowered_unretired=<n> lowered_dropped=<n> released_unraised=<n> prohibited=<n>
+-//                 underflow=<n>
+-// sole_holder counts lowered surfaces that others had in use before our raise and nobody had in use after our lower:
+-// everybody else let go while the GPU was still reading. Above 0 the hold was needed; 0 under load means it was not
+-// needed here. seed_changed is no evidence either way (an app that asks does not lock while we hold, and the seed also
+-// moves on a write lock taken without drawing). underflow must stay 0.
++//                 metal_skipped=<n> underflow=<n>
++// sole_holder counts lowered surfaces that others had in use before our raise and nobody had in use after our lower.
++// It speaks only for CPU-painted windows, and only as the difference between two phases (with and without a window
++// that repaints): a picture WindowServer reads in every frame and nobody else counts adds to it in every phase, so read
++// alone it proves nothing. seed_changed is no evidence either way (an app that asks does not lock while we hold, and
++// the seed also moves on a write lock taken without drawing). metal_skipped counts texture reads of CAMetalLayer
++// drawables that were not held. underflow must stay 0.
+ static bool nm_v2_usecount_on(void) {
+     static const bool on = nm_v2_is_window_server_proc() &&
+                            nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_USECOUNT", "nm-usecount=0");
+@@ -13061,23 +13071,47 @@ static void nm_v2_uc_log_maybe(uint64_t nowNs) {
+     os_log(nm_v2_os_log(),
+            "nmv2-usecount raised=%llu lowered=%llu held=%llu held_max=%llu sole_holder=%llu lowered_late=%llu "
+            "seed_changed=%llu lowered_error=%llu lowered_unretired=%llu lowered_dropped=%llu released_unraised=%llu "
+-           "prohibited=%llu underflow=%llu",
++           "prohibited=%llu metal_skipped=%llu underflow=%llu",
+            (unsigned long long)b.raised, (unsigned long long)b.lowered, (unsigned long long)b.held,
+            (unsigned long long)b.held_max, (unsigned long long)b.sole_holder, (unsigned long long)b.lowered_late,
+            (unsigned long long)b.seed_changed, (unsigned long long)b.lowered_error,
+            (unsigned long long)b.lowered_unretired, (unsigned long long)b.lowered_dropped,
+            (unsigned long long)b.released_unraised, (unsigned long long)b.prohibited,
+-           (unsigned long long)b.underflow);
++           (unsigned long long)b.metal_skipped, (unsigned long long)b.underflow);
+ }
+-// The IOSurface behind a texture (its view parents, or the buffer it aliases), or nullptr.
++// The IOSurface behind a texture (its view parents, or the buffer it aliases) to hold, or nullptr. A CAMetalLayer
++// drawable gives nullptr (counted as metal_skipped).
+ static inline IOSurfaceRef nm_v2_texture_use_surface(NMV2Texture *tex) {
+     for (int depth = 0; tex && depth < 8; ++depth) {
+-        if (tex->_iosurface) return tex->_iosurface;
++        if (tex->_iosurface) {
++            IOSurfaceRef s =
++                (IOSurfaceRef)nm_uc_hold_surface(tex->_iosurface, tex->_iosurfaceMetalDrawable ? true : false);
++            if (!s) {
++                os_unfair_lock_lock(&gNmUcLock);
++                nm_uc_note_metal_skipped(&gNmUcBal, 1);
++                os_unfair_lock_unlock(&gNmUcLock);
++            }
++            return s;
++        }
+         if (tex->_parentBuffer && tex->_parentBuffer->_iosurface) return tex->_parentBuffer->_iosurface;
+         tex = tex->_parentTexture;
+     }
+     return nullptr;
+ }
++// nm-usecount, read once when WindowServer makes a texture of an IOSurface: true when its name is the one QuartzCore
++// gives a CAMetalLayer drawable. No name, another name, or an error reading it: false, the surface is held as before.
++static bool nm_v2_uc_metal_drawable(IOSurfaceRef s) {
++    if (!s || !nm_v2_usecount_on()) return false;
++    CFTypeRef v = IOSurfaceCopyValue(s, kIOSurfaceName);
++    if (!v) return false;
++    bool drawable = false;
++    char name[sizeof(kNmUcMetalDrawableName) + 1];
++    if (CFGetTypeID(v) == CFStringGetTypeID() &&
++        CFStringGetCString((CFStringRef)v, name, (CFIndex)sizeof(name), kCFStringEncodingUTF8))
++        drawable = nm_uc_name_is_metal_drawable(name);
++    CFRelease(v);
++    return drawable;
++}
+ // A surface made with kIOSurfaceProhibitUseCount: IOSurface.framework aborts the process on any use-count call for it
+ // (IOSurfaceIsInUse included), so it is never collected. IOSurfaceGetProhibitUseCount is looked up at run time.
+ static bool nm_v2_uc_prohibited(IOSurfaceRef s) {
+@@ -16290,6 +16324,7 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+     pinTransferred = YES;
+     view->_iosurface = _iosurface;
+     if (view->_iosurface) CFRetain(view->_iosurface);
++    view->_iosurfaceMetalDrawable = _iosurfaceMetalDrawable;
+     view->_iosurfacePlane = _iosurfacePlane;
+     view->_iosurfaceShadowRoot = _iosurfaceShadowRoot;
+     view->_plane1ShadowRoot = _plane1ShadowRoot;
+@@ -22735,6 +22770,10 @@ static BOOL nm_v2_ws_commit_offload_ok(BOOL hasRtSubmitExecutor) {
+         }
+     }
+     if (n == 0) return;
++    // Booked before the timer starts, so the timer's lower can never be booked first.
++    os_unfair_lock_lock(&gNmUcLock);
++    nm_uc_note_raise(&gNmUcBal, n);
++    os_unfair_lock_unlock(&gNmUcLock);
+     // The hold limit: after 40 ms the count goes back even if the GPU has not finished (lowered_late); a later end of
+     // this buffer then does nothing. The timer holds the buffer weakly, so a freed buffer (dealloc ended it) has none.
+     __weak NMV2CommandBuffer *weakSelf = self;
+@@ -22743,9 +22782,6 @@ static BOOL nm_v2_ws_commit_offload_ok(BOOL hasRtSubmitExecutor) {
+         NMV2CommandBuffer *cb = weakSelf;
+         if (cb) [cb _ucEnd:NM_UC_END_LATE];
+     });
+-    os_unfair_lock_lock(&gNmUcLock);
+-    nm_uc_note_raise(&gNmUcBal, n);
+-    os_unfair_lock_unlock(&gNmUcLock);
+     nm_v2_uc_log_maybe(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+ }
+ // nm-usecount: every way out (completion, failure, dealloc, the 40 ms hold limit) calls this; only the first call of a
+@@ -36715,6 +36751,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+         tex->_desc = [desc copy];
+         CFRetain(iosurface);
+         tex->_iosurface = iosurface;
++        tex->_iosurfaceMetalDrawable = nm_v2_uc_metal_drawable(iosurface) ? YES : NO;
+         tex->_iosurfacePlane = plane;
+         tex->_bytesPerRow = bpr;
+         tex->_plane1BytesPerRow = plane1Bpr;
+@@ -36892,6 +36929,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+     tex->_desc = [desc copy];
+     CFRetain(iosurface);
+     tex->_iosurface = iosurface;
++    tex->_iosurfaceMetalDrawable = nm_v2_uc_metal_drawable(iosurface) ? YES : NO;
+     tex->_iosurfacePlane = plane;
+     tex->_bytesPerRow = activeGpuBpr;
+     tex->_plane1BytesPerRow = activePlane1GpuBpr;
+@@ -37021,6 +37059,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+         tex->_desc = [desc copy];
+         CFRetain(iosurface);
+         tex->_iosurface = iosurface;
++        tex->_iosurfaceMetalDrawable = nm_v2_uc_metal_drawable(iosurface) ? YES : NO;
+         tex->_iosurfacePlane = plane;
+         tex->_bytesPerRow = bpr;
+         tex->_bytesPerImage = (NSUInteger)sliceAccessible;
+@@ -37065,6 +37104,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+     tex->_desc = [desc copy];
+     CFRetain(iosurface);
+     tex->_iosurface = iosurface;
++    tex->_iosurfaceMetalDrawable = nm_v2_uc_metal_drawable(iosurface) ? YES : NO;
+     tex->_iosurfacePlane = plane;
+     tex->_bytesPerRow = (NSUInteger)sr->_shadowBpr;
+     tex->_bytesPerImage = (NSUInteger)sr->_shadowViewBytes;
+diff --git a/objc/NativeAdrenoMetalV2/nm_surface_use_count.h b/objc/NativeAdrenoMetalV2/nm_surface_use_count.h
+index cb28bb1..64ca013 100644
+--- a/objc/NativeAdrenoMetalV2/nm_surface_use_count.h
++++ b/objc/NativeAdrenoMetalV2/nm_surface_use_count.h
+@@ -2,18 +2,30 @@
+ // WindowServer IOSurface use count while the GPU reads (word nm-usecount, built in; off with nm-usecount=0 or
+ // NATIVE_METAL_DISABLE_USECOUNT=1).
+ //
+-// WindowServer decides by IOSurfaceIsInUse() when a picture may be drawn into again: a CPU-painted window asks before it
+-// draws, and CAMetalLayer leaves the use count of its drawables to WindowServer, which asks before it gives a drawable
+-// back to the app. So Metal-drawn windows are the main case, not an exception. WindowServer gives its own count back
+-// when its next update is prepared and drops its texture when its command buffer is scheduled, not when the GPU has
+-// finished. So in WindowServer, every IOSurface that a command buffer reads holds one use count from -commit (or, for
+-// a buffer the driver submits itself, the submission) until the buffer has finished on the GPU, failed, or gone away
+-// unsubmitted, but never longer than kNmUseCountHoldLimitNs: WindowServer asks only at two moments (the frame reported
+-// done, the next frame of that window prepared) and does not look again at a drawable it skipped, so a hold past the
+-// display's own 50 ms wait could leave a Metal window without a free drawable. Method of
+-// mccding/Snapdragon8Elite-Hackintosh commit 17ff3d2c2b, metal-v2/stage4-tools/patch-surface-use-count.py (MIT, per
+-// in-flight command buffer part only), written fresh for this driver's access recorder. Pure rules, shared by the
+-// front end and its host test.
++// WindowServer decides by IOSurfaceIsInUse() when a picture may be drawn into again: a CPU-painted window asks before
++// it draws. WindowServer gives its own count back when its next update is prepared and drops its texture when its
++// command buffer is scheduled, not when the GPU has finished. So in WindowServer, every IOSurface that a command buffer
++// reads holds one use count from -commit (or, for a buffer the driver submits itself, the submission) until the buffer
++// has finished on the GPU, failed, or gone away unsubmitted, but never longer than kNmUseCountHoldLimitNs: WindowServer
++// asks when the frame is reported done and when the next frame of that window is prepared, and looks again only when
++// something on that display is updated; the display waits 50 ms for the GPU, so the hold ends after 40 ms at the
++// latest.
++//
++// Metal windows are not held. A CAMetalLayer drawable is known by the name QuartzCore gives its surface
++// (kNmUcMetalDrawableName), read once when WindowServer makes a texture of the surface; such a texture gives no surface
++// to hold (nm_uc_hold_surface), and its reads are counted (metal_skipped). No name, or an error reading it: the surface
++// is held like any other. Why: nobody counts a drawable (the app's Metal queue takes no count for CAMetalLayer's
++// drawables, and WindowServer's texture of it takes none either), but WindowServer asks IOSurfaceIsInUse() before it
++// gives a replaced drawable back to the app, so our hold could only make it skip the drawable. The app's next write to
++// the drawable is GPU work, and the GPU runs every process's work on its one ring in submission order, so that write
++// starts after our read has finished anyway. A late completion, on the other hand, could leave the window without a
++// free drawable until something else on that display is updated: on a still screen the window would stand still. This
++// relies on the one GPU ring in submission order; with a second ring or preemption it must be looked at again. An app
++// that writes into its drawable with the CPU is not protected, as without the hold.
++//
++// Method of mccding/Snapdragon8Elite-Hackintosh commit 17ff3d2c2b, metal-v2/stage4-tools/patch-surface-use-count.py
++// (MIT, per in-flight command buffer part only), written fresh for this driver's access recorder. Pure rules, shared
++// by the front end and its host test.
+ //
+ // Per command buffer: surfaces are collected while it is open (each once, CFRetained; a surface created with
+ // kIOSurfaceProhibitUseCount is skipped, because any use-count call on it, IOSurfaceIsInUse included, aborts the
+@@ -22,13 +34,15 @@
+ // Every later call does nothing, so each raise has exactly one lower.
+ //
+ // What the counters can show: sole_holder counts lowered surfaces that others (anyone, including another command
+-// buffer of ours) had in use before our raise and nobody had in use after our lower, i.e. everybody else let go while
+-// the GPU was still reading: above 0 the hold was needed; 0 under load means it was never needed here. seed_changed
+-// cannot show that: an app that asks IOSurfaceIsInUse() does not lock the picture while we hold it, and the seed also
+-// moves on a write lock taken without drawing.
++// buffer of ours) had in use before our raise and nobody had in use after our lower. It speaks only for CPU-painted
++// windows, and only as the difference between two phases (with and without a window that repaints): a picture that
++// WindowServer reads in every frame and nobody else counts adds to it in every phase, so read alone it proves nothing.
++// seed_changed cannot show the need either: an app that asks IOSurfaceIsInUse() does not lock the picture while we
++// hold it, and the seed also moves on a write lock taken without drawing.
+ #ifndef NM_SURFACE_USE_COUNT_H
+ #define NM_SURFACE_USE_COUNT_H
+ 
++#include <stddef.h>
+ #include <stdint.h>
+ 
+ static constexpr uint64_t kNmUseCountLogPeriodNs = 10000000000ULL;   // the nmv2-usecount line
+@@ -55,6 +69,23 @@ struct NmUcEntry {
+     bool others_at_raise;        // IOSurfaceIsInUse() said yes just before our raise
+ };
+ 
++// The name QuartzCore gives the surface of a CAMetalLayer drawable.
++static constexpr char kNmUcMetalDrawableName[] = "CAMetalLayer Display Drawable";
++
++// true only for exactly that name; no name (nullptr) or any other name is not a drawable.
++static inline bool nm_uc_name_is_metal_drawable(const char *name) {
++    if (!name) return false;
++    for (size_t i = 0;; ++i) {
++        if (name[i] != kNmUcMetalDrawableName[i]) return false;
++        if (name[i] == '\0') return true;
++    }
++}
++
++// The surface a texture read holds: none for a texture of a CAMetalLayer drawable (flag read when it was made).
++static inline const void *nm_uc_hold_surface(const void *surface, bool metal_drawable) {
++    return metal_drawable ? nullptr : surface;
++}
++
+ // A surface read may be added only while the command buffer is open.
+ static inline bool nm_uc_may_collect(NmUcState s) { return s == NM_UC_OPEN; }
+ 
+@@ -108,6 +139,7 @@ struct NmUcBalance {
+     uint64_t lowered_dropped = 0;  // lowered because the command buffer went away without completing
+     uint64_t released_unraised = 0;  // surfaces collected but never raised (never committed), released only
+     uint64_t prohibited = 0;       // surface reads skipped: made with kIOSurfaceProhibitUseCount
++    uint64_t metal_skipped = 0;    // texture reads not held: a CAMetalLayer drawable
+     uint64_t underflow = 0;        // a lower with nothing held: must stay 0
+ };
+ 
+@@ -135,6 +167,8 @@ static inline void nm_uc_note_release_unraised(NmUcBalance *b, uint64_t n) { b->
+ 
+ static inline void nm_uc_note_prohibited(NmUcBalance *b, uint64_t n) { b->prohibited += n; }
+ 
++static inline void nm_uc_note_metal_skipped(NmUcBalance *b, uint64_t n) { b->metal_skipped += n; }
++
+ // true: the hold limit of a buffer raised at raise_ns has run out at now_ns.
+ static inline bool nm_uc_hold_expired(uint64_t raise_ns, uint64_t now_ns) {
+     return now_ns >= raise_ns && now_ns - raise_ns >= kNmUseCountHoldLimitNs;
+diff --git a/objc/NativeAdrenoMetalV2/tests/nm_surface_use_count_test.cpp b/objc/NativeAdrenoMetalV2/tests/nm_surface_use_count_test.cpp
+index 3429b24..3fe8a3c 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nm_surface_use_count_test.cpp
++++ b/objc/NativeAdrenoMetalV2/tests/nm_surface_use_count_test.cpp
+@@ -1,11 +1,12 @@
+ // SPDX-License-Identifier: MIT
+ // Host test of the WindowServer surface use-count rules (nm_surface_use_count.h). A model of the driver's command
+ // buffers uses the header exactly as the front end does (collect while open, skipping surfaces made with
+-// kIOSurfaceProhibitUseCount; raise at -commit and again at the submission, only when something was collected; a 40 ms
+-// hold limit started by the raise; end on completion / error / unretired fence / device lost / drop / dealloc / hold
+-// limit), over many seeded random interleavings on a clock. Every surface's use count must end at 0, never go below 0,
+-// no command buffer may lower twice, no hold may outlive the limit, a prohibited surface's count is never touched, and
+-// sole_holder may count a surface only when our buffer really was its last holder.
++// kIOSurfaceProhibitUseCount and textures of CAMetalLayer drawables; raise at -commit and again at the submission, only
++// when something was collected; a 40 ms hold limit started by the raise; end on completion / error / unretired fence /
++// device lost / drop / dealloc / hold limit), over many seeded random interleavings on a clock. Every surface's use
++// count must end at 0, never go below 0, no command buffer may lower twice, no hold may outlive the limit, a prohibited
++// surface's count is never touched, a CAMetalLayer drawable is never collected (never retained, its count never asked
++// or changed by us), and sole_holder may count a surface only when our buffer really was its last holder.
+ #include <cstdint>
+ #include <cstdio>
+ #include <vector>
+@@ -43,6 +44,8 @@ struct Surface {
+     uint32_t seed = 0;     // IOSurface seed
+     bool prohibited = false;   // made with kIOSurfaceProhibitUseCount
+     bool aborted = false;      // a use-count call reached a prohibited surface (the process would abort)
++    bool metal_drawable = false;   // its texture is flagged as a CAMetalLayer drawable
++    bool metal_touched = false;    // we asked or changed the count of a drawable, or retained it
+     bool went_negative = false;
+ };
+ 
+@@ -68,10 +71,16 @@ struct Model {
+     explicit Model(size_t n) : surf(n) {}
+     bool in_use(Surface &s) {   // IOSurfaceIsInUse
+         if (s.prohibited) s.aborted = true;
++        if (s.metal_drawable) s.metal_touched = true;
+         return s.use > 0;
+     }
+     // -[NMV2CommandBuffer _recordCommandAccesses:] (or a CPU copy at submission) with a read of an IOSurface
+     void collect(Cb &cb, size_t i) {
++        // nm_v2_texture_use_surface: a texture of a CAMetalLayer drawable gives no surface
++        if (!nm_uc_hold_surface(&surf[i], surf[i].metal_drawable)) {
++            nm_uc_note_metal_skipped(&bal, 1);
++            return;
++        }
+         bool have = false;
+         for (const NmUcEntry &x : cb.e)
+             if (x.surface == &surf[i]) have = true;
+@@ -79,6 +88,7 @@ struct Model {
+         if (c == NM_UC_COLLECT_PROHIBITED) nm_uc_note_prohibited(&bal, 1);
+         if (c != NM_UC_COLLECT_ADD) return;
+         surf[i].refs++;   // CFRetain
++        if (surf[i].metal_drawable) surf[i].metal_touched = true;
+         cb.e.push_back(NmUcEntry{&surf[i], 0u, false});
+         cb.alone.push_back(false);
+     }
+@@ -89,6 +99,7 @@ struct Model {
+             Surface *s = (Surface *)x.surface;
+             x.others_at_raise = in_use(*s);
+             if (s->prohibited) s->aborted = true;
++            if (s->metal_drawable) s->metal_touched = true;
+             s->use++;   // IOSurfaceIncrementUseCount
+             x.seed_at_raise = s->seed;
+         }
+@@ -117,6 +128,7 @@ struct Model {
+                 if (s->use == 1) alone[k] = true;
+                 if (s->seed != snap[k].seed_at_raise) changed++;
+                 if (s->prohibited) s->aborted = true;
++                if (s->metal_drawable) s->metal_touched = true;
+                 s->use--;   // IOSurfaceDecrementUseCount
+                 if (s->use < 0) s->went_negative = true;
+                 if (nm_uc_sole_holder(snap[k].others_at_raise, in_use(*s))) {
+@@ -156,13 +168,15 @@ struct Model {
+ struct Totals {
+     uint64_t rounds = 0, steps = 0, cbs = 0, raised = 0, completed = 0, failed = 0, unretired = 0, lost = 0,
+              dropped_open = 0, dropped_raised = 0, dealloc_after_end = 0, held_max = 0, done_before_limit = 0,
+-             done_at_limit = 0, done_after_limit = 0, late = 0, sole = 0, prohibited = 0, timer_noops = 0;
++             done_at_limit = 0, done_after_limit = 0, late = 0, sole = 0, prohibited = 0, metal_skipped = 0,
++             timer_noops = 0;
+ };
+ 
+ void run_round(uint64_t seed, Totals &t) {
+     Rng r{seed};
+     Model m(12);
+     m.surf[11].prohibited = true;   // one surface made with kIOSurfaceProhibitUseCount
++    m.surf[10].metal_drawable = true;   // one CAMetalLayer drawable (WindowServer's own take and give still reach it)
+     std::vector<Cb> live;
+     const int steps = 4000;
+     auto complete = [&](Cb &cb) {
+@@ -242,6 +256,10 @@ void run_round(uint64_t seed, Totals &t) {
+         for (Cb &cb : live) m.note_alone(cb);
+         for (const Surface &s : m.surf)
+             if (s.use < 0 || s.went_negative || s.aborted) { check(false, "use count below 0, or prohibited touched"); return; }
++        if (m.surf[10].metal_touched || m.surf[10].refs != 1 || m.surf[10].use != m.surf[10].ws) {
++            check(false, "a CAMetalLayer drawable is never collected");
++            return;
++        }
+     }
+     // Teardown: every buffer still alive ends one way or another; WindowServer gives its counts back.
+     while (!live.empty()) {
+@@ -250,12 +268,14 @@ void run_round(uint64_t seed, Totals &t) {
+     }
+     for (size_t i = 0; i < m.surf.size(); ++i)
+         while (m.surf[i].ws > 0) m.ws_give(i);
+-    bool zero = true, refs = true, untouched = true;
++    bool zero = true, refs = true, untouched = true, drawable = true;
+     for (const Surface &s : m.surf) {
+         zero = zero && s.use == 0 && !s.went_negative;
+         refs = refs && s.refs == 1;
+         untouched = untouched && !s.aborted;
++        drawable = drawable && !s.metal_touched;
+     }
++    check(drawable, "a CAMetalLayer drawable is never collected, retained, asked or counted by us");
+     check(zero, "every surface's use count ends at 0 and never went below 0");
+     check(refs, "every CFRetain has its CFRelease");
+     check(untouched, "no use-count call on a prohibited surface");
+@@ -269,6 +289,7 @@ void run_round(uint64_t seed, Totals &t) {
+     t.late += m.late_wins;
+     t.sole += m.bal.sole_holder;
+     t.prohibited += m.bal.prohibited;
++    t.metal_skipped += m.bal.metal_skipped;
+     t.timer_noops += m.timer_noops;
+     t.rounds++;
+     t.steps += steps;
+@@ -401,12 +422,47 @@ int main() {
+         check(b.st == NM_UC_OPEN && m.bal.raised == 1 && !m.surf[0].aborted,
+               "a buffer that only read a prohibited surface raises nothing");
+     }
++    // A CAMetalLayer drawable: known by its surface name only, never collected.
++    {
++        check(nm_uc_name_is_metal_drawable(kNmUcMetalDrawableName) &&
++                  nm_uc_name_is_metal_drawable("CAMetalLayer Display Drawable") &&
++                  !nm_uc_name_is_metal_drawable(nullptr) && !nm_uc_name_is_metal_drawable("") &&
++                  !nm_uc_name_is_metal_drawable("CAMetalLayer Display") &&
++                  !nm_uc_name_is_metal_drawable("CAMetalLayer Display Drawable ") &&
++                  !nm_uc_name_is_metal_drawable("cametallayer display drawable") &&
++                  !nm_uc_name_is_metal_drawable("IOSurface"),
++              "only the exact drawable name marks a drawable; no name is held as before");
++        int x = 0;
++        check(nm_uc_hold_surface(&x, false) == &x && nm_uc_hold_surface(&x, true) == nullptr,
++              "a flagged texture gives no surface to hold");
++        Model m(2);
++        m.surf[0].metal_drawable = true;
++        Cb a;
++        m.collect(a, 0);
++        m.collect(a, 0);
++        m.collect(a, 1);
++        check(a.e.size() == 1 && m.bal.metal_skipped == 2 && m.bal.prohibited == 0,
++              "a drawable is never collected, each read counted as metal_skipped");
++        m.raise(a);
++        m.now += kNmUseCountHoldLimitNs;
++        m.fire_timer(a);
++        m.end(a, NM_UC_END_COMPLETED);
++        check(!m.surf[0].metal_touched && m.surf[0].use == 0 && m.surf[0].refs == 1 && m.surf[1].use == 0 &&
++                  m.surf[1].refs == 1 && m.bal.raised == 1 && m.bal.lowered == 1,
++              "the drawable's count and references are never touched, the other surface is held and given back");
++        Cb b;
++        m.collect(b, 0);
++        m.raise(b);
++        m.end(b, NM_UC_END_DROPPED);
++        check(b.st == NM_UC_DONE && m.bal.raised == 1 && m.bal.released_unraised == 0 && !m.surf[0].metal_touched,
++              "a buffer that only read a drawable raises nothing and holds nothing");
++    }
+     // Seeded random interleavings.
+     Totals t;
+     for (uint64_t seed = 1; seed <= 300; ++seed) run_round(seed * 0x2545f4914f6cdd1dULL, t);
+     check(t.completed > 0 && t.failed > 0 && t.unretired > 0 && t.lost > 0 && t.dropped_open > 0 &&
+               t.dropped_raised > 0 && t.done_before_limit > 0 && t.done_at_limit > 0 && t.done_after_limit > 0 &&
+-              t.late > 0 && t.sole > 0 && t.prohibited > 0 && t.timer_noops > 0,
++              t.late > 0 && t.sole > 0 && t.prohibited > 0 && t.metal_skipped > 0 && t.timer_noops > 0,
+           "every way out was exercised");
+     if (g_fail) {
+         std::fprintf(stderr, "FAIL: %d of %d check(s)\n", g_fail, g_checks);
+@@ -416,14 +472,15 @@ int main() {
+                 "(%llu raised; ends: %llu completed, %llu failed, %llu unretired, %llu device lost, %llu dropped open, "
+                 "%llu dropped raised, %llu dealloc after the end); completions %llu before the 40 ms limit, %llu at it, "
+                 "%llu after it; %llu ended by the limit (lowered_late), %llu timers after the end did nothing; "
+-                "sole_holder %llu; %llu prohibited reads skipped; every use count back at 0, never below 0, no double "
+-                "lower, no hold past 40 ms, most held at once %llu\n",
++                "sole_holder %llu; %llu prohibited reads skipped; %llu CAMetalLayer drawable reads not held; every use "
++                "count back at 0, never below 0, no double lower, no hold past 40 ms, most held at once %llu\n",
+                 g_checks, (unsigned long long)t.rounds, (unsigned long long)t.steps, (unsigned long long)t.cbs,
+                 (unsigned long long)t.raised, (unsigned long long)t.completed, (unsigned long long)t.failed,
+                 (unsigned long long)t.unretired, (unsigned long long)t.lost, (unsigned long long)t.dropped_open,
+                 (unsigned long long)t.dropped_raised, (unsigned long long)t.dealloc_after_end,
+                 (unsigned long long)t.done_before_limit, (unsigned long long)t.done_at_limit,
+                 (unsigned long long)t.done_after_limit, (unsigned long long)t.late, (unsigned long long)t.timer_noops,
+-                (unsigned long long)t.sole, (unsigned long long)t.prohibited, (unsigned long long)t.held_max);
++                (unsigned long long)t.sole, (unsigned long long)t.prohibited, (unsigned long long)t.metal_skipped,
++                (unsigned long long)t.held_max);
+     return 0;
+ }
+diff --git a/tools/nm-gpubench/README.md b/tools/nm-gpubench/README.md
+index 824a784..6e96bcb 100644
+--- a/tools/nm-gpubench/README.md
++++ b/tools/nm-gpubench/README.md
+@@ -30,10 +30,10 @@ Defaults: `--iters 60`, `--warmup 5`. Run it where the process can open a Metal
+ | `optc_boundary_sentinel` | no | 61×57 linear BGRA8 target in a buffer with padded rows (≥40 B per row), 256 B (aligned) before and 256 B after, all filled with canary bytes; a full pass, then scissored odd strips at the right and bottom edges, a 2×2 corner, a viewport touching the right and bottom edges, and an 11×11 blit into the bottom-right corner | canary bytes untouched (`corrupted/total`); image pixels against the CPU value, tolerance 2 |
+ | `optc_rt_sentinel` | no | same layout; clear-only pass, full blend, framebuffer-fetch passes, and opaque writes to the top row and the last column | same |
+ | `mipcheck` | with `--mip-frames N` | Private 256×256 RGBA8 texture with its 9 levels; one command buffer fills every level by a blit from a buffer, a second reads every level texel by texel through a compute shader (`texture.read(coord, level)`); with `--mip-frames N`, N timed frames of one 1024×1024 BGRA8 pass whose full-screen triangle samples all 9 levels (trilinear, level chosen by the x position) | every texel of every level against the value written (exact; a texel the read never wrote counts as wrong); wrong texels per level, and the status and error of both command buffers. The timed frames are valid only with the default (`NM_A840_UBWC_MIP` unset or 0): with the gate open the upload fails and the frames sample a texture that was never filled |
+-| `scanoutubwc` | yes (only with `--only scanoutubwc`) | 3392×2400 BGRA8 (the built-in panel); one Clear+Store pass of 4 full-screen draws per frame. Contents generated in the shader from the pixel position: `flat` (one colour per layer, best case), `desktop` (about a third each of large flat panels, a smooth wallpaper gradient and text: 1-2 px strokes in 8×16 cells, the same text in every layer, with margins, empty lines, word gaps and ragged line ends), `noise` (a different value per pixel, worst case). Blending: fixed-function 50% (`ff`) and framebuffer fetch (`fetch`, `[[color(0)]]`, same picture). Targets: `compressed` (Private, UBWC by the driver), `iosurface` (linear IOSurface 'BGRA' as WindowServer allocates, `newTextureWithDescriptor:iosurface:plane:0`), `buffer` (linear, buffer-backed). Each target is timed in two blocks per content and blend (order compressed, iosurface, buffer, buffer, iosurface, compressed, `--iters`/2 each); its time is the mean of the two block medians. Before the contents, each target's empty frame (the same pass, clear only, no draws) is timed the same way; its time is subtracted before the ratios, labelled "submit to completion, minus empty frame" (gpu_ms is submit to completion, not true GPU time). stderr: per target the time minus the empty frame, both block medians, p95, the pass path of the content and of the empty frame (tile memory or system memory, and UBWC passes, from the NativeMetal emitter counters when the plug-in exports them, else `path unknown`), the ratios compressed/iosurface and compressed/buffer, then `SCANOUT-UBWC worth=yes|no|not measured` with both desktop ratios (see below). The timing table shows the compressed target, desktop content | flat: all targets against the CPU value, tolerance 2; desktop and noise: the three targets against each other, exact |
++| `scanoutubwc` | yes (only with `--only scanoutubwc`) | 3392×2400 BGRA8 (the built-in panel); one Clear+Store pass of 4 full-screen draws per frame. Contents generated in the shader from the pixel position: `flat` (one colour per layer, best case), `desktop` (about a third each of large flat panels, a smooth wallpaper gradient and text: 1-2 px strokes in 8×16 cells, the same text in every layer, with margins, empty lines, word gaps and ragged line ends), `noise` (a different value per pixel, worst case). Blending: fixed-function 50% (`ff`) and framebuffer fetch (`fetch`, `[[color(0)]]`, same picture). Targets: `compressed` (Private, UBWC by the driver), `iosurface` (linear IOSurface 'BGRA' as WindowServer allocates, `newTextureWithDescriptor:iosurface:plane:0`), `buffer` (linear, buffer-backed). Each target is timed in two blocks per content and blend (order compressed, iosurface, buffer, buffer, iosurface, compressed, `--iters`/2 each); its time is the mean of the two block medians. Before the contents, each target's empty frame (the same pass, clear only, no draws) is timed the same way; its time is subtracted before the ratios, labelled "submit to completion, minus empty frame" (gpu_ms is submit to completion, not true GPU time). stderr: per target the time minus the empty frame, both block medians, p95, the pass path of the content and of the empty frame (tile memory or system memory, and UBWC passes, from the NativeMetal emitter counters when the plug-in exports them, else `path unknown`), the ratios compressed/iosurface and compressed/buffer, then `SCANOUT-UBWC provisional worth=yes|no|not measured` with both desktop ratios (see below; only `--scanout-compare` prints the final `SCANOUT-UBWC worth=`). The timing table shows the compressed target, desktop content | flat: all targets against the CPU value, tolerance 2; desktop and noise: the three targets against each other, exact |
+ | `fetch_blend_order` | no | 512×512 BGRA8; one pass, ONE draw of 256 large overlapping right triangles, programmable blend `out = fb·0.5 + c_tri·0.5` with a flat per-triangle colour | all pixels against the triangles applied in submission order, tolerance 2; 5 repetitions, worst one reported |
+ 
+-Verdict (`scanout_verdict.h`, the same rule for the single run and for `--scanout-compare PLAIN.json NOUBWC.json`): WindowServer draws in system memory and its passes read their target, so run both runs with `NATIVE_METAL_FORCE_SYSMEM=1` (its value is stored in the JSON). `worth=yes` only when the desktop ratio compressed/iosurface is at most 0.5 for fixed-function AND for framebuffer-fetch blending; `no` otherwise; `not measured`, with every reason, unless: `NATIVE_METAL_DISABLE_UBWC` is unset in the plain run (and 1 in the second run); the desktop content frames and the empty frames of the compressed and the IOSurface target all report system memory; the UBWC pass counter is known and says 1 for the compressed and 0 for the IOSurface target (0 and 0 in the second run); the pictures agree; the two blocks of each target agree within 10 %; both ratios are finite, and the second run's own ratios lie within 0.9 to 1.1. The ratio covers writing the target only, not a whole WindowServer frame. For true GPU time per pass, a separate run with `NATIVE_METAL_PROFILE_PASSES=1` prints the driver's `[NM-PROF` lines; in that run the scene's own times and ratios are void.
++Verdict (`scanout_verdict.h`, the same rule for the single run and for `--scanout-compare PLAIN.json NOUBWC.json`): WindowServer draws in system memory and its passes read their target, so run both runs with `NATIVE_METAL_FORCE_SYSMEM=1` (its value is stored in the JSON). `worth=yes` only when the desktop ratio compressed/iosurface is at most 0.5 for fixed-function AND for framebuffer-fetch blending; `no` above 0.5; `not measured`, with every reason, unless: `NATIVE_METAL_DISABLE_UBWC` is unset in the plain run (and 1 in the second run); the desktop content frames and the empty frames of the compressed and the IOSurface target all report system memory; the UBWC pass counter is known and says 1 for the compressed and 0 for the IOSurface target (0 and 0 in the second run); the pictures agree; the two blocks of each target agree within 10 %; in every desktop content block of the compressed and the IOSurface target, p75 minus p25 is at most 10 % of the block's median (a wider spread means something else was drawing: run the bench with nothing else on the screen); both ratios are finite, and the second run's own ratios lie within 0.9 to 1.1. The ratio covers writing the target only, not a whole WindowServer frame. For true GPU time per pass, a separate run with `NATIVE_METAL_PROFILE_PASSES=1` prints the driver's `[NM-PROF` lines; in that run the scene's own times and ratios are void.
+ 
+ Notes on the references:
+ 
+diff --git a/tools/nm-gpubench/nm_gpubench.mm b/tools/nm-gpubench/nm_gpubench.mm
+index 080240d..50ee246 100644
+--- a/tools/nm-gpubench/nm_gpubench.mm
++++ b/tools/nm-gpubench/nm_gpubench.mm
+@@ -268,7 +268,7 @@ struct JV {
+ 
+ struct Stats {
+     size_t n = 0;
+-    double p50 = NAN, p95 = NAN, p99 = NAN, mean = NAN, min = NAN, max = NAN;
++    double p25 = NAN, p50 = NAN, p75 = NAN, p95 = NAN, p99 = NAN, mean = NAN, min = NAN, max = NAN;
+ };
+ 
+ Stats computeStats(std::vector<double> v) {
+@@ -283,7 +283,7 @@ Stats computeStats(std::vector<double> v) {
+     };
+     double sum = 0;
+     for (double x : v) sum += x;
+-    s.p50 = rank(50); s.p95 = rank(95); s.p99 = rank(99);
++    s.p25 = rank(25); s.p50 = rank(50); s.p75 = rank(75); s.p95 = rank(95); s.p99 = rank(99);
+     s.mean = sum / (double)v.size();
+     s.min = v.front(); s.max = v.back();
+     return s;
+@@ -1487,7 +1487,8 @@ struct MipCheck : Scenario {
+ // same picture). Time per frame: GPUStartTime to GPUEndTime as the driver reports it, i.e. submit to completion, not
+ // true GPU time. Per content and blend kind the targets are timed in two blocks, in the order compressed, iosurface,
+ // buffer, buffer, iosurface, compressed with --iters/2 each; a target's time is the mean of its two block medians, and
+-// two blocks of one target that differ by more than 10 % make the result "not measured". Each target's empty frame
++// two blocks of one target that differ by more than 10 % make the result "not measured", and so does a desktop content
++// block whose p75 minus p25 is more than 10 % of its median (something else was drawing). Each target's empty frame
+ // (the same pass, clear only, no draws) is timed the same way first and subtracted before the ratios.
+ // Pass path: when the NativeMetal plug-in's emitter counters can be looked up in the process
+ // (nm_pm4_a8xx_get_pass_emit_stats, nm_pm4_a8xx_get_a840_ubwc_passes), one untimed frame per target and per content
+@@ -1496,12 +1497,14 @@ struct MipCheck : Scenario {
+ // WindowServer draws in system memory, so run the scene with NATIVE_METAL_FORCE_SYSMEM=1 (the driver honours it in
+ // every process); the value is recorded. The verdict (scanout_verdict.h, the same rule for this single run and for
+ // --scanout-compare with a NATIVE_METAL_DISABLE_UBWC=1 run):
+-//   SCANOUT-UBWC worth=yes|no|not measured   from the desktop content, compressed / iosurface, fixed-function AND
+-//                                            framebuffer fetch (WindowServer's passes read their target)
++//   SCANOUT-UBWC provisional worth=yes|no|not measured   (this single run; --scanout-compare prints the final
++//                                                        SCANOUT-UBWC worth=) from the desktop content, compressed /
++//                                                        iosurface, fixed-function AND framebuffer fetch
++//                                                        (WindowServer's passes read their target)
+ // yes only when both ratios are at most 0.5; "not measured" unless every content and empty frame the ratios use ran in
+ // system memory, the pass counter says 1 UBWC pass for the compressed and 0 for the IOSurface target, the pictures
+-// agree and the blocks agree. The ratio covers writing the target only, not a whole WindowServer frame. The scene is
+-// heavy (about 1,500 submissions at panel size), so it runs only when --only names it.
++// agree and the blocks agree and are quiet. The ratio covers writing the target only, not a whole WindowServer frame.
++// The scene is heavy (about 1,500 submissions at panel size), so it runs only when --only names it.
+ // Correctness: flat against the CPU value (tolerance 2) on all targets; desktop and noise: the three targets against
+ // each other (exact).
+ 
+@@ -1629,7 +1632,8 @@ struct ScanoutUbwc : Scenario {
+                "IOSurface ('BGRA', WindowServer's screen-buffer kind) and a linear buffer-backed texture, two blocks "
+                "per target; pass path of every content and empty frame from the plug-in's emitter counters; an empty "
+                "frame per target (the same pass, clear only, no draws) is subtracted before the ratios (submit to "
+-               "completion, minus empty frame); SCANOUT-UBWC worth=yes only when the desktop ratios compressed/"
++               "completion, minus empty frame); SCANOUT-UBWC provisional worth= for this run, the final worth= from "
++               "--scanout-compare: yes only when the desktop ratios compressed/"
+                "iosurface of fixed-function AND framebuffer fetch are both <= 0.5 in system memory "
+                "(NATIVE_METAL_FORCE_SYSMEM=1), otherwise no or not measured; runs only with --only scanoutubwc";
+     }
+@@ -1750,6 +1754,7 @@ struct ScanoutUbwc : Scenario {
+         double block[NT][2];
+         double time[NT];     // mean of the two block medians
+         bool stable[NT];     // the two blocks agree within 10 %
++        bool quiet[NT] = {true, true, true};   // p75 - p25 of each block within 10 % of its median
+     };
+     Timed timeBlocks(Ctx &c, const Config &half, const std::function<void(id<MTLCommandBuffer>, int)> &enc) {
+         Timed tm;
+@@ -1757,7 +1762,9 @@ struct ScanoutUbwc : Scenario {
+         int k[NT] = {0, 0, 0};
+         for (int t : kOrder) {
+             std::vector<Sample> part = runTimed(c, half, [&](id<MTLCommandBuffer> cb) { enc(cb, t); });
+-            tm.block[t][k[t]++] = computeStats(gpuMs(part)).p50;
++            const Stats bs = computeStats(gpuMs(part));
++            tm.block[t][k[t]++] = bs.p50;
++            tm.quiet[t] = tm.quiet[t] && scanBlockQuiet(bs.p25, bs.p50, bs.p75);
+             tm.s[t].insert(tm.s[t].end(), part.begin(), part.end());
+         }
+         for (int t = 0; t < NT; ++t) {
+@@ -1814,6 +1821,7 @@ struct ScanoutUbwc : Scenario {
+         facts.envForceSysmem = envSys ? envSys : "";
+         for (int t = 0; t < 2; ++t) facts.emptyPath[t] = emptyPath[t];
+         bool stableUsed = empty.stable[0] && empty.stable[1];
++        bool quietUsed = true;   // desktop content blocks only
+         JV combos = JV::array();
+         JV flatKeys = JV::object();
+         for (int content = 0; content < NC; ++content) {
+@@ -1871,10 +1879,11 @@ struct ScanoutUbwc : Scenario {
+                 const std::string tag = std::string(kContent[content]) + "/" + kBlend[blend];
+                 for (int t = 0; t < NT; ++t)
+                     fprintf(stderr,
+-                            "scanoutubwc %-14s %-10s %s: %s (blocks %s / %s ms%s, p95 %s n=%zu, empty frame %s)  "
++                            "scanoutubwc %-14s %-10s %s: %s (blocks %s / %s ms%s%s, p95 %s n=%zu, empty frame %s)  "
+                             "%s%s\n",
+                             tag.c_str(), kTarget[t], kNetLabel, ms3(net[t]).c_str(), ms3(tm.block[t][0]).c_str(),
+                             ms3(tm.block[t][1]).c_str(), tm.stable[t] ? "" : ", differ by more than 10 %",
++                            tm.quiet[t] ? "" : ", a block spreads more than 10 %",
+                             ms3(st[t].p95).c_str(), st[t].n, ms3(empty.time[t]).c_str(), path[t].c_str(),
+                             ubwcPasses[t] < 0 ? ""
+                                               : (std::string(", ubwc passes ") + std::to_string(ubwcPasses[t])).c_str());
+@@ -1888,6 +1897,7 @@ struct ScanoutUbwc : Scenario {
+                         facts.ubwcPasses[blend][t] = ubwcPasses[t];
+                     }
+                     stableUsed = stableUsed && tm.stable[0] && tm.stable[1];
++                    quietUsed = quietUsed && tm.quiet[0] && tm.quiet[1];
+                 }
+ 
+                 JV j = JV::object();
+@@ -1897,7 +1907,8 @@ struct ScanoutUbwc : Scenario {
+                     JV samples = JV::array();
+                     for (const Sample &x : tm.s[t]) samples.push(JV::num(x.gpuMs));
+                     tj.set("gpu_ms", statsJson(st[t])).set("block_medians_ms", blocksJson(tm, t))
+-                        .set("blocks_agree", JV::boolean(tm.stable[t])).set("time_ms", JV::num(tm.time[t]))
++                        .set("blocks_agree", JV::boolean(tm.stable[t])).set("blocks_quiet", JV::boolean(tm.quiet[t]))
++                        .set("time_ms", JV::num(tm.time[t]))
+                         .set("empty_frame_time_ms", JV::num(empty.time[t]))
+                         .set("time_minus_empty_frame_ms", JV::num(net[t])).set("path", JV::str(path[t]))
+                         .set("ubwc_passes_in_probe", ubwcPasses[t] < 0 ? JV::null() : JV::integer(ubwcPasses[t]))
+@@ -1926,9 +1937,10 @@ struct ScanoutUbwc : Scenario {
+         }
+         facts.imagesAgree = allOk;
+         facts.blocksStable = stableUsed;
++        facts.blocksQuiet = quietUsed;
+         std::string why;
+         const ScanVerdict v = scanVerdict(facts, nullptr, why);
+-        std::string line = std::string("SCANOUT-UBWC worth=") + scanVerdictText(v) + " ratios ff " +
++        std::string line = std::string("SCANOUT-UBWC provisional worth=") + scanVerdictText(v) + " ratios ff " +
+                            ms3(facts.ratio[0]) + " fetch " + ms3(facts.ratio[1]) +
+                            " (single run; desktop, compressed/iosurface, " + kNetLabel +
+                            ", block medians; writing the target only, not a whole frame)" +
+@@ -1947,6 +1959,7 @@ struct ScanoutUbwc : Scenario {
+         flatKeys.set("scanout_env_NATIVE_METAL_DISABLE_UBWC", envUbwc ? JV::str(envUbwc) : JV::null())
+             .set("scanout_env_NATIVE_METAL_FORCE_SYSMEM", envSys ? JV::str(envSys) : JV::null())
+             .set("scanout_images_agree", JV::boolean(allOk)).set("scanout_blocks_stable", JV::boolean(stableUsed))
++            .set("scanout_blocks_quiet", JV::boolean(quietUsed))
+             .set("scanout_verdict", JV::str(scanVerdictText(v))).set("scanout_verdict_why", JV::str(why));
+         r.correctness.set("width", JV::integer(W)).set("height", JV::integer(H)).set("layers", JV::integer(LAYERS))
+             .set("iosurface_bytes_per_row", JV::integer((long long)iosBpr))
+@@ -2024,19 +2037,21 @@ ScanRunFacts scanFactsFromJson(const std::string &doc) {
+     for (int t = 0; t < 2; ++t) f.emptyPath[t] = text(std::string("scanout_empty_frame_") + kT[t] + "_path");
+     f.imagesAgree = text("scanout_images_agree") == "true";
+     f.blocksStable = text("scanout_blocks_stable") == "true";
++    f.blocksQuiet = text("scanout_blocks_quiet") == "true";
+     return f;
+ }
+ void scanPrintFacts(const char *label, const char *path, const ScanRunFacts &f) {
+     fprintf(stderr,
+             "%s %s: NATIVE_METAL_DISABLE_UBWC=%s NATIVE_METAL_FORCE_SYSMEM=%s; desktop ratios ff %s fetch %s; ubwc "
+             "passes compressed/iosurface ff %lld/%lld fetch %lld/%lld; paths ff %s / %s, fetch %s / %s, empty %s / %s; "
+-            "pictures %s; blocks %s\n",
++            "pictures %s; blocks %s, %s\n",
+             label, path, f.envDisableUbwc.empty() ? "<unset>" : f.envDisableUbwc.c_str(),
+             f.envForceSysmem.empty() ? "<unset>" : f.envForceSysmem.c_str(), ScanoutUbwc::ms3(f.ratio[0]).c_str(),
+             ScanoutUbwc::ms3(f.ratio[1]).c_str(), f.ubwcPasses[0][0], f.ubwcPasses[0][1], f.ubwcPasses[1][0],
+             f.ubwcPasses[1][1], f.path[0][0].c_str(), f.path[0][1].c_str(), f.path[1][0].c_str(),
+             f.path[1][1].c_str(), f.emptyPath[0].c_str(), f.emptyPath[1].c_str(),
+-            f.imagesAgree ? "agree" : "differ", f.blocksStable ? "agree" : "differ");
++            f.imagesAgree ? "agree" : "differ", f.blocksStable ? "agree" : "differ",
++            f.blocksQuiet ? "quiet" : "a content block spreads more than 10 %");
+ }
+ int scanoutCompare(const char *plainPath, const char *noUbwcPath) {
+     std::string a, b;
+diff --git a/tools/nm-gpubench/scanout_verdict.h b/tools/nm-gpubench/scanout_verdict.h
+index c44911f..10a2cf7 100755
+--- a/tools/nm-gpubench/scanout_verdict.h
++++ b/tools/nm-gpubench/scanout_verdict.h
+@@ -5,8 +5,8 @@
+ // The question is whether WindowServer's screen buffers would gain from compression. WindowServer draws in system
+ // memory, and nearly all of its passes read their target (framebuffer fetch or a loaded target). So a verdict is given
+ // only when every frame that the ratios use ran in system memory (run the scene with NATIVE_METAL_FORCE_SYSMEM=1), and
+-// the answer is yes only when the fixed-function AND the framebuffer-fetch ratio are both at most 0.5. Otherwise it is
+-// "not measured", with every reason that applies:
++// the answer is yes only when the fixed-function AND the framebuffer-fetch ratio are both at most 0.5. Above 0.5 it is
++// no. It is "not measured", with every reason that applies, unless all of these hold:
+ //   - the plain run has NATIVE_METAL_DISABLE_UBWC unset (or 0); the second run, if given, has it at 1;
+ //   - the desktop content frames (fixed-function and fetch) and the empty frame of the compressed and the IOSurface
+ //     target all report "system memory";
+@@ -14,6 +14,8 @@
+ //     run, 0 for both in the second run (the counter is direct proof, so no timing rule decides compression);
+ //   - the pictures of all targets agree;
+ //   - each target was timed in two blocks whose medians differ by at most 10 % (blocks of the same target);
++//   - in every desktop content block of the compressed and the IOSurface target, p75 minus p25 is at most 10 % of the
++//     block's median (a wider spread means something else was drawing: run the bench with nothing else on the screen);
+ //   - both ratios are finite and above 0; the second run's own ratios lie within 0.9 to 1.1 (both targets linear).
+ #ifndef NM_GPUBENCH_SCANOUT_VERDICT_H
+ #define NM_GPUBENCH_SCANOUT_VERDICT_H
+@@ -22,6 +24,7 @@
+ #include <string>
+ 
+ static constexpr double kScanBlockTolerance = 0.10;   // two block medians of one target may differ by this much
++static constexpr double kScanBlockSpread = 0.10;      // p75 - p25 of one content block, at most this part of its median
+ static constexpr double kScanWorthRatio = 0.5;        // compressed / iosurface at most this: worth it
+ static constexpr double kScanControlLow = 0.9, kScanControlHigh = 1.1;   // the second run's own ratio
+ 
+@@ -37,6 +40,11 @@ static inline bool scanBlocksAgree(double a, double b) {
+     const double lo = a < b ? a : b, hi = a < b ? b : a;
+     return hi - lo <= kScanBlockTolerance * lo;
+ }
++// One content block is quiet: p75 - p25 at most kScanBlockSpread of its median (all finite, median above 0).
++static inline bool scanBlockQuiet(double p25, double p50, double p75) {
++    if (!std::isfinite(p25) || !std::isfinite(p50) || !std::isfinite(p75) || p50 <= 0 || p75 < p25) return false;
++    return p75 - p25 <= kScanBlockSpread * p50;
++}
+ // The time of a target from its two block medians (their mean), NaN when either is missing.
+ static inline double scanBlockTime(double a, double b) {
+     return (std::isfinite(a) && std::isfinite(b)) ? 0.5 * (a + b) : NAN;
+@@ -54,6 +62,7 @@ struct ScanRunFacts {
+     long long ubwcPasses[2][2] = {{-1, -1}, {-1, -1}};   // UBWC passes in the probe frame of [b][t], -1 unknown
+     bool imagesAgree = false;          // all targets drew the same picture (every content and blend)
+     bool blocksStable = false;         // every block pair the ratios use agrees (scanBlocksAgree)
++    bool blocksQuiet = false;          // every desktop content block of both targets is quiet (scanBlockQuiet)
+ };
+ 
+ static inline void scanWhy(std::string &why, const std::string &prefix, const char *text) {
+@@ -85,6 +94,9 @@ static inline void scanCheckRun(const ScanRunFacts &f, bool second, std::string
+                                  : "UBWC passes not 1 for the compressed and 0 for the IOSurface target (or unknown)");
+     if (!f.imagesAgree) scanWhy(why, pre, "pictures differ");
+     if (!f.blocksStable) scanWhy(why, pre, "two blocks of one target differ by more than 10 %");
++    if (!f.blocksQuiet)
++        scanWhy(why, pre, "a desktop content block spreads more than 10 % of its median (p75 - p25): something "
++                          "else was drawing");
+     for (int b = 0; b < 2; ++b) {
+         const double r = f.ratio[b];
+         if (!std::isfinite(r) || r <= 0) {
+diff --git a/tools/nm-gpubench/tests/scanout_verdict_test.cpp b/tools/nm-gpubench/tests/scanout_verdict_test.cpp
+index bf6f1cf..82f3acb 100755
+--- a/tools/nm-gpubench/tests/scanout_verdict_test.cpp
++++ b/tools/nm-gpubench/tests/scanout_verdict_test.cpp
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Host test of the nm-gpubench scanoutubwc verdict (scanout_verdict.h): the cases that must give "not measured", the
+-// measured yes and no, the two-ratio rule and the block rule.
++// measured yes and no, the two-ratio rule, the block rule and the spread rule.
+ #include <cmath>
+ #include <cstdio>
+ #include <string>
+@@ -33,6 +33,7 @@ ScanRunFacts goodPlain(double ff, double fetch) {
+     f.emptyPath[0] = f.emptyPath[1] = "system memory";
+     f.imagesAgree = true;
+     f.blocksStable = true;
++    f.blocksQuiet = true;
+     return f;
+ }
+ ScanRunFacts goodSecond() {
+@@ -56,11 +57,18 @@ int main() {
+     check(scanBlocksAgree(1.0, 1.09) && scanBlocksAgree(1.09, 1.0) && !scanBlocksAgree(1.0, 1.11) &&
+               !scanBlocksAgree(4.6, 6.3) && !scanBlocksAgree(NAN, 1.0) && !scanBlocksAgree(0.0, 0.0),
+           "two block medians agree within 10 % only");
++    check(scanBlockQuiet(0.96, 1.0, 1.05) && scanBlockQuiet(1.0, 1.0, 1.0) && !scanBlockQuiet(0.9, 1.0, 1.11) &&
++              !scanBlockQuiet(NAN, 1.0, 1.0) && !scanBlockQuiet(0.0, 0.0, 0.0) && !scanBlockQuiet(1.05, 1.0, 0.96) &&
++              !scanBlockQuiet(1.0, 1.0, INFINITY),
++          "a content block is quiet only with p75 - p25 within 10 % of its median");
+     check(scanBlockTime(4.0, 5.0) == 4.5 && std::isnan(scanBlockTime(NAN, 1.0)), "block time is the mean of both");
+ 
+     // measured answers
+     check(v1(goodPlain(0.40, 0.45)) == SCAN_VERDICT_YES, "both ratios at most 0.5: yes");
+     check(v1(goodPlain(0.50, 0.50)) == SCAN_VERDICT_YES, "0.5 is still yes");
++    check(v1(goodPlain(0.51, 0.40)) == SCAN_VERDICT_NO && v1(goodPlain(0.40, 0.51)) == SCAN_VERDICT_NO &&
++              v1(goodPlain(0.51, 0.51)) == SCAN_VERDICT_NO,
++          "0.51 is no");
+     check(v1(goodPlain(0.45, 0.75)) == SCAN_VERDICT_NO, "fetch gains too little: no");
+     check(v1(goodPlain(0.75, 0.45)) == SCAN_VERDICT_NO, "fixed-function gains too little: no");
+     check(v1(goodPlain(0.975, 0.98)) == SCAN_VERDICT_NO, "compressed (passes 1 vs 0) with a 2.5 % gain: a measured no");
+@@ -103,15 +111,38 @@ int main() {
+     check(v2(goodPlain(0.4, 0.4), s) == SCAN_VERDICT_NOT_MEASURED, "second run in tile memory");
+     s = goodSecond(); s.imagesAgree = false;
+     check(v2(goodPlain(0.4, 0.4), s) == SCAN_VERDICT_NOT_MEASURED, "second run with a wrong picture");
++    s = goodSecond(); s.blocksStable = false;
++    check(v2(goodPlain(0.4, 0.4), s) == SCAN_VERDICT_NOT_MEASURED, "second run with unstable blocks");
++    s = goodSecond(); s.blocksQuiet = false;
++    check(v2(goodPlain(0.4, 0.4), s) == SCAN_VERDICT_NOT_MEASURED, "second run with a spread content block");
++    s = goodSecond(); s.ratio[1] = 0.55;
++    check(v2(goodPlain(0.4, 0.4), s) == SCAN_VERDICT_NOT_MEASURED, "second run's own fetch ratio 0.55");
++    s = goodSecond(); s.ratio[1] = 1.2;
++    check(v2(goodPlain(0.4, 0.4), s) == SCAN_VERDICT_NOT_MEASURED, "second run's own fetch ratio 1.2");
++    s = goodSecond(); s.ratio[0] = 1.2;
++    check(v2(goodPlain(0.4, 0.4), s) == SCAN_VERDICT_NOT_MEASURED, "second run's own fixed-function ratio 1.2");
++    p = goodPlain(INFINITY, 0.4);
++    check(v1(p) == SCAN_VERDICT_NOT_MEASURED, "fixed-function ratio infinite");
++    p = goodPlain(0.4, INFINITY);
++    check(v1(p) == SCAN_VERDICT_NOT_MEASURED, "fetch ratio infinite");
++    p = goodPlain(0.0, 0.4);
++    check(v1(p) == SCAN_VERDICT_NOT_MEASURED, "fixed-function ratio 0");
++    p = goodPlain(0.4, 0.0);
++    check(v1(p) == SCAN_VERDICT_NOT_MEASURED, "fetch ratio 0");
++    p = goodPlain(0.4, 0.4); p.emptyPath[1] = "tile (GMEM)";
++    check(v1(p) == SCAN_VERDICT_NOT_MEASURED, "the IOSurface target's empty frame in tile memory");
++    p = goodPlain(0.4, 0.4); p.blocksQuiet = false;
++    check(v1(p) == SCAN_VERDICT_NOT_MEASURED, "a content block spreads more than 10 % (something else was drawing)");
+     {
+         std::string why;
+         ScanRunFacts q = goodPlain(0.4, 0.4);
+         q.path[0][0] = "path unknown";
+         q.imagesAgree = false;
+         q.blocksStable = false;
++        q.blocksQuiet = false;
+         scanVerdict(q, nullptr, why);
+         check(why.find("system memory") != std::string::npos && why.find("pictures differ") != std::string::npos &&
+-                  why.find("10 %") != std::string::npos,
++                  why.find("10 %") != std::string::npos && why.find("something else was drawing") != std::string::npos,
+               "every reason is listed");
+         check(std::string(scanVerdictText(SCAN_VERDICT_NOT_MEASURED)) == "not measured" &&
+                   std::string(scanVerdictText(SCAN_VERDICT_YES)) == "yes" &&
+@@ -123,7 +154,8 @@ int main() {
+         return 1;
+     }
+     std::printf("PASS: nm-gpubench scanoutubwc verdict: %d checks (yes only with both ratios <= 0.5 in system memory, "
+-                "pass counter 1/0, same pictures, stable blocks; every other case not measured)\n",
++                "pass counter 1/0, same pictures, stable and quiet blocks; above 0.5 no; every other case not "
++                "measured)\n",
+                 g_checks);
+     return 0;
+ }
+-- 
+2.43.0
+
