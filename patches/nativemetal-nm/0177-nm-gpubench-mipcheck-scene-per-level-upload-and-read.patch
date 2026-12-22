@@ -1,4 +1,4 @@
-From 7eb873dd5153c3c4714570c2497be8b22b1aaf22 Mon Sep 17 00:00:00 2001
+From 748be1d8ab0ed0ca52404d6403a1dfd76591c450 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 09:04:06 +0200
 Subject: [PATCH 177/177] nm-gpubench: mipcheck scene (per-level upload and
@@ -12,16 +12,16 @@ error of both command buffers.
 
 --mip-frames N also times N frames of one 1024x1024 BGRA8 pass whose
 full-screen triangle samples all 9 levels (trilinear, the level chosen
-by the x position), so the sampling cost of the texture's layout can be
-compared between driver settings with the same binary, for example
-NM_A840_UBWC_MIP=1 against the default.
+by the x position). These timings are valid only with the default
+(NM_A840_UBWC_MIP unset or 0): with the gate open the fill fails and
+the frames sample a texture that was never filled.
 ---
  tools/nm-gpubench/README.md      |   4 +-
- tools/nm-gpubench/nm_gpubench.mm | 200 ++++++++++++++++++++++++++++++-
- 2 files changed, 202 insertions(+), 2 deletions(-)
+ tools/nm-gpubench/nm_gpubench.mm | 202 ++++++++++++++++++++++++++++++-
+ 2 files changed, 204 insertions(+), 2 deletions(-)
 
 diff --git a/tools/nm-gpubench/README.md b/tools/nm-gpubench/README.md
-index 46f0726..2359f36 100644
+index 46f0726..b19b366 100644
 --- a/tools/nm-gpubench/README.md
 +++ b/tools/nm-gpubench/README.md
 @@ -9,7 +9,8 @@ Shaders are compiled once at startup (`newLibraryWithSource:`, safe math mode).
@@ -30,7 +30,7 @@ index 46f0726..2359f36 100644
  ARCH=arm64 tools/nm-gpubench/build.sh       # plain arm64
 -tools/nm-gpubench/out/nm-gpubench [--iters N] [--warmup N] [--only a,b] [--json out.json]
 +tools/nm-gpubench/out/nm-gpubench [--iters N] [--warmup N] [--only a,b] [--json out.json] [--mip-frames N]
-+tools/nm-gpubench/out/nm-gpubench --only mipcheck --mip-frames 300 --warmup 10   # mipmapped texture check + sampling cost
++tools/nm-gpubench/out/nm-gpubench --only mipcheck --mip-frames 300 --warmup 10   # mipmapped texture check + sampling frames (default gate only)
  NM_GPU_TIMESTAMPS=1 tools/nm-gpubench/out/nm-gpubench --json nm.json   # NativeMetal real GPU timestamps
  ```
  
@@ -38,12 +38,12 @@ index 46f0726..2359f36 100644
  | `pass_fusion_matrix` | no | 64×64 BGRA8; 8 combos of depth (Depth32Float, cleared to 1.0, LessEqual) × separate command buffers × linear (buffer-backed, shared) target; pass 1 Clear+Store, pass 2 Load+Store, with the render area limited to 31×29 at the origin by `renderTargetWidth/Height` and a 31×29 viewport and scissor | inside: blended colour (tolerance 2). Pixels beyond the 32×32 tile halo: the sentinel exactly. Halo pixels: the sentinel or the clear colour exactly |
  | `optc_boundary_sentinel` | no | 61×57 linear BGRA8 target in a buffer with padded rows (≥40 B per row), 256 B (aligned) before and 256 B after, all filled with canary bytes; a full pass, then scissored odd strips at the right and bottom edges, a 2×2 corner, a viewport touching the right and bottom edges, and an 11×11 blit into the bottom-right corner | canary bytes untouched (`corrupted/total`); image pixels against the CPU value, tolerance 2 |
  | `optc_rt_sentinel` | no | same layout; clear-only pass, full blend, framebuffer-fetch passes, and opaque writes to the top row and the last column | same |
-+| `mipcheck` | with `--mip-frames N` | Private 256×256 RGBA8 texture with its 9 levels; one command buffer fills every level by a blit from a buffer, a second reads every level texel by texel through a compute shader (`texture.read(coord, level)`); with `--mip-frames N`, N timed frames of one 1024×1024 BGRA8 pass whose full-screen triangle samples all 9 levels (trilinear, level chosen by the x position) | every texel of every level against the value written (exact; a texel the read never wrote counts as wrong); wrong texels per level, and the status and error of both command buffers. The timed frames sample whatever the upload left, so they compare the cost of the texture's layout between driver settings (for example `NM_A840_UBWC_MIP=1` against the default), not its content |
++| `mipcheck` | with `--mip-frames N` | Private 256×256 RGBA8 texture with its 9 levels; one command buffer fills every level by a blit from a buffer, a second reads every level texel by texel through a compute shader (`texture.read(coord, level)`); with `--mip-frames N`, N timed frames of one 1024×1024 BGRA8 pass whose full-screen triangle samples all 9 levels (trilinear, level chosen by the x position) | every texel of every level against the value written (exact; a texel the read never wrote counts as wrong); wrong texels per level, and the status and error of both command buffers. The timed frames are valid only with the default (`NM_A840_UBWC_MIP` unset or 0): with the gate open the upload fails and the frames sample a texture that was never filled |
  | `fetch_blend_order` | no | 512×512 BGRA8; one pass, ONE draw of 256 large overlapping right triangles, programmable blend `out = fb·0.5 + c_tri·0.5` with a flat per-triangle colour | all pixels against the triangles applied in submission order, tolerance 2; 5 repetitions, worst one reported |
  
  Notes on the references:
 diff --git a/tools/nm-gpubench/nm_gpubench.mm b/tools/nm-gpubench/nm_gpubench.mm
-index 56d0f21..e6b110b 100644
+index 56d0f21..be3a7db 100644
 --- a/tools/nm-gpubench/nm_gpubench.mm
 +++ b/tools/nm-gpubench/nm_gpubench.mm
 @@ -300,6 +300,7 @@ JV statsJson(const Stats &s) {
@@ -54,7 +54,7 @@ index 56d0f21..e6b110b 100644
      std::vector<std::string> only;
      std::string jsonPath;
  };
-@@ -1266,6 +1267,199 @@ struct FetchBlendOrder : Scenario {
+@@ -1266,6 +1267,200 @@ struct FetchBlendOrder : Scenario {
      }
  };
  
@@ -66,9 +66,9 @@ index 56d0f21..e6b110b 100644
 +// (one command buffer, as an app uploads), then every level read back texel by texel through a compute shader
 +// (texture.read(coord, level)) into a buffer. Reports the wrong texels per level and the status / error of both
 +// command buffers. With --mip-frames N it also times N frames that sample the texture (one 1024x1024 BGRA8 pass per
-+// frame, a full-screen triangle whose fragment shader samples all 9 levels, the level chosen by the x position),
-+// so the cost of the texture's layout can be compared between driver settings (for example NM_A840_UBWC_MIP=1 against
-+// the default) with the same binary. The timed frames sample whatever the upload left in the texture.
++// frame, a full-screen triangle whose fragment shader samples all 9 levels, the level chosen by the x position).
++// Those timings are valid only with the default (NM_A840_UBWC_MIP unset or 0): with the gate open the fill fails and
++// the frames sample a texture that was never filled.
 +const char *kMipCheckSource = R"MSL(
 +#include <metal_stdlib>
 +using namespace metal;
@@ -121,7 +121,8 @@ index 56d0f21..e6b110b 100644
 +    const char *desc() const override {
 +        return "Private 256x256 RGBA8 texture with 9 levels: each level filled by a blit, each level read back "
 +               "through a compute shader; wrong texels per level and command buffer errors (--mip-frames N also "
-+               "times N frames sampling all levels into a 1024x1024 BGRA8 target)";
++               "times N frames sampling all levels into a 1024x1024 BGRA8 target; valid only with the default, "
++               "NM_A840_UBWC_MIP unset or 0)";
 +    }
 +    void setup(Ctx &c) override {
 +        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
@@ -230,8 +231,8 @@ index 56d0f21..e6b110b 100644
 +            .set("wrong_texels", JV::integer(wrongAll)).set("unwritten_texels", JV::integer(unwritten))
 +            .set("per_level", levels).set("fill_command_buffer", fillJ).set("read_command_buffer", readJ);
 +        r.verdict = "wrong texels per level " + perLevel + "; fill " + fillLine + ", read " + readLine;
-+        // Optional cost measurement: N frames sampling the texture (the timed loop's rules: one command buffer per
-+        // frame, create, encode, commit, wait).
++        // Optional timing: N frames sampling the texture (the timed loop's rules: one command buffer per frame,
++        // create, encode, commit, wait). Valid only with the default (NM_A840_UBWC_MIP unset or 0).
 +        if (cfg.mipFrames > 0) {
 +            Config tc = cfg;
 +            tc.iters = cfg.mipFrames;
@@ -254,18 +255,19 @@ index 56d0f21..e6b110b 100644
  // ============================================================================
  // Output
  // ============================================================================
-@@ -1333,8 +1527,9 @@ void usage(FILE *f) {
+@@ -1333,8 +1528,10 @@ void usage(FILE *f) {
              "  --warmup N   untimed warmup iterations (default 5)\n"
              "  --only LIST  comma-separated scenario names\n"
              "  --json PATH  write the JSON document to PATH instead of stdout\n"
-+            "  --mip-frames N  mipcheck also times N frames sampling its texture (default 0: correctness only)\n"
++            "  --mip-frames N  mipcheck also times N frames sampling its texture (default 0: correctness only);\n"
++            "               the timings are valid only with the default (NM_A840_UBWC_MIP unset or 0)\n"
              "scenarios: pass_fusion_plain_1k fetch_blend_heavy blur_chain_offscreen pass_fusion_matrix\n"
 -            "           optc_boundary_sentinel optc_rt_sentinel fetch_blend_order\n"
 +            "           optc_boundary_sentinel optc_rt_sentinel fetch_blend_order mipcheck\n"
              "Human summary goes to stderr. Exit status: 0 all pass, 1 a check failed/errored, 2 usage, 3 no device.\n");
  }
  
-@@ -1360,6 +1555,7 @@ int main(int argc, char **argv) {
+@@ -1360,6 +1557,7 @@ int main(int argc, char **argv) {
              };
              if (a == "--iters") { if (!parseInt(next(), cfg.iters) || cfg.iters < 1) { usage(stderr); return 2; } }
              else if (a == "--warmup") { if (!parseInt(next(), cfg.warmup)) { usage(stderr); return 2; } }
@@ -273,7 +275,7 @@ index 56d0f21..e6b110b 100644
              else if (a == "--only") {
                  std::string list = next();
                  size_t pos = 0;
-@@ -1382,6 +1578,7 @@ int main(int argc, char **argv) {
+@@ -1382,6 +1580,7 @@ int main(int argc, char **argv) {
          all.emplace_back(new OptcSentinel(false));
          all.emplace_back(new OptcSentinel(true));
          all.emplace_back(new FetchBlendOrder);
@@ -281,7 +283,7 @@ index 56d0f21..e6b110b 100644
          for (const std::string &n : cfg.only) {
              bool known = std::any_of(all.begin(), all.end(), [&](const auto &s) { return n == s->name(); });
              if (!known) { fprintf(stderr, "unknown scenario %s\n", n.c_str()); usage(stderr); return 2; }
-@@ -1447,6 +1644,7 @@ int main(int argc, char **argv) {
+@@ -1447,6 +1646,7 @@ int main(int argc, char **argv) {
             .set("os", JV::str(os))
             .set("env", JV::object().set("NM_GPU_TIMESTAMPS", ts ? JV::str(ts) : JV::null()))
             .set("config", JV::object().set("iters", JV::integer(cfg.iters)).set("warmup", JV::integer(cfg.warmup))
