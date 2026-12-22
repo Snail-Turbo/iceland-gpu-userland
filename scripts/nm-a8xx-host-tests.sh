@@ -85,6 +85,11 @@ NATIVE_METAL_UNBOUND_MRT=1 "$W/a8xx_perf_rules_test" unmrt-on 2>&1 | tee -a "$lo
 # Patch 0175 (T1 R2): the legal empty texture packers, the stats word, a pass without an IB1 split unchanged.
 "$W/a8xx_perf_rules_test" bsafe-off 2>&1 | tee -a "$log"
 NATIVE_METAL_BINDLESS_SAFE=1 "$W/a8xx_perf_rules_test" bsafe-on 2>&1 | tee -a "$log"
+# Patch 0176: mipmapped colour textures take the linear chain unless NM_A840_UBWC_MIP=1 (or nm-ubwc-mip=1); the level-0
+# upload of 77 sizes and formats lands where the A840 sampler reads, with no value and with =0. (With =1 70 of 77
+# differ; that run is a demonstration and fails by design, so it is not a step here.)
+"$W/a8xx_perf_rules_test" b2t 2>&1 | tee -a "$log"
+NM_A840_UBWC_MIP=0 "$W/a8xx_perf_rules_test" b2t 2>&1 | tee -a "$log"
 
 # Patch 0032: the build tag in the AIR compiler revision (the disk shader cache's key and file header). air-to-nir's
 # real air_cache.cpp, built twice with two tags: the keys differ, a file written under tag A is refused (MISMATCH)

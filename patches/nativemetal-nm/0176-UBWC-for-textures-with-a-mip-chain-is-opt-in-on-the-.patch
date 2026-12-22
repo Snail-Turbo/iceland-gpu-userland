@@ -1,0 +1,272 @@
+From 1b474352b265d68231d8fad164922e37516ef0d7 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:04:06 +0200
+Subject: [PATCH 176/177] UBWC for textures with a mip chain is opt-in on the
+ A840 (nm-ubwc-mip, default 0)
+
+Every copy and clear into a texture addresses it through a one-level
+layout (the level-0 flags, then the pixels), while the sampler
+descriptor reads the whole chain (the flags of every level, then the
+pixels). For a mipmapped UBWC texture the pixels an upload writes are
+therefore not where the sampler reads them, and copies into a level
+above 0 are refused, which fails the whole command buffer.
+
+The creation gate becomes opt-in: mipmapped colour textures are created
+in UBWC 4.0 only on gen8 with NM_A840_UBWC_MIP=1 or the boot word
+nm-ubwc-mip=1 (bridged to that variable at load); unset or =0 keeps them
+on the linear chain. The device path, the heap path and
+generateMipmaps all read the same gate. The layout, emitter and planner
+keep their present default: they only act on textures this gate lets
+through.
+
+The gate is one inline function in descriptors_a8xx.h
+(nm_chip_ubwc_mip_create_allowed) shared by the front end and the host
+test. New a8xx_perf_rules_test mode b2t: 77 sizes and formats with a
+full mip chain, level 0 uploaded by a buffer-to-texture copy in the
+layout the gate selects; the 2D engine's destination address must equal
+the address the A840 sampler descriptor reads. Default and
+NM_A840_UBWC_MIP=0: 77 of 77 agree. NM_A840_UBWC_MIP=1: 70 of 77 differ
+(only 16x16 agrees), so that run fails by design.
+---
+ .../include/pm4_a8xx/descriptors_a8xx.h       |  17 +++
+ cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   | 127 +++++++++++++++++-
+ .../NativeAdrenoMetalV2.mm                    |  23 +++-
+ 3 files changed, 163 insertions(+), 4 deletions(-)
+
+diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h b/cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h
+index 5de2abe..fffde67 100644
+--- a/cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h
++++ b/cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h
+@@ -42,6 +42,23 @@ static inline int nm_chip_defaults_to_scheduled_present(uint32_t chip_id) {
+     return chip_id == NM_ADRENO750_CHIP_ID || chip_id == NM_ADRENO840_CHIP_ID;
+ }
+ 
++/* Creation gate for colour textures with a mip chain in UBWC 4.0 on gen8 (NM_A840_UBWC_MIP). Opt-in: every copy and
++ * clear into a texture addresses it through a one-level layout (pixels after the level-0 flags only), while the
++ * sampler descriptor reads the whole chain (pixels after the flags of every level), so the pixels a copy writes into
++ * such a texture are not where the sampler reads them, and copies into a level above 0 are refused. Until copies go
++ * through per-level views, mipmapped textures take the linear chain unless asked for: the front end creates them in
++ * UBWC only on a gen8 chip with NM_A840_UBWC_MIP set to a value that does not start with '0' (the boot word
++ * nm-ubwc-mip=1 is bridged to NM_A840_UBWC_MIP=1 at load). NM_A840_UBWC_MIP=0, or no value, keeps them linear.
++ * The layout, emitter and planner read the same variable and act only on textures this gate lets through.
++ * env_state: -1 unset (or empty), 0 a value starting with '0', 1 any other value (nm_a840_ubwc_mip_env_state). */
++static inline int nm_a840_ubwc_mip_env_state(const char *value) {
++    if (!value || value[0] == '\0') return -1;
++    return value[0] != '0' ? 1 : 0;
++}
++static inline int nm_chip_ubwc_mip_create_allowed(uint32_t chip_id, int env_state) {
++    return nm_chip_is_gen8(chip_id) && env_state == 1;
++}
++
+ /* Re-encode a 64-byte A6XX/A7XX texture descriptor (as packed by nm_a740_pack_texture_descriptor*) in the
+  * A8XX layout. `buffer_va` is the exact element VA of an A6XX_TEX_BUFFER descriptor (A8XX addresses it
+  * directly instead of a 64-byte base + STARTOFFSETTEXELS); ignored for other types. */
+diff --git a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+index 80484ee..4c0bd59 100644
+--- a/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
++++ b/cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp
+@@ -111,6 +111,11 @@
+ //   genclear-off only those cases, with no switch set (default off: the W4 stream, A2D clears only)
+ //   binvs-on    only the W7 G28 binning-pass pipeline state cases, with NATIVE_METAL_BINVS_STRIP=1 set
+ //   binvs-off   only those cases, with no switch set (default off: the W6 stream, inline_args[4] ignored)
++//   b2t         only the upload-versus-sampler address cases of mipmapped colour textures: 77 sizes and formats, each
++//               created in the layout the creation gate (nm_chip_ubwc_mip_create_allowed) selects for the A840 with the
++//               NM_A840_UBWC_MIP value in the environment (none: linear chain), level 0 uploaded by a buffer-to-texture
++//               copy; the 2D engine's destination address must equal the address the sampler descriptor reads. With
++//               NM_A840_UBWC_MIP=1 (the UBWC chain) the check is expected to fail; it is a demonstration, not a CI step
+ // The switches are read once per process, so the states are separate runs.
+ //
+ // Framebuffer-fetch drain (iceland 0038; lenzhang/UniXNU-xiaomipad8pro Turnip patch 0007, MIT): in an A840 sysmem
+@@ -3232,6 +3237,112 @@ void test_ubwc_mip(bool enabled) {
+ }
+ 
+ 
++// Mipmapped UBWC creation gate (NM_A840_UBWC_MIP, opt-in): a buffer-to-texture copy into level 0 of a mipmapped
++// texture must write the pixels where the sampler descriptor of that texture reads them. The copy addresses the texture
++// through a one-level layout (the level-0 flags, then the pixels), the descriptor through the whole chain (the flags of
++// every level, then the pixels), so in the UBWC chain the two differ wherever the levels above 0 carry flags. The test
++// takes the layout the front end's creation gate selects (descriptors_a8xx.h; mode b2t, the env value as the caller
++// set it), emits the copy on the A840 instance and decodes RB_A2D_DEST_BUFFER_BASE, and packs the A840 descriptor.
++void test_b2t_upload_vs_sampler() {
++    constexpr uint32_t kA840 = 0x44050a31u;
++    constexpr uint64_t kTex = 0x0000000110000000ULL, kBuf = 0x0000000120000000ULL;
++    const int env_state = nm_a840_ubwc_mip_env_state(std::getenv("NM_A840_UBWC_MIP"));
++    const bool ubwc = nm_chip_ubwc_mip_create_allowed(NM_ADRENO840_CHIP_ID, env_state) != 0;
++    CHECK(!nm_chip_ubwc_mip_create_allowed(0x43050a01u, 1), "b2t: the gate must stay closed on the A740");
++    CHECK(!nm_chip_ubwc_mip_create_allowed(NM_ADRENO840_CHIP_ID, -1) &&
++              !nm_chip_ubwc_mip_create_allowed(NM_ADRENO840_CHIP_ID, 0) &&
++              nm_chip_ubwc_mip_create_allowed(NM_ADRENO840_CHIP_ID, 1),
++          "b2t: gate on the A840 must be open only for env state 1");
++    CHECK(nm_a840_ubwc_mip_env_state(nullptr) == -1 && nm_a840_ubwc_mip_env_state("") == -1 &&
++              nm_a840_ubwc_mip_env_state("0") == 0 && nm_a840_ubwc_mip_env_state("1") == 1,
++          "b2t: env value parsing");
++    struct Fmt { uint16_t fmt; uint32_t bpp; const char *n; };
++    const Fmt fmts[] = {{NM_FMT_RGBA8_UNORM, 4, "RGBA8"},     {NM_FMT_RGBA8_UNORM_SRGB, 4, "RGBA8s"},
++                        {NM_FMT_BGRA8_UNORM, 4, "BGRA8"},     {NM_FMT_RGB10A2_UNORM, 4, "RGB10A2"},
++                        {NM_FMT_RG8_UNORM, 2, "RG8"},         {NM_FMT_R32_FLOAT, 4, "R32F"},
++                        {NM_FMT_RGBA16_FLOAT, 8, "RGBA16F"}};
++    struct Sz { uint32_t w, h; };
++    const Sz sizes[] = {{16, 16},   {32, 32},     {64, 64},   {128, 128}, {256, 256}, {512, 512},
++                        {1024, 1024}, {2048, 2048}, {1024, 768}, {640, 480}, {300, 200}};
++    uint32_t cases = 0, same = 0, differ = 0;
++    for (const Sz &sz : sizes) {
++        uint32_t mips = 1;
++        while ((std::max(sz.w, sz.h) >> mips) != 0u) ++mips;
++        for (const Fmt &f : fmts) {
++            ++cases;
++            // Source rows 64-byte aligned, as the emitter requires of a 2D-engine copy (an app's tighter rows are
++            // staged by the front end first); the texture side is what this test is about.
++            const uint32_t bpr = (sz.w * f.bpp + 63u) & ~63u;
++            uint64_t tex_bytes = 0;
++            uint32_t pitch = 0;
++            NmA740Ubwc4Layout U{};
++            NmA740LinearMipLayout Lm{};
++            NmEmitStatus lst;
++            if (ubwc) {
++                lst = nm_a740_compute_ubwc4_layout(sz.w, sz.h, f.fmt, 1, mips, 1, &U);
++                tex_bytes = U.total_bo_bytes;
++                pitch = U.pixel_pitch;
++            } else {
++                lst = nm_a740_compute_linear_mip_layout(sz.w, sz.h, f.fmt, mips, 1, &Lm);
++                tex_bytes = Lm.total_bo_bytes;
++                pitch = Lm.level_pitch[0];
++            }
++            CHECK(lst == NM_EMIT_OK, "b2t %s %ux%u levels %u: layout rc=%d", f.n, sz.w, sz.h, mips, (int)lst);
++            if (lst != NM_EMIT_OK) continue;
++            const uint16_t layout = ubwc ? (uint16_t)NM_LAYOUT_UBWC_4 : (uint16_t)NM_LAYOUT_LINEAR;
++            std::vector<NmResourceDescriptor> ress = {
++                make_res(8, NM_RES_BUFFER, kBuf, (uint64_t)bpr * sz.h, NM_FMT_NONE, bpr * sz.h, 1, bpr * sz.h),
++                make_res(9, NM_RES_TEXTURE_2D, kTex, tex_bytes, f.fmt, sz.w, sz.h, pitch)};
++            ress[1].layout = layout;
++            if (ubwc) ress[1].visibility.capability_flags |= NM_VIS_UBWC_APPROVED_BY_BACKEND;
++            NmBufferTextureCopyPayload p{};  // the fields the planner fills for a level-0 upload
++            p.buf_va = kBuf; p.tex_va = kTex; p.tex_size_bytes = tex_bytes; p.buf_bytes_per_row = bpr;
++            p.tex_bytes_per_row = pitch; p.tex_width = sz.w; p.tex_height = sz.h;
++            p.copy_width = sz.w; p.copy_height = sz.h; p.pixel_format = f.fmt; p.tex_layout = layout;
++            std::vector<uint8_t> payload(sizeof p);
++            std::memcpy(payload.data(), &p, sizeof p);
++            NmCommandRecord r{};
++            r.opcode = NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE; r.resource_start = 0; r.resource_count = 2;
++            r.payload_bytes = sizeof p; r.inline_args[0] = kBuf; r.inline_args[1] = kTex;
++            const std::vector<NmRelocEntry> rel = {NmRelocEntry{0, 0, 0, kBuf, 1, 0}, NmRelocEntry{0, 1, 0, kTex, 2, 0}};
++            std::vector<uint32_t> words;
++            const NmEmitStatus st = emit(kA840, true, build_batch({r}, ress, rel, payload), &words);
++            CHECK(st == NM_EMIT_OK, "b2t %s %ux%u levels %u: emit rc=%d [%s]", f.n, sz.w, sz.h, mips, (int)st,
++                  nm_pm4_a8xx_last_error_detail());
++            if (st != NM_EMIT_OK) continue;
++            uint64_t dst = 0;
++            bool seen_lo = false, seen_hi = false;
++            for (auto &w : reg_writes(words)) {
++                if (w.first == REG_A6XX_RB_A2D_DEST_BUFFER_BASE) { dst = (dst & ~0xFFFFFFFFULL) | w.second; seen_lo = true; }
++                if (w.first == REG_A6XX_RB_A2D_DEST_BUFFER_BASE + 1) {
++                    dst = (dst & 0xFFFFFFFFULL) | ((uint64_t)w.second << 32);
++                    seen_hi = true;
++                }
++            }
++            CHECK(seen_lo && seen_hi, "b2t %s %ux%u: no 2D engine destination in the stream", f.n, sz.w, sz.h);
++            NmA740TextureDescParams tp{};
++            tp.gpu_va = kTex; tp.width = sz.w; tp.height = sz.h; tp.depth_or_layers = 1; tp.stride_bytes = pitch;
++            tp.mip_levels = mips; tp.sample_count = 1; tp.pixel_format = f.fmt; tp.layout = layout;
++            tp.tex_type = NM_A740_TEX_2D;
++            uint32_t d[16]{};
++            const NmEmitStatus ds = nm_chip_pack_texture_descriptor(NM_ADRENO840_CHIP_ID, &tp, d);
++            CHECK(ds == NM_EMIT_OK, "b2t %s %ux%u levels %u: descriptor rc=%d", f.n, sz.w, sz.h, mips, (int)ds);
++            if (ds != NM_EMIT_OK) continue;
++            const uint64_t smp = ((uint64_t)(d[1] & 0x1FFFFu) << 32) | (d[0] & ~0x3Fu);
++            const bool eq = dst == smp;
++            eq ? ++same : ++differ;
++            std::printf("b2t %-7s %4ux%-4u levels %2u %s: upload writes pixels at +%llu, sampler reads at +%llu%s\n",
++                        f.n, sz.w, sz.h, mips, ubwc ? "UBWC  " : "linear", (unsigned long long)(dst - kTex),
++                        (unsigned long long)(smp - kTex), eq ? "" : "  DIFFERENT");
++        }
++    }
++    std::printf("b2t: NM_A840_UBWC_MIP=%s, gate %s (%s chain): %u cases, %u same address, %u differ\n",
++                env_state < 0 ? "<unset>" : env_state ? "1" : "0", ubwc ? "open" : "closed", ubwc ? "UBWC" : "linear",
++                cases, same, differ);
++    CHECK(cases == 77u && same == 77u && differ == 0u, "b2t: %u of %u cases upload where the sampler does not read",
++          differ, cases);
++}
++
+ // iceland NM-P1 (rank 7): PR #71 ff59e20 pass profiler (gen8, opt-in). Modes: prof-on (caller
+ // arms the A8XX instance explicitly here; FFI env is the device path), prof-off (never armed:
+ // take() returns nothing and no CP_REG_TO_MEM timestamp writes appear). The A7XX instance is
+@@ -4004,14 +4115,14 @@ int main(int argc, char **argv) {
+                                          "cleanonly-on", "cleanonly-off", "fastsub-on", "fastsub-off",
+                                          "present-on", "present-off", "profext-on", "profext-off",
+                                          "ccuguard-on", "ccuguard-off", "genclear-on", "genclear-off",
+-                                         "binvs-on", "binvs-off", "unmrt-on", "unmrt-off"};
++                                         "binvs-on", "binvs-off", "unmrt-on", "unmrt-off", "b2t"};
+     bool known = false;
+     for (const char *m : kModes) known = known || (argc >= 2 && std::strcmp(argv[1], m) == 0);
+     if (argc < 2 || argc > 3 || !known) {
+         std::fprintf(stderr,
+                      "usage: %s on|off|comp-off|lrz-off|clear-off|clip-off|fsync-on|fsync-refused|fsync-off|fbd-off|"
+                      "fbd-all|fbd-spm|first-off|first-2|vsc-on|vsc-off|narrow-on|narrow-off|"
+-                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off|ccuguard-on|ccuguard-off|genclear-on|genclear-off|binvs-on|binvs-off|unmrt-on|unmrt-off|bsafe-on|bsafe-off [batch-dir]\n",
++                     "lrzdir-on|lrzdir-off|perfctr-on|perfctr-off|dsres-on|dsres-off|ubwc-mip-on|ubwc-mip-off|prof-on|prof-off|gmemlrz-on|gmemlrz-off|fewdraw-on|fewdraw-off|compvsc-on|compvsc-off|learn-on|learn-off|hazard-on|hazard-off|scoped-on|scoped-off|cleanonly-on|cleanonly-off|fastsub-on|fastsub-off|present-on|present-off|profext-on|profext-off|ccuguard-on|ccuguard-off|genclear-on|genclear-off|binvs-on|binvs-off|unmrt-on|unmrt-off|bsafe-on|bsafe-off|b2t [batch-dir]\n",
+                      argv[0]);
+         return 2;
+     }
+@@ -4047,6 +4158,18 @@ int main(int argc, char **argv) {
+                             : "unarmed: no entries, no timestamp writes, streams unchanged");
+         return 0;
+     }
++    // b2t: only the upload-versus-sampler address cases of mipmapped colour textures, in the layout the creation gate
++    // selects with the caller's NM_A840_UBWC_MIP (none or =0: linear chain, every case must agree).
++    if (std::strcmp(argv[1], "b2t") == 0) {
++        test_b2t_upload_vs_sampler();
++        if (g_fail) {
++            std::fprintf(stderr, "FAIL: %d check(s)\n", g_fail);
++            return 1;
++        }
++        std::printf("PASS: b2t: every level-0 upload of a mipmapped colour texture lands where its A840 sampler reads "
++                    "(77 sizes and formats, the layout the creation gate selects)\n");
++        return 0;
++    }
+     // iceland NM-P1: ubwc-mip-on/ubwc-mip-off run only the mipmapped-UBWC cases (caller sets
+     // NM_A840_UBWC_MIP=0 for ubwc-mip-off; the layout switch is read once per process).
+     const bool ubwc_mip_on = std::strcmp(argv[1], "ubwc-mip-on") == 0;
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index faeb02f..e444404 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1220,8 +1220,19 @@ NM_V2_A840_FEATURE_ENV(shared_ubwc, "NM_A840_SHARED_UBWC")
+ // (nothing in this pass has written the attachments yet); =0 restores the unconditional flag.
+ NM_V2_A840_FEATURE_ENV(fb_skip_first, "NM_A840_FB_SKIP_FIRST")
+ // iceland NM-P1 (rank 14): mipmapped UBWC textures on gen8 (C++ layout reads the same
+-// variable; nm_a740_ubwc_mip_enabled). =0 restores the mips==1-only creation gates below.
+-NM_V2_A840_FEATURE_ENV(ubwc_mip, "NM_A840_UBWC_MIP")
++// variable; nm_a740_ubwc_mip_enabled). Opt-in since the copies into such a texture use a
++// one-level layout the sampler does not read (nm_chip_ubwc_mip_create_allowed,
++// descriptors_a8xx.h): on only on gen8 with NM_A840_UBWC_MIP=1 or the boot word
++// nm-ubwc-mip=1 (bridged to that variable at load, nm_v2_ubwc_mip_bridge); unset or =0
++// keeps the mips==1-only creation gates below, so mipmapped textures take the linear
++// chain. Read once per process (-1 = unset), as the switches above.
++static inline int nm_v2_a840_ubwc_mip_env(void) {
++    static const int sEnv = nm_a840_ubwc_mip_env_state(getenv("NM_A840_UBWC_MIP"));
++    return sEnv;
++}
++static inline BOOL nm_v2_a840_ubwc_mip_enabled(uint32_t chip_id) {
++    return nm_chip_ubwc_mip_create_allowed(chip_id, nm_v2_a840_ubwc_mip_env()) ? YES : NO;
++}
+ // iceland NMF2 (Batch 2): same read-once pattern; the pm4 emitter reads NM_A840_MSAA8 too.
+ NM_V2_A840_FEATURE_ENV(msaa8, "NM_A840_MSAA8")
+ // iceland NMF3 (Batch 3): YUV answers, the working-set cap and the custom border colour, same
+@@ -3910,6 +3921,14 @@ __attribute__((constructor)) static void nm_v2_bindless_safe_bridge(void) {
+     if (getenv("NATIVE_METAL_BINDLESS_SAFE") == nullptr && nm_v2_boot_word_present("nm-bindless-safe=1"))
+         setenv("NATIVE_METAL_BINDLESS_SAFE", "1", 0);
+ }
++// Mipmapped UBWC colour textures on gen8 (nm_v2_a840_ubwc_mip_enabled; the PM4 layout, emitter and planner read the
++// same variable). Default off: copies into such a texture address a one-level layout the sampler does not read. On
++// with the boot word nm-ubwc-mip=1 -> NM_A840_UBWC_MIP=1 at dylib load, or that env var for one process; an explicit
++// NM_A840_UBWC_MIP=0 wins over the word.
++__attribute__((constructor)) static void nm_v2_ubwc_mip_bridge(void) {
++    if (getenv("NM_A840_UBWC_MIP") == nullptr && nm_v2_boot_word_present("nm-ubwc-mip=1"))
++        setenv("NM_A840_UBWC_MIP", "1", 0);
++}
+ // WB U8 scheduled-on-submit and the display hold (OnePlus Pad 2 Pro a372044 / aa226c1 and AdrenoMetal 6973c34, MIT,
+ // methods; our kernel's own selector, inbox/inst18wb/U8-SELECTOR.md). Default off until the tablet passes: on with the
+ // boot word nm-displayhold=1 -> NATIVE_METAL_DISPLAYHOLD=1 at dylib load, or that env var for one process. Needs the
+-- 
+2.43.0
+

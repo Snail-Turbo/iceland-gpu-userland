@@ -277,6 +277,14 @@ used. Register and descriptor words come from this project's pinned Mesa (MIT).
 | 0174 T1 R3b | `.mm` (SPDX MIT) | the method of UniXNU/NativeMetal 2c77683 (BSD-2-Clause-Patent): the specialisation cache keeps the first published entry; written fresh, default off (`nm-spec-keep=1`) |
 | 0175 T1 R2 | `.mm`, `cpp/air-to-nir/{include/air_to_nir/bindless_safe.h,src/air_to_nir.cpp,src/air_to_nir_cabi.cpp,src/ir3_pipeline.cpp}`, `cpp/pm4-a740/{include,src}`, `cpp/pm4-a8xx/{include,src,tests}` (SPDX MIT) | the methods of UniXNU/NativeMetal dc1a084, 6790a6d and pull request 83 (a)-(c) (BSD-2-Clause-Patent): texture handle = resource id, empty texture / default sampler in the Tier-2 heaps (A6XX and A8XX words from our Mesa pin), Tier-2 slot clamp, graphics bindless bases restored across IB1 splits, no speculable preamble loads; written fresh, LRZ part (d) not taken, default off (`nm-bindless-safe=1`) |
 
+## Patches 0176- (22 Dec 2026, this project's own changes)
+
+No third-party material: the code is this project's own, in files that carry SPDX `MIT`. No GPL code is used.
+
+| Patch | Files | Basis |
+|---|---|---|
+| 0176 | `.mm`, `cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h`, `cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp` (SPDX MIT) | own code: UBWC for mipmapped colour textures on the A840 becomes opt-in (`nm-ubwc-mip=1` or `NM_A840_UBWC_MIP=1`, default 0); host test mode `b2t` |
+
 ## UniXNU/NativeMetal at f884d7ea60
 
 - No `LICENSE` file in the repository.
