@@ -1,6 +1,6 @@
-From 1b474352b265d68231d8fad164922e37516ef0d7 Mon Sep 17 00:00:00 2001
+From f452c94d1b29548423a5c66cd9b0b5d68653747e Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
-Date: Tue, 22 Dec 2026 09:04:06 +0200
+Date: Tue, 22 Dec 2026 10:15:50 +0200
 Subject: [PATCH 176/177] UBWC for textures with a mip chain is opt-in on the
  A840 (nm-ubwc-mip, default 0)
 
@@ -27,11 +27,17 @@ layout the gate selects; the 2D engine's destination address must equal
 the address the A840 sampler descriptor reads. Default and
 NM_A840_UBWC_MIP=0: 77 of 77 agree. NM_A840_UBWC_MIP=1: 70 of 77 differ
 (only 16x16 agrees), so that run fails by design.
+
+New ObjC runtime test test_ubwc_mip_default_linear: with the gate at
+its default, 256x256 Private textures with 9 levels (R8, RGBA8, RGB9E5)
+are created linear on the device, in an automatic heap and in a
+placement heap. With NM_A840_UBWC_MIP=1 it only prints the layouts.
 ---
  .../include/pm4_a8xx/descriptors_a8xx.h       |  17 +++
  cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp   | 127 +++++++++++++++++-
  .../NativeAdrenoMetalV2.mm                    |  23 +++-
- 3 files changed, 163 insertions(+), 4 deletions(-)
+ .../tests/nmv2_objc_runtime_test.mm           |  69 ++++++++++
+ 4 files changed, 232 insertions(+), 4 deletions(-)
 
 diff --git a/cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h b/cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h
 index 5de2abe..fffde67 100644
@@ -267,6 +273,93 @@ index faeb02f..e444404 100644
  // WB U8 scheduled-on-submit and the display hold (OnePlus Pad 2 Pro a372044 / aa226c1 and AdrenoMetal 6973c34, MIT,
  // methods; our kernel's own selector, inbox/inst18wb/U8-SELECTOR.md). Default off until the tablet passes: on with the
  // boot word nm-displayhold=1 -> NATIVE_METAL_DISPLAYHOLD=1 at dylib load, or that env var for one process. Needs the
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 565ad90..0ee7232 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -3801,6 +3801,74 @@ static void test_sched_scheduled_present_defaults(id<MTLDevice>) {
+            nmv2_sched_present_expected_for(chips[3]) ? 1 : 0, nmv2_sched_present_expected_for(chips[4]) ? 1 : 0);
+ }
+ 
++// Item 27 (NM_A840_UBWC_MIP opt-in): with the gate at its default (NM_A840_UBWC_MIP unset or 0, no nm-ubwc-mip=1), a
++// Private mipmapped colour texture is created linear, on the device, in an automatic heap and in a placement heap: the
++// copies into a mipmapped UBWC texture use a one-level layout the sampler does not read. 256x256, 9 levels, R8, RGBA8
++// and RGB9E5. With the opt-in set the layouts are only printed (the A840 may then take UBWC 4.0).
++static void test_ubwc_mip_default_linear(id<MTLDevice> dev) {
++    const char *mipEnv = getenv("NM_A840_UBWC_MIP");
++    const bool optIn = mipEnv != nullptr && mipEnv[0] != '\0' && mipEnv[0] != '0';
++    Class texClass = NSClassFromString(@"NMV2Texture");
++    assert(texClass != nil);
++    const MTLPixelFormat fmts[] = {MTLPixelFormatR8Unorm, MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGB9E5Float};
++    const char *fmtNames[] = {"R8", "RGBA8", "RGB9E5"};
++    unsigned checked = 0;
++    for (size_t f = 0; f < sizeof(fmts) / sizeof(fmts[0]); ++f) {
++        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmts[f]
++                                                                                       width:256
++                                                                                      height:256
++                                                                                   mipmapped:YES];
++        td.storageMode = MTLStorageModePrivate;
++        td.usage = MTLTextureUsageShaderRead;
++        assert(td.mipmapLevelCount == 9);
++        id<MTLTexture> devTex = [dev newTextureWithDescriptor:td];
++        assert(devTex != nil && devTex.mipmapLevelCount == 9);
++
++        const MTLSizeAndAlign sa = [dev heapTextureSizeAndAlignWithDescriptor:td];
++        assert(sa.size > 0);
++        MTLHeapDescriptor *autoDesc = [[MTLHeapDescriptor alloc] init];
++        autoDesc.size = sa.size + sa.align;
++        autoDesc.storageMode = MTLStorageModePrivate;
++        autoDesc.type = MTLHeapTypeAutomatic;
++        id<MTLHeap> autoHeap = [dev newHeapWithDescriptor:autoDesc];
++        assert(autoHeap != nil);
++        id<MTLTexture> autoTex = [autoHeap newTextureWithDescriptor:td];
++        assert(autoTex != nil && autoTex.mipmapLevelCount == 9);
++
++        MTLHeapDescriptor *placeDesc = [[MTLHeapDescriptor alloc] init];
++        placeDesc.size = sa.size + sa.align;
++        placeDesc.storageMode = MTLStorageModePrivate;
++        placeDesc.type = MTLHeapTypePlacement;
++        id<MTLHeap> placeHeap = [dev newHeapWithDescriptor:placeDesc];
++        assert(placeHeap != nil);
++        id<MTLTexture> placeTex = [placeHeap newTextureWithDescriptor:td offset:0];
++        assert(placeTex != nil && placeTex.mipmapLevelCount == 9);
++
++        id<MTLTexture> texs[] = {devTex, autoTex, placeTex};
++        const char *where[] = {"device", "automatic heap", "placement heap"};
++        for (size_t i = 0; i < 3; ++i) {
++            assert([(id)texs[i] isKindOfClass:texClass]);
++            const uint16_t layout = nm_v2_host_test_texture_layout(texs[i]);
++            if (!optIn) {
++                if (layout != NM_LAYOUT_LINEAR)
++                    fprintf(stderr, "FAIL: %s 9-level Private texture (%s) has layout %u, expected linear\n",
++                            fmtNames[f], where[i], (unsigned)layout);
++                assert(layout == NM_LAYOUT_LINEAR);
++                ++checked;
++            } else {
++                printf("  ubwc-mip opt-in: %s 9-level Private texture (%s) layout %u\n", fmtNames[f], where[i],
++                       (unsigned)layout);
++            }
++        }
++    }
++    if (!optIn)
++        printf("PASS: test_ubwc_mip_default_linear (%s mock: %u 9-level Private textures linear: R8 / RGBA8 / RGB9E5 on "
++               "the device, in an automatic heap and in a placement heap)\n",
++               nmv2_mock_is_a840() ? "A840" : "A740", checked);
++    else
++        printf("PASS: test_ubwc_mip_default_linear (NM_A840_UBWC_MIP=%s: layouts printed, not checked)\n", mipEnv);
++}
++
+ // WE1 U2 (patch 0171): NATIVE_METAL_REFUSE_ENC=1 is the "on" side. A render pass that cannot be encoded (no descriptor)
+ // returns an ended encoder, every call on it is a no-op, and the command buffer reports the error; off, nil as before.
+ static void test_we1_u2_refusing_render_encoder(id<MTLDevice> dev) {
+@@ -5482,6 +5550,7 @@ int main() {
+         NMV2_RUN_TEST(test_nmx_seal_writes_before_render_pass, dev);
+         NMV2_RUN_TEST(test_a7w_mid_cb_signal_fifo, dev);
+         NMV2_RUN_TEST(test_sched_scheduled_present_defaults, dev);
++        NMV2_RUN_TEST(test_ubwc_mip_default_linear, dev);
+         NMV2_RUN_TEST(test_we1_u2_refusing_render_encoder, dev);
+         NMV2_RUN_TEST(test_t1_r3a_commit_waits_for_open_encoder, dev);
+ #if !defined(NM_V2_NO_AIR_COMPILER)
 -- 
 2.43.0
 

@@ -283,7 +283,7 @@ No third-party material: the code is this project's own, in files that carry SPD
 
 | Patch | Files | Basis |
 |---|---|---|
-| 0176 | `.mm`, `cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h`, `cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp` (SPDX MIT) | own code: UBWC for mipmapped colour textures on the A840 becomes opt-in (`nm-ubwc-mip=1` or `NM_A840_UBWC_MIP=1`, default 0); host test mode `b2t` |
+| 0176 | `.mm`, `cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h`, `cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp`, `objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm` (SPDX MIT) | own code: UBWC for mipmapped colour textures on the A840 becomes opt-in (`nm-ubwc-mip=1` or `NM_A840_UBWC_MIP=1`, default 0); host test mode `b2t`; ObjC runtime test `test_ubwc_mip_default_linear` |
 | 0177 | `tools/nm-gpubench/{nm_gpubench.mm,README.md}` (SPDX MIT) | own code: the `mipcheck` scene of NativeMetal's MIT benchmark (per-level upload and read-back of a mipmapped texture, `--mip-frames N` sampling frames, their timings valid only with the default gate) |
 
 ## UniXNU/NativeMetal at f884d7ea60
