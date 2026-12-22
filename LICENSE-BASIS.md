@@ -277,7 +277,7 @@ used. Register and descriptor words come from this project's pinned Mesa (MIT).
 | 0174 T1 R3b | `.mm` (SPDX MIT) | the method of UniXNU/NativeMetal 2c77683 (BSD-2-Clause-Patent): the specialisation cache keeps the first published entry; written fresh, default off (`nm-spec-keep=1`) |
 | 0175 T1 R2 | `.mm`, `cpp/air-to-nir/{include/air_to_nir/bindless_safe.h,src/air_to_nir.cpp,src/air_to_nir_cabi.cpp,src/ir3_pipeline.cpp}`, `cpp/pm4-a740/{include,src}`, `cpp/pm4-a8xx/{include,src,tests}` (SPDX MIT) | the methods of UniXNU/NativeMetal dc1a084, 6790a6d and pull request 83 (a)-(c) (BSD-2-Clause-Patent): texture handle = resource id, empty texture / default sampler in the Tier-2 heaps (A6XX and A8XX words from our Mesa pin), Tier-2 slot clamp, graphics bindless bases restored across IB1 splits, no speculable preamble loads; written fresh, LRZ part (d) not taken, default off (`nm-bindless-safe=1`) |
 
-## Patches 0176- (22 Dec 2026, this project's own changes)
+## Patches 0176-0177 (22 Dec 2026, this project's own changes)
 
 No third-party material: the code is this project's own, in files that carry SPDX `MIT`. No GPL code is used.
 
@@ -285,6 +285,15 @@ No third-party material: the code is this project's own, in files that carry SPD
 |---|---|---|
 | 0176 | `.mm`, `cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h`, `cpp/pm4-a8xx/tests/a8xx_perf_rules_test.cpp`, `objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm` (SPDX MIT) | own code: UBWC for mipmapped colour textures on the A840 becomes opt-in (`nm-ubwc-mip=1` or `NM_A840_UBWC_MIP=1`, default 0); host test mode `b2t`; ObjC runtime test `test_ubwc_mip_default_linear` |
 | 0177 | `tools/nm-gpubench/{nm_gpubench.mm,README.md}` (SPDX MIT) | own code: the `mipcheck` scene of NativeMetal's MIT benchmark (per-level upload and read-back of a mipmapped texture, `--mip-frames N` sampling frames, their timings valid only with the default gate) |
+
+## Patch 0178 (22 Dec 2026, from UniXNU/NativeMetal pull request 95)
+
+Method only, from material under BSD-2-Clause-Patent (`NOTICE` item 40); the code is written fresh in files that
+carry SPDX `MIT`. No GPL code is used.
+
+| Patch | Files | Basis |
+|---|---|---|
+| 0178 | `.mm`, `objc/NativeAdrenoMetalV2/{nm_ws_capture_skip.h,tests/nm_ws_capture_skip_test.cpp}` (SPDX MIT) | the method of UniXNU/NativeMetal pull request 95, commit f99ddcd97e, first rule only (BSD-2-Clause-Patent): a capture-shaped WindowServer write on the main thread inside a frame update younger than 150 ms does not wait for the GPU, but its command buffer still waits for its submission and takes no offload path; the begin / finish hook is installed in every WindowServer process, under one lock with the ca-free-wakeup hook; written fresh, the IOSurfaceIsInUse rule not taken, built in (off: `nm-capskip=0`) |
 
 ## UniXNU/NativeMetal at f884d7ea60
 

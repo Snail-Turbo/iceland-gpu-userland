@@ -384,6 +384,15 @@ LICENSE-BASIS.md.
     (nm-bindless-safe=1). No text is copied.
     Copyright (c) 2026, UniXNU contributors.
 
+40. Patch 0178 takes the method of UniXNU/NativeMetal pull request 95, commit f99ddcd97e (BSD-2-Clause-Patent, text
+    below), its first rule only: a WindowServer GPU write to a linear capture-shaped IOSurface that is recorded on
+    the main thread between -[CAWindowServerDisplay beginExternalUpdate:usingSoftwareRenderer:] and
+    -finishExternalUpdate:withFlags:debugInfo: of an update that began less than 150 ms ago is frame work, and its
+    command buffer does not wait for the GPU (it still waits for its submission); real captures keep the wait.
+    Written fresh for objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm and nm_ws_capture_skip.h; the
+    IOSurfaceIsInUse rule is not taken; built in (off: nm-capskip=0). No text is copied.
+    Copyright (c) 2026, UniXNU contributors.
+
 Changes in patches/nativemetal-nm/0001-0059 (no 0013 and 0023 since 8 Dec 2026) are by the iceland project,
 except patch 0036, which is the commit of item 14 by its own author (patch 0001 imports item 2; patch 0025
 ports item 6; patches 0048-0050 restore item 20's code of item 1), and are offered

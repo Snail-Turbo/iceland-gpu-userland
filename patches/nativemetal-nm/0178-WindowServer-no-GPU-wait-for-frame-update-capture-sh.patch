@@ -1,0 +1,660 @@
+From 31347121e0243c841c78e4c19de3503a9d44dcee Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 10:12:45 +0200
+Subject: [PATCH 178/178] WindowServer: no GPU wait for frame-update
+ capture-shaped writes (nm-capskip, built in)
+
+A WindowServer GPU write to a linear, non-swapchain IOSurface is treated
+as a screen capture and its command buffer waits for the GPU before it
+reports scheduled. Core Animation's own frame work writes such surfaces
+too, on the main thread between -[CAWindowServerDisplay
+beginExternalUpdate:usingSoftwareRenderer:] and
+-finishExternalUpdate:withFlags:debugInfo:, and there the wait stalls
+the main thread for the frame's GPU time. Without it the display has to
+wait for the frame's GPU work itself, and by default it waits at most
+50 ms: a frame whose GPU work runs longer is shown unfinished. The
+kernel word icegop_fencewait=1 raises that limit to 1 s.
+
+nm_v2_is_ws_linear_iosurface_write now returns NO for a write recorded
+on WindowServer's main thread inside an update that began less than
+150 ms ago. Writes from other threads, with no update open, in a stale
+update, or in replayd keep the wait.
+
+Only the wait for the GPU is dropped, never the wait for the
+submission: -commit of a buffer with a skipped write still returns only
+after the buffer is submitted (also with shadow work) and takes no
+offload path (async commit, nm-ws-offload, display hold). SkyLight
+flushes the copy_forward just before finishExternalUpdate with a plain
+-commit, and this keeps that copy ahead of the swap on the ring.
+
+The rules are pure functions in nm_ws_capture_skip.h with a host test
+(tests/nm_ws_capture_skip_test.cpp, 35 checks).
+
+The begin / finish hook of the nm-ws-offload work is installed for
+every WindowServer queue, whatever its executors; the finish-hook drain
+and the queue registration still need nm-ws-offload=1. The
+ca-free-wakeup hook replaces the same begin method; both words are on
+every boot line, so both hooks run together, and both are now installed
+under one lock.
+
+Built in; off with the boot word nm-capskip=0 or
+NATIVE_METAL_DISABLE_CAPSKIP=1. One line every 10 s in WindowServer,
+printed from the finish hook and from the two places that count a
+capture wait:
+  nmv2-wscap updates_begun / updates_finished / capwait_done /
+  capwait_skipped / kept_thread / kept_noupdate / kept_stale / kept_off
+  / wait_max_us / wait_failed / capskip / hooked
+kept_* give the reason a waited buffer kept its wait, wait_max_us the
+longest capture wait and wait_failed the waits that timed out or failed.
+The first 8 distinct skipped surfaces are logged once each with fourcc
+and size (nmv2-wscap skip surface).
+
+Not covered: an HDR or VideoToolbox display stream reads the surface
+just swapped; if VideoToolbox copies it on the CPU, nothing waits for
+the GPU any more.
+
+Method of UniXNU/NativeMetal pull request 95, commit f99ddcd97e (first
+rule only, BSD-2-Clause-Patent), written fresh; the IOSurfaceIsInUse
+rule is not taken.
+---
+ .../NativeAdrenoMetalV2.mm                    | 220 ++++++++++++++++--
+ objc/NativeAdrenoMetalV2/nm_ws_capture_skip.h |  78 +++++++
+ .../tests/nm_ws_capture_skip_test.cpp         |  78 +++++++
+ 3 files changed, 351 insertions(+), 25 deletions(-)
+ create mode 100644 objc/NativeAdrenoMetalV2/nm_ws_capture_skip.h
+ create mode 100644 objc/NativeAdrenoMetalV2/tests/nm_ws_capture_skip_test.cpp
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index e444404..d2a89e3 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -58,6 +58,7 @@
+ #include "../../cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h"
+ #include "../../cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h"
+ #include "../../cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h"
++#include "nm_ws_capture_skip.h"
+ 
+ // M3b: bindless descriptors are packed for the chip GetDeviceInfo reports (one GPU per process; set by
+ // NMV2DeviceState init). Gen8 (A830 / A840) gets the A8XX_TEX_MEMOBJ / A8XX_TEX_SAMP layouts, every other
+@@ -2871,6 +2872,8 @@ struct NMV2CmdPhysAccess {
+     NmV2ResourceInfo directToken;        // valid when shadowRoot == nil
+     BOOL isWrite;
+     BOOL syncDirectWrite = NO;           // S18 F160: capture write, wait GPU fence before IPC return (WindowServer / replayd)
++    BOOL captureSkipped = NO;            // nm-capskip: capture-shaped write inside a WindowServer frame update, no wait
++    uint8_t capKeepBits = 0;             // nm-capskip: why a capture write kept its wait (nm_ws_capture_keep_bit)
+ };
+ 
+ @interface NMV2ShadowSyncEntry : NSObject {
+@@ -3576,7 +3579,13 @@ static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs) {
+     }
+     gNmCaFreeWakeupDisabled.store(access("/tmp/nm_disable_free_wakeup", F_OK) == 0, std::memory_order_relaxed);
+ }
+-static bool nm_v2_ca_install_free_wakeup(unsigned hz) {
++// One lock for every hook on -[CAWindowServerDisplay beginExternalUpdate:usingSoftwareRenderer:]: this one
++// (ca-free-wakeup=1) and the W4 G17 / nm-capskip begin / finish hook (nm_v2_ws_offload_install_locked) each read the
++// method's current implementation and replace it. Both words are on every boot line (ca-free-wakeup=1 on the test
++// and installed lines, nm-capskip built in), so both hooks run together on every WindowServer start; under this lock
++// each keeps the other's wrapper as its original, in either order.
++static os_unfair_lock gNmCaBeginHookLock = OS_UNFAIR_LOCK_INIT;
++static bool nm_v2_ca_install_free_wakeup_locked(unsigned hz) {
+     if (gNmCaWakeInstalled.load(std::memory_order_acquire)) return true;
+     Class display = objc_getClass("CAWindowServerDisplay");
+     static SEL wakeSel = sel_registerName("nextWakeupTime");
+@@ -3623,6 +3632,12 @@ static bool nm_v2_ca_install_free_wakeup(unsigned hz) {
+     os_log(nm_v2_os_log(), "nmv2-ca-pacing free-wakeup on (%.2f ms, hz=%u)", refresh * 1e3, hz);
+     return true;
+ }
++static bool nm_v2_ca_install_free_wakeup(unsigned hz) {
++    os_unfair_lock_lock(&gNmCaBeginHookLock);
++    const bool done = nm_v2_ca_install_free_wakeup_locked(hz);
++    os_unfair_lock_unlock(&gNmCaBeginHookLock);
++    return done;
++}
+ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
+     const char *prog = getprogname();
+     if (!prog || strcmp(prog, "WindowServer") != 0) return;
+@@ -12439,6 +12454,8 @@ struct NMV2RenderSlotTable {
+     BOOL _countedDeferredPresent;
+     std::vector<uint32_t> _scheduledPresentTokens;  // S18 F172: drawable token ids this CB registered as in flight (scheduled present)
+     BOOL _hasDirectCaptureWrite;                    // S18 F160: this CB writes a linear capture IOSurface (WindowServer / replayd)
++    BOOL _hasSkippedCaptureWrite;                   // nm-capskip: such a write inside a frame update, not waited for
++    uint8_t _capKeepBits;                           // nm-capskip: reasons the capture writes kept their wait
+     BOOL _scheduledOnSubmit;                        // WB U8: marked by commitAndWaitUntilSubmitted / presentDrawable / addScheduledHandler
+     std::atomic<uint64_t> _holdTicket;              // WB U8: the display-hold ticket this CB holds (0 = none)
+     BOOL _hasGpuCommands;
+@@ -12995,7 +13012,27 @@ static uint32_t nm_v2_capsync_extra_skip_fourcc(void) {
+     });
+     return sSkip;
+ }
+-static inline BOOL nm_v2_is_ws_linear_iosurface_write(NMV2Texture *tex) {
++// nm-capskip (UniXNU/NativeMetal PR #95, first rule only, BSD-2-Clause-Patent, method; nm_ws_capture_skip.h): a
++// capture-shaped write recorded on WindowServer's main thread between -beginExternalUpdate:usingSoftwareRenderer: and
++// -finishExternalUpdate:withFlags:debugInfo: of an update that began less than 150 ms ago is Core Animation's frame work,
++// not a capture: the function returns NO for it (and says so through outSkipped), so its command buffer does not wait for
++// the GPU. Real captures (other threads, no update open, replayd) keep the wait. The begin / finish hook is installed in
++// WindowServer whatever nm-ws-offload says (nm_v2_ws_register_queue). Built in (1); off: boot word nm-capskip=0 or
++// NATIVE_METAL_DISABLE_CAPSKIP=1. Counters every 10 s in WindowServer: nmv2-wscap (nm_v2_wscap_log_maybe).
++// Only the GPU wait is dropped: -commit still returns after the submission (nm_ws_commit_waits_for_submission).
++static NmWsCapDecision nm_v2_ws_capture_decide_now(void);   // defined with the begin / finish hook (W4 G17 block)
++static std::atomic<uint64_t> gNmWsCapWaitsDone{0};      // command buffers that waited for a capture write
++static std::atomic<uint64_t> gNmWsCapWaitsSkipped{0};   // command buffers whose only capture writes were skipped
++static std::atomic<uint64_t> gNmWsCapKeptOtherThread{0};  // waited buffers by reason (a buffer may count twice)
++static std::atomic<uint64_t> gNmWsCapKeptNoUpdate{0};
++static std::atomic<uint64_t> gNmWsCapKeptStale{0};
++static std::atomic<uint64_t> gNmWsCapKeptOff{0};          // word off, no hook, or replayd
++static std::atomic<uint64_t> gNmWsCapWaitMaxNs{0};        // longest capture wait
++static std::atomic<uint64_t> gNmWsCapWaitFailed{0};       // waits that timed out or failed (nm_v2_wait_fence != OK)
++static inline BOOL nm_v2_is_ws_linear_iosurface_write(NMV2Texture *tex, BOOL *outSkipped = nullptr,
++                                                      uint8_t *outKeepBits = nullptr) {
++    if (outSkipped) *outSkipped = NO;
++    if (outKeepBits) *outKeepBits = 0;
+     if (__builtin_expect(!nm_v2_is_window_server_proc() && !nm_v2_is_replayd_proc(), 1)) return NO;
+     static const bool sCapSyncOn = []() {
+         const char *old = getenv("NATIVE_METAL_DISABLE_CAPTURE_SYNC");
+@@ -13011,6 +13048,32 @@ static inline BOOL nm_v2_is_ws_linear_iosurface_write(NMV2Texture *tex) {
+     if (fourcc == 0x26424741u /* '&BGA' */ || fourcc == 0x26773461u /* '&w4a' */) return NO;
+     const uint32_t extra = nm_v2_capsync_extra_skip_fourcc();
+     if (extra != 0u && fourcc == extra) return NO;
++    const NmWsCapDecision capDecision = nm_v2_ws_capture_decide_now();
++    if (capDecision == NM_WS_CAP_SKIP) {
++        if (outSkipped) *outSkipped = YES;
++        // log each distinct skipped surface (fourcc and size) once, the first 8, so a capture that a later macOS moves
++        // inside the update shows up by name
++        static std::atomic<uint64_t> sSkipSeen[8];
++        static std::atomic<uint32_t> sSkipSeenN{0};
++        const uint32_t w = (uint32_t)IOSurfaceGetWidth(base->_iosurface), h = (uint32_t)IOSurfaceGetHeight(base->_iosurface);
++        const uint64_t key = ((uint64_t)fourcc << 32) ^ ((uint64_t)w << 16) ^ (uint64_t)h ^ 1ULL;
++        bool skipSeen = false;
++        const uint32_t sn = std::min<uint32_t>(sSkipSeenN.load(std::memory_order_acquire), 8u);
++        for (uint32_t i = 0; i < sn; ++i) {
++            if (sSkipSeen[i].load(std::memory_order_relaxed) == key) { skipSeen = true; break; }
++        }
++        if (!skipSeen && sSkipSeenN.load(std::memory_order_relaxed) < 8u) {
++            const uint32_t idx = sSkipSeenN.fetch_add(1u, std::memory_order_acq_rel);
++            if (idx < 8u) {
++                sSkipSeen[idx].store(key, std::memory_order_relaxed);
++                const char c[5] = {(char)(fourcc >> 24), (char)(fourcc >> 16), (char)(fourcc >> 8), (char)fourcc, 0};
++                os_log(nm_v2_os_log(), "nmv2-wscap skip surface %u/8 fourcc=0x%08x '%{public}s' %ux%u", idx + 1u,
++                       (unsigned)fourcc, c, w, h);
++            }
++        }
++        return NO;
++    }
++    if (outKeepBits) *outKeepBits = nm_ws_capture_keep_bit(capDecision);
+     // log each distinct synced fourcc once (small fixed table; the display-out swapchain format shows up here if it is not skipped)
+     static std::atomic<uint32_t> sSeen[8];
+     static std::atomic<uint32_t> sSeenN{0};
+@@ -13039,7 +13102,9 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess>
+     if (tex->_isBufferShadow) {
+         nm_v2_sync_buffer_shadow_tex(tex);
+     }
+-    const BOOL syncDirect = isWrite && nm_v2_is_ws_linear_iosurface_write(tex);
++    BOOL capSkipped = NO;
++    uint8_t capKeepBits = 0;
++    const BOOL syncDirect = isWrite && nm_v2_is_ws_linear_iosurface_write(tex, &capSkipped, &capKeepBits);
+     // Plane 0 (shadow OR direct)
+     if (tex->_iosurfaceShadowRoot) {
+         out.push_back(NMV2CmdPhysAccess{
+@@ -13047,7 +13112,7 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess>
+     } else {
+         NMV2PhysRange pr{};
+         if (nm_v2_texture_effective_phys_range(tex, &pr)) {
+-            out.push_back(NMV2CmdPhysAccess{nil, pr, tex->_res, isWrite, syncDirect});
++            out.push_back(NMV2CmdPhysAccess{nil, pr, tex->_res, isWrite, syncDirect, capSkipped, capKeepBits});
+         }
+     }
+     // Plane 1 (bi-planar YCbCr: shadow OR direct, #510 P2 #17)
+@@ -13057,7 +13122,7 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess>
+     } else if (tex->_plane1Res.token_id != 0) {
+         NMV2PhysRange p1Pr{};
+         if (nm_v2_texture_effective_plane1_phys_range(tex, &p1Pr)) {
+-            out.push_back(NMV2CmdPhysAccess{nil, p1Pr, tex->_plane1Res, isWrite, syncDirect});
++            out.push_back(NMV2CmdPhysAccess{nil, p1Pr, tex->_plane1Res, isWrite, syncDirect, capSkipped, capKeepBits});
+         }
+     }
+ }
+@@ -22400,9 +22465,11 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
+ // Second core: no user-space pinning. The kernel's icesched_ws already wakes WindowServer real-time threads on an
+ // idle prime core of our Oryon cluster 1 (cpu6/cpu7; the main thread is bound to cpu6 by icesched_wsbind), so the
+ // rt-submit thread lands on the other prime core.
+-// Default off: the hooked selector could not be checked in our 26C5035r QuartzCore, so the hook is installed only
+-// with nm-ws-offload=1 (or NATIVE_METAL_WS_OFFLOAD=1) and only when the runtime finds both selectors with the
+-// expected shape (argument counts, BOOL return, scalar arguments); otherwise it logs and nothing changes.
++// The offload is default off (nm-ws-offload=1 or NATIVE_METAL_WS_OFFLOAD=1). The begin / finish hook itself is
++// installed in every WindowServer process, because nm-capskip (built in) needs it, and only when the runtime finds
++// both selectors with the expected shape (argument counts, BOOL return, scalar arguments); otherwise it logs, every
++// capture write keeps its wait and nothing else changes. Its begin wrapper is installed under gNmCaBeginHookLock, the
++// lock of the ca-free-wakeup hook on the same method.
+ static std::atomic<bool> gNmWsFinishHooked{false};
+ static std::atomic<bool> gNmWsInExternalUpdate{false};
+ static std::atomic<uint64_t> gNmWsExternalUpdateStartNs{0};
+@@ -22410,7 +22477,10 @@ static std::atomic<uint32_t> gNmWsDrainTimeouts{0};
+ static os_unfair_lock gNmWsQueuesLock = OS_UNFAIR_LOCK_INIT;
+ static NSHashTable<NMV2CommandQueue *> *gNmWsQueues = nil;
+ static int gNmWsInstallState = 0;  // 0 = not tried / class not loaded yet, 1 = done (hooked or refused); gNmWsQueuesLock
+-static constexpr uint64_t kNmWsUpdateWindowNs = 150000000ULL;  // a frame update older than this is not trusted
++static constexpr uint64_t kNmWsUpdateWindowNs = kNmWsCaptureSkipWindowNs;  // a frame update older than this is not trusted
++static std::atomic<uint64_t> gNmWsUpdatesBegun{0};     // nm-capskip counters (nmv2-wscap)
++static std::atomic<uint64_t> gNmWsUpdatesFinished{0};
++static std::atomic<uint64_t> gNmWsCapLogLastNs{0};
+ static constexpr uint64_t kNmWsDrainBoundNs = 100000000ULL;    // longest finish-hook wait per update
+ 
+ static bool nm_v2_ws_offload_on(void) {
+@@ -22422,6 +22492,48 @@ static bool nm_v2_ws_offload_on(void) {
+     return on;
+ }
+ 
++static bool nm_v2_capskip_on(void) {
++    static const bool on = nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_CAPSKIP", "nm-capskip=0");
++    return on;
++}
++// nm-capskip rule (nm_ws_capture_skip.h): main thread, hook installed, update open and younger than 150 ms; any other
++// answer keeps the wait and names why (replayd and other processes: KEEP_OFF).
++static NmWsCapDecision nm_v2_ws_capture_decide_now(void) {
++    if (!nm_v2_is_window_server_proc()) return NM_WS_CAP_KEEP_OFF;
++    return nm_ws_capture_decide(nm_v2_capskip_on(), gNmWsFinishHooked.load(std::memory_order_acquire),
++                                pthread_main_np() != 0, gNmWsInExternalUpdate.load(std::memory_order_acquire),
++                                gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed),
++                                clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
++}
++// One cumulative line every 10 s in WindowServer, from the finish hook and from the two places that count a capture
++// wait (so captures on a still screen show up too):
++//   nmv2-wscap updates_begun=<n> updates_finished=<n> capwait_done=<n> capwait_skipped=<n> kept_thread=<n>
++//              kept_noupdate=<n> kept_stale=<n> kept_off=<n> wait_max_us=<n> wait_failed=<n> capskip=<0|1> hooked=<0|1>
++// capwait_done counts command buffers that waited for a capture write, capwait_skipped those that would have waited
++// and did not because every such write was inside a frame update. kept_* say why the waited buffers kept their wait
++// (another thread, no update open, an update 150 ms old or more, the rule off / not WindowServer); a buffer with
++// writes of two kinds counts in both. wait_max_us is the longest capture wait, wait_failed the waits that timed out
++// or failed.
++static void nm_v2_wscap_log_maybe(uint64_t nowNs) {
++    uint64_t last = gNmWsCapLogLastNs.load(std::memory_order_relaxed);
++    if (!nm_ws_capture_log_due(last, nowNs)) return;
++    if (!gNmWsCapLogLastNs.compare_exchange_strong(last, nowNs, std::memory_order_relaxed)) return;
++    os_log(nm_v2_os_log(),
++           "nmv2-wscap updates_begun=%llu updates_finished=%llu capwait_done=%llu capwait_skipped=%llu kept_thread=%llu "
++           "kept_noupdate=%llu kept_stale=%llu kept_off=%llu wait_max_us=%llu wait_failed=%llu capskip=%u hooked=%u",
++           (unsigned long long)gNmWsUpdatesBegun.load(std::memory_order_relaxed),
++           (unsigned long long)gNmWsUpdatesFinished.load(std::memory_order_relaxed),
++           (unsigned long long)gNmWsCapWaitsDone.load(std::memory_order_relaxed),
++           (unsigned long long)gNmWsCapWaitsSkipped.load(std::memory_order_relaxed),
++           (unsigned long long)gNmWsCapKeptOtherThread.load(std::memory_order_relaxed),
++           (unsigned long long)gNmWsCapKeptNoUpdate.load(std::memory_order_relaxed),
++           (unsigned long long)gNmWsCapKeptStale.load(std::memory_order_relaxed),
++           (unsigned long long)gNmWsCapKeptOff.load(std::memory_order_relaxed),
++           (unsigned long long)(gNmWsCapWaitMaxNs.load(std::memory_order_relaxed) / 1000ULL),
++           (unsigned long long)gNmWsCapWaitFailed.load(std::memory_order_relaxed), nm_v2_capskip_on() ? 1u : 0u,
++           gNmWsFinishHooked.load(std::memory_order_relaxed) ? 1u : 0u);
++}
++
+ static void nm_v2_ws_drain_pending_submits(void) {
+     NSArray<NMV2CommandQueue *> *queues = nil;
+     os_unfair_lock_lock(&gNmWsQueuesLock);
+@@ -22465,6 +22577,7 @@ static void nm_v2_ws_offload_install_locked(void) {
+                begin ? 1 : 0, finish ? 1 : 0, ret);
+         return;
+     }
++    os_unfair_lock_lock(&gNmCaBeginHookLock);   // the ca-free-wakeup hook replaces the same begin method
+     static auto beginOriginal =
+         reinterpret_cast<uint64_t (*)(id, SEL, void *, uint64_t)>(method_getImplementation(begin));
+     static auto finishOriginal =
+@@ -22472,24 +22585,35 @@ static void nm_v2_ws_offload_install_locked(void) {
+     method_setImplementation(begin, imp_implementationWithBlock(^uint64_t(id selfObj, void *update, uint64_t software) {
+         gNmWsExternalUpdateStartNs.store(clock_gettime_nsec_np(CLOCK_UPTIME_RAW), std::memory_order_relaxed);
+         gNmWsInExternalUpdate.store(true, std::memory_order_release);
++        gNmWsUpdatesBegun.fetch_add(1u, std::memory_order_relaxed);
+         return beginOriginal(selfObj, beginSel, update, software);
+     }));
+     method_setImplementation(finish, imp_implementationWithBlock(^BOOL(id selfObj, void *update, uint64_t flags,
+                                                                        uint64_t debugInfo) {
+-        nm_v2_ws_drain_pending_submits();
++        if (nm_v2_ws_offload_on()) nm_v2_ws_drain_pending_submits();
+         gNmWsInExternalUpdate.store(false, std::memory_order_release);
++        gNmWsUpdatesFinished.fetch_add(1u, std::memory_order_relaxed);
++        nm_v2_wscap_log_maybe(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+         return finishOriginal(selfObj, finishSel, update, flags, debugInfo);
+     }));
++    os_unfair_lock_unlock(&gNmCaBeginHookLock);
+     gNmWsFinishHooked.store(true, std::memory_order_release);
+-    os_log(nm_v2_os_log(), "nmv2-ws-offload on: CAWindowServerDisplay begin/finishExternalUpdate hooked");
++    if (nm_v2_ws_offload_on())
++        os_log(nm_v2_os_log(), "nmv2-ws-offload on: CAWindowServerDisplay begin/finishExternalUpdate hooked");
++    os_log(nm_v2_os_log(), "nmv2-wscap hook: CAWindowServerDisplay begin/finishExternalUpdate hooked (ws_offload=%u capskip=%u)",
++           nm_v2_ws_offload_on() ? 1u : 0u, nm_v2_capskip_on() ? 1u : 0u);
+ }
+ 
++// Every WindowServer queue installs the begin / finish hook (the nm-capskip rule and its counters need it, whatever
++// nm-ws-offload says); only with nm-ws-offload=1 is the queue also registered for the finish-hook drain.
+ static void nm_v2_ws_register_queue(NMV2CommandQueue *q) {
+-    if (!q || !nm_v2_ws_offload_on()) return;
++    if (!q || !nm_v2_is_window_server_proc()) return;
+     os_unfair_lock_lock(&gNmWsQueuesLock);
+     nm_v2_ws_offload_install_locked();
+-    if (!gNmWsQueues) gNmWsQueues = [NSHashTable weakObjectsHashTable];
+-    [gNmWsQueues addObject:q];
++    if (nm_v2_ws_offload_on()) {
++        if (!gNmWsQueues) gNmWsQueues = [NSHashTable weakObjectsHashTable];
++        [gNmWsQueues addObject:q];
++    }
+     os_unfair_lock_unlock(&gNmWsQueuesLock);
+ }
+ 
+@@ -23044,13 +23168,19 @@ static void nm_v2_residency_latch_gpu_written(NSArray<id<MTLAllocation>> *allocs
+     NMV2DeviceState *st = _deviceState ? _deviceState : nm_v2_state(_device);
+     BOOL anyShadow = NO;
+     BOOL anySyncDirect = NO;
++    BOOL anyCapSkipped = NO;
++    uint8_t capKeepBits = 0;
+     for (const NMV2CmdPhysAccess &a : accesses) {
+         if (a.shadowRoot != nil) anyShadow = YES;
+         if (a.syncDirectWrite) anySyncDirect = YES;
++        if (a.captureSkipped) anyCapSkipped = YES;
++        capKeepBits |= a.capKeepBits;
+     }
+-    if (__builtin_expect(anySyncDirect, 0)) {
++    if (__builtin_expect(anySyncDirect || anyCapSkipped, 0)) {
+         NMV2_LOCK(self) {
+-            _hasDirectCaptureWrite = YES;   // S18 F160
++            if (anySyncDirect) _hasDirectCaptureWrite = YES;   // S18 F160
++            if (anyCapSkipped) _hasSkippedCaptureWrite = YES;  // nm-capskip
++            _capKeepBits |= capKeepBits;
+         }
+     }
+     // R13/R14-2 fast-path: when no access is a shadow root and the active batch has no shadow syncs,
+@@ -24236,6 +24366,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     BOOL hasAnyPresent = NO;
+     BOOL hasShadowedPresent = NO;
+     BOOL hasDirectCaptureWrite = NO;   // S18 F160
++    BOOL hasSkippedCaptureWrite = NO;  // nm-capskip
++    uint8_t capKeepBits = 0;           // nm-capskip: reasons the capture writes kept their wait
+     NMV2DeviceState *st = nm_v2_state(_device);
+     uint64_t submittedFence = 0;
+     uint64_t lastAsyncSegFence = 0;
+@@ -24258,6 +24390,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         tailDirectAccesses = _curBatchDirectAccesses;
+         hasAnyPresent = (_presentedDrawables.count > 0);
+         hasDirectCaptureWrite = _hasDirectCaptureWrite;
++        hasSkippedCaptureWrite = _hasSkippedCaptureWrite;
++        capKeepBits = _capKeepBits;
+         for (NMV2PendingPresent *p in _presentedDrawables) {
+             if (p && p->_texture && (p->_texture->_iosurfaceShadowRoot || p->_texture->_plane1ShadowRoot)) {
+                 hasShadowedPresent = YES;
+@@ -24775,8 +24909,29 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     if (__builtin_expect(hasDirectCaptureWrite && !hasAnyPresent && commitRc == NM_V2_OK && st && st->_dev, 0)) {
+         const uint64_t capFence = submittedFence ? submittedFence : lastAsyncSegFence;
+         if (capFence != 0ULL) {
+-            (void)nm_v2_wait_fence(st->_dev, capFence, nm_v2_fence_wait_timeout_ns());
+-        }
++            const uint64_t capWaitT0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++            const int32_t capWaitRc = nm_v2_wait_fence(st->_dev, capFence, nm_v2_fence_wait_timeout_ns());
++            const uint64_t capWaitT1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++            if (capWaitRc != NM_V2_OK) gNmWsCapWaitFailed.fetch_add(1u, std::memory_order_relaxed);
++            const uint64_t capWaitNs = capWaitT1 - capWaitT0;
++            uint64_t capMax = gNmWsCapWaitMaxNs.load(std::memory_order_relaxed);
++            while (capWaitNs > capMax &&
++                   !gNmWsCapWaitMaxNs.compare_exchange_weak(capMax, capWaitNs, std::memory_order_relaxed)) {
++            }
++            gNmWsCapWaitsDone.fetch_add(1u, std::memory_order_relaxed);
++            if (capKeepBits & nm_ws_capture_keep_bit(NM_WS_CAP_KEEP_OTHER_THREAD))
++                gNmWsCapKeptOtherThread.fetch_add(1u, std::memory_order_relaxed);
++            if (capKeepBits & nm_ws_capture_keep_bit(NM_WS_CAP_KEEP_NO_UPDATE))
++                gNmWsCapKeptNoUpdate.fetch_add(1u, std::memory_order_relaxed);
++            if (capKeepBits & nm_ws_capture_keep_bit(NM_WS_CAP_KEEP_STALE))
++                gNmWsCapKeptStale.fetch_add(1u, std::memory_order_relaxed);
++            if (capKeepBits & nm_ws_capture_keep_bit(NM_WS_CAP_KEEP_OFF))
++                gNmWsCapKeptOff.fetch_add(1u, std::memory_order_relaxed);
++            if (nm_v2_is_window_server_proc()) nm_v2_wscap_log_maybe(capWaitT1);
++        }
++    } else if (__builtin_expect(hasSkippedCaptureWrite && !hasDirectCaptureWrite, 0)) {
++        gNmWsCapWaitsSkipped.fetch_add(1u, std::memory_order_relaxed);   // nm-capskip
++        if (nm_v2_is_window_server_proc()) nm_v2_wscap_log_maybe(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+     }
+ 
+     // WB U8: the frame's last kernel submission is made; end the display-hold ticket (abandon it when the command buffer
+@@ -25155,22 +25310,28 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         }();
+         const BOOL isGlQueue = (_queue->_isOpenGLQueue || _queue->_openGLModeEnabled);
+         // S18 F160: a capture write (WindowServer / replayd) is waited on at commit, never offloaded async
++        // nm-capskip: a buffer with a skipped capture write drops only the GPU wait; it keeps the rest (no offload
++        // path, return after the submission), so e.g. SkyLight's copy_forward, flushed by a plain -commit just
++        // before finishExternalUpdate, reaches the ring before the swap.
+         BOOL hasCapWrite = NO;
++        BOOL hasSkipWrite = NO;
+         BOOL hasPresentAtCommit = NO;
+-        if (__builtin_expect(_hasDirectCaptureWrite, 0)) {
++        if (__builtin_expect(_hasDirectCaptureWrite || _hasSkippedCaptureWrite, 0)) {
+             NMV2_LOCK(self) {
+                 hasCapWrite = _hasDirectCaptureWrite;
++                hasSkipWrite = _hasSkippedCaptureWrite;
+                 hasPresentAtCommit = (_presentedDrawables.count > 0);
+             }
+         }
++        const bool capMayOffload = nm_ws_commit_may_offload(hasCapWrite, hasSkipWrite);
+         const BOOL shouldOffloadAsync =
+-            _hasGpuCommands && !nm_v2_is_window_server_proc() && !hasCapWrite &&
++            _hasGpuCommands && !nm_v2_is_window_server_proc() && capMayOffload &&
+             ((isGlQueue && sGlAsyncCommit) ||
+              (!isGlQueue && (_diagDispatchCount + _diagDrawCount) >= sInlineMaxOps));
+         // W4 G17 (nm-ws-offload): a WindowServer main-thread CB inside an external update goes to the rt-submit
+         // executor; the finish hook drains it. Never a capture write, a present, or a CB with event waits.
+         BOOL wsOffload = NO;
+-        if (__builtin_expect(_hasGpuCommands && !hasCapWrite && !_hasEventWaits &&
++        if (__builtin_expect(_hasGpuCommands && capMayOffload && !_hasEventWaits &&
+                                  nm_v2_ws_commit_offload_ok(_queue->_rtSubmitExecutor != nullptr),
+                              0)) {
+             NMV2_LOCK(self) {
+@@ -25179,8 +25340,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         }
+         const BOOL preferInline = inlineCommitEnabled && !shouldOffloadAsync && !wsOffload;
+         [_queue _commitBuffer:self preferInline:preferInline];
+-        if (__builtin_expect(hasCapWrite && !hasPresentAtCommit && !_hasShadowAtCommit, 0)) {
+-            [self waitUntilScheduled];   // S18 F160: scheduled implies retired for capture CBs (see _executeCommitOnSubmitQueue)
++        if (__builtin_expect(nm_ws_commit_waits_for_submission(hasCapWrite, hasSkipWrite, hasPresentAtCommit,
++                                                               _hasShadowAtCommit),
++                             0)) {
++            // S18 F160: scheduled implies retired for capture CBs (see _executeCommitOnSubmitQueue); nm-capskip: for a
++            // skipped write it means submitted
++            [self waitUntilScheduled];
+         }
+         nm_v2_cpuprof_on_commit();
+         return;
+@@ -25220,7 +25385,10 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+ }
+ - (BOOL)_displayHoldTake {
+     if (!_queue || !_scheduledOnSubmit || nm_v2_dh::gState.load(std::memory_order_relaxed) < 0) return NO;
+-    if (!nm_v2_dh_display_thread() || _hasEventWaits || _hasDirectCaptureWrite || !_hasGpuCommands) return NO;
++    // nm-capskip: a skipped capture write keeps the wait for the submission too, so no display hold for it
++    if (!nm_v2_dh_display_thread() || _hasEventWaits || _hasDirectCaptureWrite || _hasSkippedCaptureWrite ||
++        !_hasGpuCommands)
++        return NO;
+     NMV2_LOCK(self) {
+         if (_status >= MTLCommandBufferStatusCommitted || _holdTicket.load(std::memory_order_relaxed) != 0u) return NO;
+     }
+@@ -36958,7 +37126,6 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+     if (st && st->_useRealtimeExecutors) {
+         q->_rtSubmitExecutor = nm_v2_rt_sync::RealtimeExecutor::create("org.blu-sharky.NativeAdrenoMetalV2.rt-submit");
+         q->_rtCallbackExecutor = nm_v2_rt_sync::RealtimeExecutor::create("org.blu-sharky.NativeAdrenoMetalV2.rt-callback");
+-        nm_v2_ws_register_queue(q);  // W4 G17 (no-op unless nm-ws-offload=1 in WindowServer)
+     } else {
+         // W12 G16 (UniXNU/NativeMetal PR #74 ade6b0b, BSD-2-Clause-Patent): app queues submit on a
+         // dedicated fixed-priority thread (base 31 + 17 = 48), not on the timeshare GCD submit queue,
+@@ -36980,6 +37147,9 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+                 "org.blu-sharky.NativeAdrenoMetalV2.submit", false, QOS_CLASS_USER_INTERACTIVE, sSubmitFixedImp);
+         }
+     }
++    // W4 G17 + nm-capskip: every WindowServer queue installs the begin / finish hook, whichever executors it has
++    // (NM_V2_REALTIME_EXECUTORS=0 included); the offload itself still needs an rt-submit executor.
++    nm_v2_ws_register_queue(q);
+     q->_maxCommandBufferCount = 64;
+     if (st && st->_useRealtimeExecutors) {
+         q->_gpuPriority = 0; // WindowServer compositor stays on High (Ring 0)
+diff --git a/objc/NativeAdrenoMetalV2/nm_ws_capture_skip.h b/objc/NativeAdrenoMetalV2/nm_ws_capture_skip.h
+new file mode 100644
+index 0000000..ee5d3ec
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/nm_ws_capture_skip.h
+@@ -0,0 +1,78 @@
++// SPDX-License-Identifier: MIT
++// WindowServer capture-wait skip (word nm-capskip, built in; off with nm-capskip=0 or NATIVE_METAL_DISABLE_CAPSKIP=1).
++//
++// A WindowServer GPU write to a linear, non-swapchain IOSurface is treated as a screen capture: its command buffer
++// waits for the GPU before it reports scheduled, because a capture surface goes back over IPC at that point. Core
++// Animation's own frame work also writes such surfaces, between -[CAWindowServerDisplay beginExternalUpdate:
++// usingSoftwareRenderer:] and -finishExternalUpdate:withFlags:debugInfo: on WindowServer's main thread, and there
++// the wait stalls the main thread for the frame's GPU time. Without it the display has to wait for the frame's GPU
++// work itself, and by default it waits at most 50 ms: a frame whose GPU work runs longer is shown unfinished. The
++// kernel word icegop_fencewait=1 raises that limit to 1 s. So a write recorded on the main thread inside an update
++// that began less than 150 ms ago is not a capture; every other write (another thread, no update open, a stale
++// update, replayd) keeps the wait. Only the wait for the GPU is dropped, never the wait for the submission: a plain
++// -commit of a buffer with a skipped write still returns only after the buffer is submitted, so its work reaches the
++// ring before the swap. Method of UniXNU/NativeMetal pull request 95 (first rule only), written fresh. Pure
++// functions, shared by the front end and its host test.
++#ifndef NM_WS_CAPTURE_SKIP_H
++#define NM_WS_CAPTURE_SKIP_H
++
++#include <stdint.h>
++
++// An update older than this is not trusted (a finish that never came, or a stalled main thread).
++static constexpr uint64_t kNmWsCaptureSkipWindowNs = 150000000ULL;
++// Cadence of the nmv2-wscap counter line.
++static constexpr uint64_t kNmWsCaptureLogPeriodNs = 10000000000ULL;
++
++// The decision for one capture-shaped write. Every value but SKIP keeps the wait and names why.
++enum NmWsCapDecision : uint8_t {
++    NM_WS_CAP_SKIP = 0,
++    NM_WS_CAP_KEEP_OFF = 1,           // nm-capskip=0, the hook is not installed, or not WindowServer (replayd)
++    NM_WS_CAP_KEEP_OTHER_THREAD = 2,  // recorded on a thread other than WindowServer's main thread
++    NM_WS_CAP_KEEP_NO_UPDATE = 3,     // no update open
++    NM_WS_CAP_KEEP_STALE = 4,         // the open update began 150 ms ago or more
++};
++
++static inline NmWsCapDecision nm_ws_capture_decide(bool capskip_on, bool hooked, bool on_main_thread, bool in_update,
++                                                   uint64_t update_start_ns, uint64_t now_ns) {
++    if (!capskip_on || !hooked) return NM_WS_CAP_KEEP_OFF;
++    if (!on_main_thread) return NM_WS_CAP_KEEP_OTHER_THREAD;
++    if (!in_update || update_start_ns == 0ULL) return NM_WS_CAP_KEEP_NO_UPDATE;
++    if (now_ns < update_start_ns || now_ns - update_start_ns >= kNmWsCaptureSkipWindowNs) return NM_WS_CAP_KEEP_STALE;
++    return NM_WS_CAP_SKIP;
++}
++
++// true: this capture-shaped write is frame work and its command buffer does not wait for the GPU.
++static inline bool nm_ws_capture_skip(bool capskip_on, bool hooked, bool on_main_thread, bool in_update,
++                                      uint64_t update_start_ns, uint64_t now_ns) {
++    return nm_ws_capture_decide(capskip_on, hooked, on_main_thread, in_update, update_start_ns, now_ns) ==
++           NM_WS_CAP_SKIP;
++}
++
++// The reason bit a kept write leaves on its command buffer (0 for a skipped one).
++static inline uint8_t nm_ws_capture_keep_bit(NmWsCapDecision d) {
++    return d == NM_WS_CAP_SKIP ? (uint8_t)0u : (uint8_t)(1u << (unsigned)d);
++}
++
++// -commit of a command buffer: true when it must return only after the buffer is submitted. A real capture write
++// keeps the rule it has had since S18 F160 (not with a present, not with shadow work); a skipped write waits for the
++// submission in every case but a present, which keeps the present path's own ordering. The GPU wait itself happens
++// on the submit path, only for real capture writes.
++static inline bool nm_ws_commit_waits_for_submission(bool capture_write, bool skipped_write, bool has_present,
++                                                     bool has_shadow) {
++    if (has_present) return false;
++    if (capture_write && !has_shadow) return true;
++    return skipped_write;
++}
++
++// -commit: a buffer with a capture write or a skipped one never takes an offload path (async commit, nm-ws-offload,
++// display hold), so it cannot return before its submission.
++static inline bool nm_ws_commit_may_offload(bool capture_write, bool skipped_write) {
++    return !capture_write && !skipped_write;
++}
++
++// true: a counter line is due (the first call, or a full period after the last line).
++static inline bool nm_ws_capture_log_due(uint64_t last_ns, uint64_t now_ns) {
++    return last_ns == 0ULL || (now_ns >= last_ns && now_ns - last_ns >= kNmWsCaptureLogPeriodNs);
++}
++
++#endif  // NM_WS_CAPTURE_SKIP_H
+diff --git a/objc/NativeAdrenoMetalV2/tests/nm_ws_capture_skip_test.cpp b/objc/NativeAdrenoMetalV2/tests/nm_ws_capture_skip_test.cpp
+new file mode 100644
+index 0000000..23cc9e6
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/tests/nm_ws_capture_skip_test.cpp
+@@ -0,0 +1,78 @@
++// SPDX-License-Identifier: MIT
++// Host test of the WindowServer capture-wait skip rules (nm_ws_capture_skip.h): only a write on the main thread inside
++// an update younger than 150 ms skips the GPU wait, with the word on and the begin / finish hook installed; every
++// other case keeps the wait and names why. A buffer with a skipped write still waits for its submission in -commit and
++// never takes an offload path. Also the 10 s cadence of the counter line. Nothing runs on a GPU.
++#include <cstdio>
++
++#include "../nm_ws_capture_skip.h"
++
++namespace {
++int g_fail = 0;
++int g_checks = 0;
++void check(bool ok, const char *what) {
++    ++g_checks;
++    if (!ok) {
++        std::fprintf(stderr, "FAIL: %s\n", what);
++        ++g_fail;
++    }
++}
++}  // namespace
++
++int main() {
++    const uint64_t t0 = 5000000000ULL;  // the update began 5 s after boot
++    const uint64_t ms = 1000000ULL;
++    // The skip: word on, hooked, main thread, inside an update, young.
++    check(nm_ws_capture_skip(true, true, true, true, t0, t0), "update just begun: skip");
++    check(nm_ws_capture_skip(true, true, true, true, t0, t0 + 2 * ms), "2 ms into the update: skip");
++    check(nm_ws_capture_skip(true, true, true, true, t0, t0 + 150 * ms - 1), "149.999999 ms: skip");
++    // Real captures and everything not clearly frame work keep the wait.
++    check(!nm_ws_capture_skip(true, true, true, true, t0, t0 + 150 * ms), "150 ms: wait");
++    check(!nm_ws_capture_skip(true, true, true, true, t0, t0 + 900 * ms), "stale update: wait");
++    check(!nm_ws_capture_skip(true, true, true, false, t0, t0 + 2 * ms), "no update open (a capture request): wait");
++    check(!nm_ws_capture_skip(true, true, false, true, t0, t0 + 2 * ms), "another thread: wait");
++    check(!nm_ws_capture_skip(true, false, true, true, t0, t0 + 2 * ms), "hook not installed: wait");
++    check(!nm_ws_capture_skip(false, true, true, true, t0, t0 + 2 * ms), "nm-capskip=0: wait");
++    check(!nm_ws_capture_skip(true, true, true, true, 0, 2 * ms), "no begin seen yet: wait");
++    check(!nm_ws_capture_skip(true, true, true, true, t0, t0 - 1), "clock before the begin: wait");
++    // The reason of each kept wait (counters kept_*).
++    check(nm_ws_capture_decide(false, true, true, true, t0, t0) == NM_WS_CAP_KEEP_OFF, "reason: word off");
++    check(nm_ws_capture_decide(true, false, true, true, t0, t0) == NM_WS_CAP_KEEP_OFF, "reason: not hooked");
++    check(nm_ws_capture_decide(true, true, false, true, t0, t0) == NM_WS_CAP_KEEP_OTHER_THREAD, "reason: other thread");
++    check(nm_ws_capture_decide(true, true, false, false, t0, t0) == NM_WS_CAP_KEEP_OTHER_THREAD,
++          "reason: other thread wins over no update");
++    check(nm_ws_capture_decide(true, true, true, false, t0, t0) == NM_WS_CAP_KEEP_NO_UPDATE, "reason: no update");
++    check(nm_ws_capture_decide(true, true, true, true, 0, t0) == NM_WS_CAP_KEEP_NO_UPDATE, "reason: no begin seen");
++    check(nm_ws_capture_decide(true, true, true, true, t0, t0 + 150 * ms) == NM_WS_CAP_KEEP_STALE, "reason: stale");
++    check(nm_ws_capture_decide(true, true, true, true, t0, t0 - 1) == NM_WS_CAP_KEEP_STALE, "reason: clock backwards");
++    check(nm_ws_capture_keep_bit(NM_WS_CAP_SKIP) == 0u, "skip leaves no reason bit");
++    check(nm_ws_capture_keep_bit(NM_WS_CAP_KEEP_OTHER_THREAD) == 4u && nm_ws_capture_keep_bit(NM_WS_CAP_KEEP_NO_UPDATE) == 8u &&
++              nm_ws_capture_keep_bit(NM_WS_CAP_KEEP_STALE) == 16u && nm_ws_capture_keep_bit(NM_WS_CAP_KEEP_OFF) == 2u,
++          "distinct reason bits");
++    // -commit: only the GPU wait is dropped, never the wait for the submission (copy_forward flushed by -commit).
++    check(nm_ws_commit_waits_for_submission(false, true, false, false), "skipped write: commit waits for submission");
++    check(nm_ws_commit_waits_for_submission(false, true, false, true), "skipped write with shadow work: still waits");
++    check(!nm_ws_commit_waits_for_submission(false, true, true, false), "skipped write with a present: present order");
++    check(nm_ws_commit_waits_for_submission(true, false, false, false), "capture write: waits (unchanged)");
++    check(!nm_ws_commit_waits_for_submission(true, false, false, true), "capture write with shadow work: unchanged");
++    check(nm_ws_commit_waits_for_submission(true, true, false, true), "capture and skipped write with shadow: waits");
++    check(!nm_ws_commit_waits_for_submission(false, false, false, false), "plain buffer: no wait");
++    check(!nm_ws_commit_may_offload(false, true), "skipped write: no offload path");
++    check(!nm_ws_commit_may_offload(true, false), "capture write: no offload path");
++    check(nm_ws_commit_may_offload(false, false), "plain buffer: offload allowed");
++    // Counter line cadence.
++    check(nm_ws_capture_log_due(0, t0), "first line due at once");
++    check(!nm_ws_capture_log_due(t0, t0 + 9999 * ms), "9.999 s: not due");
++    check(nm_ws_capture_log_due(t0, t0 + 10000 * ms), "10 s: due");
++    check(!nm_ws_capture_log_due(t0, t0 - 1), "clock before the last line: not due");
++    if (g_fail) {
++        std::fprintf(stderr, "FAIL: %d of %d check(s)\n", g_fail, g_checks);
++        return 1;
++    }
++    std::printf("PASS: WindowServer capture-wait skip: %d checks (main thread inside an update younger than 150 ms "
++                "skips the GPU wait; other threads, no update, stale updates, no hook and nm-capskip=0 wait, each with "
++                "its reason; a skipped buffer still waits for its submission and is never offloaded; 10 s counter "
++                "line)\n",
++                g_checks);
++    return 0;
++}
+-- 
+2.43.0
+

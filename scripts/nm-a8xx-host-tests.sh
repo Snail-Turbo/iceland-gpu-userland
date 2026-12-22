@@ -21,6 +21,9 @@
 #                         patch 0041: the A840 sysmem-first rule (unclipped passes no other rule takes go to
 #                         sysmem; scissored ones too with NATIVE_METAL_A840_SYSMEM_FIRST=2, first-2; =0, first-off,
 #                         is a step of nm.yml; the "off" run sets it to 0 with the other off switches)
+#   nm_ws_capture_skip_test  patch 0178: the WindowServer capture-wait skip rule (nm-capskip), the reason of each
+#                         kept wait, the -commit rules (a skipped write still waits for its submission, no offload)
+#                         and the 10 s cadence of its nmv2-wscap counter line
 #   air_tag_a / _b        patch 0032: the build tag in the AIR disk cache's key and file header (two tags, real
 #                         air_cache.cpp: different keys, MISMATCH across tags, HIT within one; no tag = no compile)
 # Nothing runs on a GPU. Inputs: ./nm (NativeMetal with the patch series), $RUST, $SDK_PATH. Logs: artifacts/nm.
@@ -90,6 +93,12 @@ NATIVE_METAL_BINDLESS_SAFE=1 "$W/a8xx_perf_rules_test" bsafe-on 2>&1 | tee -a "$
 # differ; that run is a demonstration and fails by design, so it is not a step here.)
 "$W/a8xx_perf_rules_test" b2t 2>&1 | tee -a "$log"
 NM_A840_UBWC_MIP=0 "$W/a8xx_perf_rules_test" b2t 2>&1 | tee -a "$log"
+# Patch 0178: a WindowServer capture-shaped write skips the GPU wait only on the main thread inside a frame update younger
+# than 150 ms, with nm-capskip on and the begin / finish hook installed; every other write keeps it with its reason; a
+# skipped buffer still waits for its submission in -commit; the counter line comes every 10 s.
+"${cxx[@]}" "$N/objc/NativeAdrenoMetalV2/tests/nm_ws_capture_skip_test.cpp" -o "$W/nm_ws_capture_skip_test" 2>&1 \
+    | tee -a "$log"
+"$W/nm_ws_capture_skip_test" 2>&1 | tee -a "$log"
 
 # Patch 0032: the build tag in the AIR compiler revision (the disk shader cache's key and file header). air-to-nir's
 # real air_cache.cpp, built twice with two tags: the keys differ, a file written under tag A is refused (MISMATCH)
