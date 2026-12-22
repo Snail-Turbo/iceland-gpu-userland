@@ -1,4 +1,4 @@
-From 370edea798c5671950629ce2f76d570fb49b75ca Mon Sep 17 00:00:00 2001
+From 47b1d7641c5344f237e6a079ddde1bdcc0415d9d Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 11:57:52 +0200
 Subject: [PATCH 183/184] WindowServer use count: end each hold after 40 ms,
@@ -36,8 +36,8 @@ for the limit, sole_holder and the prohibited skip.
 ---
  .../NativeAdrenoMetalV2.mm                    | 111 +++++--
  .../nm_surface_use_count.h                    |  79 ++++-
- .../tests/nm_surface_use_count_test.cpp       | 301 ++++++++++++++----
- 3 files changed, 396 insertions(+), 95 deletions(-)
+ .../tests/nm_surface_use_count_test.cpp       | 302 ++++++++++++++----
+ 3 files changed, 397 insertions(+), 95 deletions(-)
 
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 index 656e628..a22e6fb 100644
@@ -424,7 +424,7 @@ index f80ac65..cb28bb1 100644
  static inline bool nm_uc_log_due(uint64_t last_ns, uint64_t now_ns) {
      return last_ns == 0ULL || (now_ns >= last_ns && now_ns - last_ns >= kNmUseCountLogPeriodNs);
 diff --git a/objc/NativeAdrenoMetalV2/tests/nm_surface_use_count_test.cpp b/objc/NativeAdrenoMetalV2/tests/nm_surface_use_count_test.cpp
-index 3758823..25bf2d6 100644
+index 3758823..3429b24 100644
 --- a/objc/NativeAdrenoMetalV2/tests/nm_surface_use_count_test.cpp
 +++ b/objc/NativeAdrenoMetalV2/tests/nm_surface_use_count_test.cpp
 @@ -1,8 +1,11 @@
@@ -732,7 +732,7 @@ index 3758823..25bf2d6 100644
      t.rounds++;
      t.steps += steps;
  }
-@@ -188,6 +289,18 @@ int main() {
+@@ -188,6 +289,19 @@ int main() {
          NmUcState o = NM_UC_OPEN;
          check(!nm_uc_end_step(&o) && o == NM_UC_DONE, "end of a never-committed buffer lowers nothing");
          check(!nm_uc_may_collect(o), "ended: no more collecting");
@@ -742,6 +742,7 @@ index 3758823..25bf2d6 100644
 +                  nm_uc_collect_decide(NM_UC_RAISED, false, false) == NM_UC_COLLECT_CLOSED &&
 +                  nm_uc_collect_decide(NM_UC_DONE, false, true) == NM_UC_COLLECT_CLOSED,
 +              "collect: add, have, prohibited, closed");
++        check(kNmUseCountHoldLimitNs == 40 * kMs, "the hold limit is 40 ms (below the display's 50 ms wait)");
 +        check(nm_uc_sole_holder(true, false) && !nm_uc_sole_holder(true, true) && !nm_uc_sole_holder(false, false) &&
 +                  !nm_uc_sole_holder(false, true),
 +              "sole holder: others before the raise, nobody after the lower");
@@ -751,7 +752,7 @@ index 3758823..25bf2d6 100644
      }
      // The balance and the seed counter.
      {
-@@ -206,21 +319,93 @@ int main() {
+@@ -206,21 +320,93 @@ int main() {
          check(m.surf[0].seed == 0, "a well-behaved app does not draw into a surface in use");
          m.surf[1].seed++;   // a writer that ignores the count
          m.end(a, NM_UC_END_COMPLETED);
@@ -848,7 +849,7 @@ index 3758823..25bf2d6 100644
            "every way out was exercised");
      if (g_fail) {
          std::fprintf(stderr, "FAIL: %d of %d check(s)\n", g_fail, g_checks);
-@@ -228,12 +413,16 @@ int main() {
+@@ -228,12 +414,16 @@ int main() {
      }
      std::printf("PASS: WindowServer surface use count: %d checks; %llu seeded rounds, %llu steps, %llu command buffers "
                  "(%llu raised; ends: %llu completed, %llu failed, %llu unretired, %llu device lost, %llu dropped open, "
