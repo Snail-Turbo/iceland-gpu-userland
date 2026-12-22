@@ -24,6 +24,9 @@
 #   nm_ws_capture_skip_test  patch 0178: the WindowServer capture-wait skip rule (nm-capskip), the reason of each
 #                         kept wait, the -commit rules (a skipped write still waits for its submission, no offload)
 #                         and the 10 s cadence of its nmv2-wscap counter line
+#   nm_surface_use_count_test  patch 0179: the WindowServer IOSurface use count (nm-usecount): seeded random
+#                         collect / commit / submit / complete / fail / device lost / drop / dealloc rounds; every
+#                         count back at 0, never below 0, never lowered twice
 #   air_tag_a / _b        patch 0032: the build tag in the AIR disk cache's key and file header (two tags, real
 #                         air_cache.cpp: different keys, MISMATCH across tags, HIT within one; no tag = no compile)
 # Nothing runs on a GPU. Inputs: ./nm (NativeMetal with the patch series), $RUST, $SDK_PATH. Logs: artifacts/nm.
@@ -99,6 +102,11 @@ NM_A840_UBWC_MIP=0 "$W/a8xx_perf_rules_test" b2t 2>&1 | tee -a "$log"
 "${cxx[@]}" "$N/objc/NativeAdrenoMetalV2/tests/nm_ws_capture_skip_test.cpp" -o "$W/nm_ws_capture_skip_test" 2>&1 \
     | tee -a "$log"
 "$W/nm_ws_capture_skip_test" 2>&1 | tee -a "$log"
+# Patch 0179: in WindowServer an IOSurface a command buffer reads holds one use count from -commit until the buffer has
+# finished, failed or gone away; exactly one lower for every raise on every way out (seeded random rounds).
+"${cxx[@]}" "$N/objc/NativeAdrenoMetalV2/tests/nm_surface_use_count_test.cpp" -o "$W/nm_surface_use_count_test" 2>&1 \
+    | tee -a "$log"
+"$W/nm_surface_use_count_test" 2>&1 | tee -a "$log"
 
 # Patch 0032: the build tag in the AIR compiler revision (the disk shader cache's key and file header). air-to-nir's
 # real air_cache.cpp, built twice with two tags: the keys differ, a file written under tag A is refused (MISMATCH)

@@ -1,0 +1,636 @@
+From 76513d8f575f9876f542c4be28749b0b8f0345dd Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 10:37:11 +0200
+Subject: [PATCH 179/182] WindowServer: hold the use count of every IOSurface
+ the GPU reads until it has finished (nm-usecount, built in)
+
+Core Animation lets an app draw into one of its window buffers again as
+soon as IOSurfaceIsInUse() says no. WindowServer gives its own count
+back when the next buffer arrives and drops its texture when its
+command buffer is scheduled, not when the GPU has finished with it. The
+driver never raised a use count (the texture's _iosurfaceUseCounted flag
+is only ever cleared), so a CPU-drawn app could start painting a buffer
+the GPU was still reading.
+
+In WindowServer, a read of an IOSurface-backed texture (its view
+parents and aliased buffer included) recorded by a command buffer adds
+that surface once to the buffer, CFRetained. At -commit, or at the
+submission for a buffer the driver submits itself, whichever comes
+first, each such surface gets one IOSurfaceIncrementUseCount. Exactly
+one IOSurfaceDecrementUseCount follows, on whichever way out comes
+first:
+- completion, successful or not (fence retired, failed, or not seen to
+  retire after a timeout or a device loss), before events, presents and
+  completed handlers;
+- the command buffer's dealloc, when it was never committed or no
+  completion ever came (thrown away, device lost).
+A buffer that was never raised only releases its references. A second
+end, and a raise after the end, do nothing. The capture-skip path
+(nm-capskip) completes through the same path.
+
+The rules are a small state machine and a balance in
+nm_surface_use_count.h, used by the front end and by the host test
+nm_surface_use_count_test: 300 seeded rounds of random collect /
+commit / submit / complete / fail / unretired / device lost / drop /
+dealloc over 12 surfaces; every use count ends at 0, never goes below 0,
+no buffer lowers twice, every CFRetain has its CFRelease, and an app
+that honours IOSurfaceIsInUse never changes a surface the GPU reads.
+
+Built in; off with the boot word nm-usecount=0 or
+NATIVE_METAL_DISABLE_USECOUNT=1. Other processes are not changed. One
+line every 10 s in WindowServer:
+  nmv2-usecount raised / lowered / held / held_max / seed_changed /
+  lowered_error / lowered_unretired / lowered_dropped /
+  released_unraised / underflow
+seed_changed counts lowered surfaces whose IOSurface seed moved between
+the raise and the lower, i.e. a write while the GPU was reading;
+underflow must stay 0.
+
+Method of mccding/Snapdragon8Elite-Hackintosh commit 17ff3d2c2b,
+metal-v2/stage4-tools/patch-surface-use-count.py (MIT), its
+per-command-buffer part only, adapted to this driver's access recorder
+(reads only, WindowServer only), written fresh. The lifetime hold of
+every WindowServer texture and the submit wait of other processes are
+not taken.
+---
+ .../NativeAdrenoMetalV2.mm                    | 125 +++++++++
+ .../nm_surface_use_count.h                    |  99 ++++++++
+ .../tests/nm_surface_use_count_test.cpp       | 239 ++++++++++++++++++
+ 3 files changed, 463 insertions(+)
+ create mode 100644 objc/NativeAdrenoMetalV2/nm_surface_use_count.h
+ create mode 100644 objc/NativeAdrenoMetalV2/tests/nm_surface_use_count_test.cpp
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index d2a89e3..656e628 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -59,6 +59,7 @@
+ #include "../../cpp/pm4-a8xx/include/pm4_a8xx/descriptors_a8xx.h"
+ #include "../../cpp/pm4-a8xx/include/pm4_a8xx/pm4_a8xx_cabi.h"
+ #include "nm_ws_capture_skip.h"
++#include "nm_surface_use_count.h"
+ 
+ // M3b: bindless descriptors are packed for the chip GetDeviceInfo reports (one GPU per process; set by
+ // NMV2DeviceState init). Gen8 (A830 / A840) gets the A8XX_TEX_MEMOBJ / A8XX_TEX_SAMP layouts, every other
+@@ -2874,6 +2875,7 @@ struct NMV2CmdPhysAccess {
+     BOOL syncDirectWrite = NO;           // S18 F160: capture write, wait GPU fence before IPC return (WindowServer / replayd)
+     BOOL captureSkipped = NO;            // nm-capskip: capture-shaped write inside a WindowServer frame update, no wait
+     uint8_t capKeepBits = 0;             // nm-capskip: why a capture write kept its wait (nm_ws_capture_keep_bit)
++    IOSurfaceRef useSurface = nullptr;   // nm-usecount: the IOSurface a WindowServer read of this texture holds in use
+ };
+ 
+ @interface NMV2ShadowSyncEntry : NSObject {
+@@ -12456,6 +12458,8 @@ struct NMV2RenderSlotTable {
+     BOOL _hasDirectCaptureWrite;                    // S18 F160: this CB writes a linear capture IOSurface (WindowServer / replayd)
+     BOOL _hasSkippedCaptureWrite;                   // nm-capskip: such a write inside a frame update, not waited for
+     uint8_t _capKeepBits;                           // nm-capskip: reasons the capture writes kept their wait
++    NmUcState _ucState;                             // nm-usecount: open / raised / done (nm_surface_use_count.h)
++    std::vector<NmUcEntry> _ucEntries;              // nm-usecount: CFRetained IOSurfaces this buffer reads
+     BOOL _scheduledOnSubmit;                        // WB U8: marked by commitAndWaitUntilSubmitted / presentDrawable / addScheduledHandler
+     std::atomic<uint64_t> _holdTicket;              // WB U8: the display-hold ticket this CB holds (0 = none)
+     BOOL _hasGpuCommands;
+@@ -13021,6 +13025,47 @@ static uint32_t nm_v2_capsync_extra_skip_fourcc(void) {
+ // NATIVE_METAL_DISABLE_CAPSKIP=1. Counters every 10 s in WindowServer: nmv2-wscap (nm_v2_wscap_log_maybe).
+ // Only the GPU wait is dropped: -commit still returns after the submission (nm_ws_commit_waits_for_submission).
+ static NmWsCapDecision nm_v2_ws_capture_decide_now(void);   // defined with the begin / finish hook (W4 G17 block)
++// nm-usecount (method of mccding/Snapdragon8Elite-Hackintosh 17ff3d2c2b, patch-surface-use-count.py, MIT; rules in
++// nm_surface_use_count.h): in WindowServer every IOSurface a command buffer reads holds one use count from -commit (or
++// the submission) until the buffer has finished, failed or gone away, so an app that waits for IOSurfaceIsInUse() == NO
++// does not draw into a window buffer the GPU is still reading. Built in (1); off: boot word nm-usecount=0 or
++// NATIVE_METAL_DISABLE_USECOUNT=1. Not in other processes. One line every 10 s in WindowServer:
++//   nmv2-usecount raised=<n> lowered=<n> held=<n> held_max=<n> seed_changed=<n> lowered_error=<n>
++//                 lowered_unretired=<n> lowered_dropped=<n> released_unraised=<n> underflow=<n>
++// seed_changed counts lowered surfaces whose IOSurface seed moved between raise and lower (someone wrote the picture
++// while the GPU read it); underflow must stay 0.
++static bool nm_v2_usecount_on(void) {
++    static const bool on = nm_v2_is_window_server_proc() &&
++                           nm_v2_nmx_switch_on("NATIVE_METAL_DISABLE_USECOUNT", "nm-usecount=0");
++    return on;
++}
++static os_unfair_lock gNmUcLock = OS_UNFAIR_LOCK_INIT;
++static NmUcBalance gNmUcBal;                         // guarded by gNmUcLock
++static std::atomic<uint64_t> gNmUcLogLastNs{0};
++static void nm_v2_uc_log_maybe(uint64_t nowNs) {
++    uint64_t last = gNmUcLogLastNs.load(std::memory_order_relaxed);
++    if (!nm_uc_log_due(last, nowNs)) return;
++    if (!gNmUcLogLastNs.compare_exchange_strong(last, nowNs, std::memory_order_relaxed)) return;
++    os_unfair_lock_lock(&gNmUcLock);
++    const NmUcBalance b = gNmUcBal;
++    os_unfair_lock_unlock(&gNmUcLock);
++    os_log(nm_v2_os_log(),
++           "nmv2-usecount raised=%llu lowered=%llu held=%llu held_max=%llu seed_changed=%llu lowered_error=%llu "
++           "lowered_unretired=%llu lowered_dropped=%llu released_unraised=%llu underflow=%llu",
++           (unsigned long long)b.raised, (unsigned long long)b.lowered, (unsigned long long)b.held,
++           (unsigned long long)b.held_max, (unsigned long long)b.seed_changed, (unsigned long long)b.lowered_error,
++           (unsigned long long)b.lowered_unretired, (unsigned long long)b.lowered_dropped,
++           (unsigned long long)b.released_unraised, (unsigned long long)b.underflow);
++}
++// The IOSurface behind a texture (its view parents, or the buffer it aliases), or nullptr.
++static inline IOSurfaceRef nm_v2_texture_use_surface(NMV2Texture *tex) {
++    for (int depth = 0; tex && depth < 8; ++depth) {
++        if (tex->_iosurface) return tex->_iosurface;
++        if (tex->_parentBuffer && tex->_parentBuffer->_iosurface) return tex->_parentBuffer->_iosurface;
++        tex = tex->_parentTexture;
++    }
++    return nullptr;
++}
+ static std::atomic<uint64_t> gNmWsCapWaitsDone{0};      // command buffers that waited for a capture write
+ static std::atomic<uint64_t> gNmWsCapWaitsSkipped{0};   // command buffers whose only capture writes were skipped
+ static std::atomic<uint64_t> gNmWsCapKeptOtherThread{0};  // waited buffers by reason (a buffer may count twice)
+@@ -13105,14 +13150,19 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess>
+     BOOL capSkipped = NO;
+     uint8_t capKeepBits = 0;
+     const BOOL syncDirect = isWrite && nm_v2_is_ws_linear_iosurface_write(tex, &capSkipped, &capKeepBits);
++    // nm-usecount: a WindowServer read of an IOSurface-backed texture holds the surface in use (plane 0 carries it)
++    IOSurfaceRef useSurf = (!isWrite && __builtin_expect(nm_v2_usecount_on(), 0)) ? nm_v2_texture_use_surface(tex)
++                                                                                  : nullptr;
+     // Plane 0 (shadow OR direct)
+     if (tex->_iosurfaceShadowRoot) {
+         out.push_back(NMV2CmdPhysAccess{
+             tex->_iosurfaceShadowRoot, tex->_iosurfaceShadowRoot->_physRange, NmV2ResourceInfo{}, isWrite});
++        out.back().useSurface = useSurf;
+     } else {
+         NMV2PhysRange pr{};
+         if (nm_v2_texture_effective_phys_range(tex, &pr)) {
+             out.push_back(NMV2CmdPhysAccess{nil, pr, tex->_res, isWrite, syncDirect, capSkipped, capKeepBits});
++            out.back().useSurface = useSurf;
+         }
+     }
+     // Plane 1 (bi-planar YCbCr: shadow OR direct, #510 P2 #17)
+@@ -22629,6 +22679,52 @@ static BOOL nm_v2_ws_commit_offload_ok(BOOL hasRtSubmitExecutor) {
+ }
+ 
+ @implementation NMV2CommandBuffer
++// nm-usecount (nm_surface_use_count.h): raise the collected surfaces once, at -commit or at the submission, whichever
++// comes first. Under the buffer's lock, so the end (which takes the same lock) never overtakes it.
++- (void)_ucRaise {
++    uint64_t n = 0;
++    NMV2_LOCK(self) {
++        // nothing collected: the buffer stays open (a later call, e.g. at the submission, raises what came since)
++        if (!_ucEntries.empty() && nm_uc_raise_step(&_ucState)) {
++            for (NmUcEntry &e : _ucEntries) {
++                IOSurfaceRef surf = (IOSurfaceRef)e.surface;
++                IOSurfaceIncrementUseCount(surf);
++                e.seed_at_raise = IOSurfaceGetSeed(surf);
++            }
++            n = _ucEntries.size();
++        }
++    }
++    if (n == 0) return;
++    os_unfair_lock_lock(&gNmUcLock);
++    nm_uc_note_raise(&gNmUcBal, n);
++    os_unfair_lock_unlock(&gNmUcLock);
++    nm_v2_uc_log_maybe(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
++}
++// nm-usecount: every way out (completion, failure, dealloc) calls this; only the first call of a raised buffer lowers,
++// every call releases what is still held, and the buffer collects nothing afterwards.
++- (void)_ucEnd:(NmUcEnd)how {
++    std::vector<NmUcEntry> snap;
++    bool lower = false;
++    NMV2_LOCK(self) {
++        lower = nm_uc_end_step(&_ucState);
++        snap.swap(_ucEntries);
++    }
++    if (snap.empty()) return;
++    uint64_t changed = 0;
++    for (const NmUcEntry &e : snap) {
++        IOSurfaceRef surf = (IOSurfaceRef)e.surface;
++        if (lower) {
++            if (IOSurfaceGetSeed(surf) != e.seed_at_raise) changed++;
++            IOSurfaceDecrementUseCount(surf);
++        }
++        CFRelease(surf);
++    }
++    os_unfair_lock_lock(&gNmUcLock);
++    if (lower) nm_uc_note_lower(&gNmUcBal, snap.size(), changed, how);
++    else nm_uc_note_release_unraised(&gNmUcBal, snap.size());
++    os_unfair_lock_unlock(&gNmUcLock);
++    nm_v2_uc_log_maybe(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
++}
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalCommandBuffer"; }
+ - (id<MTLDevice>)device { return _device; }
+ - (id<MTLCommandQueue>)commandQueue { return _queue; }
+@@ -23169,13 +23265,32 @@ static void nm_v2_residency_latch_gpu_written(NSArray<id<MTLAllocation>> *allocs
+     BOOL anyShadow = NO;
+     BOOL anySyncDirect = NO;
+     BOOL anyCapSkipped = NO;
++    BOOL anyUseSurface = NO;
+     uint8_t capKeepBits = 0;
+     for (const NMV2CmdPhysAccess &a : accesses) {
+         if (a.shadowRoot != nil) anyShadow = YES;
+         if (a.syncDirectWrite) anySyncDirect = YES;
+         if (a.captureSkipped) anyCapSkipped = YES;
++        if (a.useSurface) anyUseSurface = YES;
+         capKeepBits |= a.capKeepBits;
+     }
++    if (__builtin_expect(anyUseSurface, 0)) {
++        // nm-usecount: collect each read surface once while the buffer is open (CFRetained until the end)
++        NMV2_LOCK(self) {
++            if (nm_uc_may_collect(_ucState)) {
++                for (const NMV2CmdPhysAccess &a : accesses) {
++                    if (!a.useSurface) continue;
++                    bool have = false;
++                    for (const NmUcEntry &e : _ucEntries) {
++                        if (e.surface == (const void *)a.useSurface) { have = true; break; }
++                    }
++                    if (have) continue;
++                    CFRetain(a.useSurface);
++                    _ucEntries.push_back(NmUcEntry{(const void *)a.useSurface, 0u});
++                }
++            }
++        }
++    }
+     if (__builtin_expect(anySyncDirect || anyCapSkipped, 0)) {
+         NMV2_LOCK(self) {
+             if (anySyncDirect) _hasDirectCaptureWrite = YES;   // S18 F160
+@@ -24101,6 +24216,11 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         [_pendingEventSignals removeAllObjects];
+         [_pendingEventWaits removeAllObjects];
+     }
++    // nm-usecount: the GPU has finished with this buffer (or it failed): give the surfaces it read back, before the
++    // events, presents and completed handlers
++    if (__builtin_expect(nm_v2_usecount_on(), 0))
++        [self _ucEnd:(wrc == NM_V2_OK ? NM_UC_END_COMPLETED
++                                      : (fenceRetired ? NM_UC_END_ERROR : NM_UC_END_UNRETIRED))];
+     if (fpNotifyComplete) {
+         if (const NMV2FramePacingAPI *fpApi = nm_v2_fp_api()) {
+             fpApi->cbCompleted(fpApi->svc, fpApi->selCompleted, (__bridge void *)self, fpGpuStart, fpGpuEnd);
+@@ -24356,6 +24476,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     }
+ }
+ - (void)_executeCommitOnSubmitQueue {
++    if (__builtin_expect(nm_v2_usecount_on(), 0)) [self _ucRaise];   // nm-usecount: raised before the submission
+     NSArray<NMV2PendingEventOp *> *waits = nil;
+     NSArray<NMV2CmdSegment *> *segs = nil;
+     NSArray<NMV2ShadowSyncEntry *> *tailExplicitShadowSyncs = nil;
+@@ -25285,6 +25406,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+ - (void)commit {
+     NM_CPUPROF_SCOPE(kNmProfCommit);
+     if (__builtin_expect(nm_v2_commit_wait_on(), 0)) [self _t1WaitForOpenEncoders];
++    // nm-usecount: raised at -commit, before WindowServer can go on and drop its own count
++    if (__builtin_expect(nm_v2_usecount_on(), 0)) [self _ucRaise];
+     if (_queue) {
+         static dispatch_once_t inlineCommitOnce;
+         static BOOL inlineCommitEnabled = YES;
+@@ -26989,6 +27112,8 @@ static inline void nm_v2_tex_ensure_pod(NMV2Texture *tex) {
+     return enc;
+ }
+ - (void)dealloc {
++    // nm-usecount: never committed, or no completion ever came (thrown away, device lost): give back what is held
++    if (__builtin_expect(_ucState != NM_UC_DONE && !_ucEntries.empty(), 0)) [self _ucEnd:NM_UC_END_DROPPED];
+     if (_committedShadowWriteRoots.count > 0 || _committedDirectWriteId != 0ULL) {
+         NMV2DeviceState *st = nm_v2_state(_device);
+         if (st) {
+diff --git a/objc/NativeAdrenoMetalV2/nm_surface_use_count.h b/objc/NativeAdrenoMetalV2/nm_surface_use_count.h
+new file mode 100644
+index 0000000..f80ac65
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/nm_surface_use_count.h
+@@ -0,0 +1,99 @@
++// SPDX-License-Identifier: MIT
++// WindowServer IOSurface use count while the GPU reads (word nm-usecount, built in; off with nm-usecount=0 or
++// NATIVE_METAL_DISABLE_USECOUNT=1).
++//
++// Core Animation lets an app draw into one of its window buffers again as soon as IOSurfaceIsInUse() says no.
++// WindowServer gives its own count back when the next buffer arrives and drops its texture when its command buffer is
++// scheduled, not when the GPU has finished. So in WindowServer, every IOSurface that a command buffer reads holds one
++// use count from -commit (or, for a buffer the driver submits itself, the submission) until the buffer has finished
++// on the GPU, failed, or gone away unsubmitted. Method of mccding/Snapdragon8Elite-Hackintosh commit 17ff3d2c2b,
++// metal-v2/stage4-tools/patch-surface-use-count.py (MIT, per in-flight command buffer part only), written fresh for
++// this driver's access recorder. Pure rules, shared by the front end and its host test.
++//
++// Per command buffer: surfaces are collected while it is open (each once, CFRetained); the first raise call raises
++// all of them once; the first end call (completed, error, device lost, dropped) lowers them only if they were raised,
++// and releases them in every case. Every later call does nothing, so each raise has exactly one lower.
++#ifndef NM_SURFACE_USE_COUNT_H
++#define NM_SURFACE_USE_COUNT_H
++
++#include <stdint.h>
++
++static constexpr uint64_t kNmUseCountLogPeriodNs = 10000000000ULL;   // the nmv2-usecount line
++
++enum NmUcState : uint8_t {
++    NM_UC_OPEN = 0,     // encoding: surfaces may be collected, nothing raised
++    NM_UC_RAISED = 1,   // committed / submitted: the collected surfaces hold one use count each
++    NM_UC_DONE = 2,     // ended: counts given back (if raised), references released; nothing more happens
++};
++
++enum NmUcEnd : uint8_t {
++    NM_UC_END_COMPLETED = 0,     // the GPU finished it
++    NM_UC_END_ERROR = 1,         // it failed (submission or GPU error), fence retired
++    NM_UC_END_UNRETIRED = 2,     // it failed and the fence was not seen to retire (timeout, device lost)
++    NM_UC_END_DROPPED = 3,       // the command buffer went away (never committed, or no completion came)
++};
++
++// One surface held by a command buffer. `surface` is an opaque CFRetained IOSurfaceRef in the driver.
++struct NmUcEntry {
++    const void *surface;
++    uint32_t seed_at_raise;
++};
++
++// A surface read may be added only while the command buffer is open.
++static inline bool nm_uc_may_collect(NmUcState s) { return s == NM_UC_OPEN; }
++
++// -commit or the submission: true exactly once (raise the collected surfaces now), false on every later call and
++// after the end.
++static inline bool nm_uc_raise_step(NmUcState *s) {
++    if (*s != NM_UC_OPEN) return false;
++    *s = NM_UC_RAISED;
++    return true;
++}
++
++// Any way out: true when the surfaces were raised and must be lowered now; the state is DONE afterwards, so a second
++// end (completion and then dealloc, or two completion calls) lowers nothing.
++static inline bool nm_uc_end_step(NmUcState *s) {
++    const bool lower = (*s == NM_UC_RAISED);
++    *s = NM_UC_DONE;
++    return lower;
++}
++
++// Process-wide balance (WindowServer), for the counter line.
++struct NmUcBalance {
++    uint64_t raised = 0;           // use counts raised
++    uint64_t lowered = 0;          // use counts given back
++    uint64_t held = 0;             // held now (raised - lowered)
++    uint64_t held_max = 0;         // most held at once
++    uint64_t seed_changed = 0;     // lowered surfaces whose seed changed while the GPU was reading
++    uint64_t lowered_error = 0;    // lowered after a failed command buffer (fence retired)
++    uint64_t lowered_unretired = 0;  // lowered without a retired fence (timeout, device lost)
++    uint64_t lowered_dropped = 0;  // lowered because the command buffer went away without completing
++    uint64_t released_unraised = 0;  // surfaces collected but never raised (never committed), released only
++    uint64_t underflow = 0;        // a lower with nothing held: must stay 0
++};
++
++static inline void nm_uc_note_raise(NmUcBalance *b, uint64_t n) {
++    b->raised += n;
++    b->held += n;
++    if (b->held > b->held_max) b->held_max = b->held;
++}
++
++static inline void nm_uc_note_lower(NmUcBalance *b, uint64_t n, uint64_t seed_changed, NmUcEnd how) {
++    const uint64_t take = n <= b->held ? n : b->held;
++    b->underflow += n - take;
++    b->held -= take;
++    b->lowered += n;
++    b->seed_changed += seed_changed;
++    if (how == NM_UC_END_ERROR) b->lowered_error += n;
++    else if (how == NM_UC_END_UNRETIRED) b->lowered_unretired += n;
++    else if (how == NM_UC_END_DROPPED) b->lowered_dropped += n;
++}
++
++static inline void nm_uc_note_release_unraised(NmUcBalance *b, uint64_t n) { b->released_unraised += n; }
++
++// true: a counter line is due (the first call, or a full period after the last line).
++static inline bool nm_uc_log_due(uint64_t last_ns, uint64_t now_ns) {
++    return last_ns == 0ULL || (now_ns >= last_ns && now_ns - last_ns >= kNmUseCountLogPeriodNs);
++}
++
++#endif  // NM_SURFACE_USE_COUNT_H
+diff --git a/objc/NativeAdrenoMetalV2/tests/nm_surface_use_count_test.cpp b/objc/NativeAdrenoMetalV2/tests/nm_surface_use_count_test.cpp
+new file mode 100644
+index 0000000..3758823
+--- /dev/null
++++ b/objc/NativeAdrenoMetalV2/tests/nm_surface_use_count_test.cpp
+@@ -0,0 +1,239 @@
++// SPDX-License-Identifier: MIT
++// Host test of the WindowServer surface use-count rules (nm_surface_use_count.h). A model of the driver's command
++// buffers uses the header exactly as the front end does (collect while open, raise at -commit and again at the
++// submission, end on completion / error / unretired fence / device lost / drop / dealloc), over many seeded random
++// interleavings. Every surface's use count must end at 0, never go below 0, and no command buffer may lower twice.
++#include <cstdint>
++#include <cstdio>
++#include <vector>
++
++#include "../nm_surface_use_count.h"
++
++namespace {
++int g_fail = 0;
++int g_checks = 0;
++void check(bool ok, const char *what) {
++    ++g_checks;
++    if (!ok) {
++        std::fprintf(stderr, "FAIL: %s\n", what);
++        ++g_fail;
++    }
++}
++
++struct Rng {
++    uint64_t s;
++    uint64_t next() {
++        uint64_t z = (s += 0x9e3779b97f4a7c15ULL);
++        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
++        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
++        return z ^ (z >> 31);
++    }
++    uint32_t below(uint32_t n) { return (uint32_t)(next() % n); }
++};
++
++struct Surface {
++    int64_t use = 0;       // IOSurface use count
++    int64_t refs = 1;      // CFRetain count (1: the owner)
++    uint32_t seed = 0;     // IOSurface seed
++    bool went_negative = false;
++};
++
++struct Cb {
++    NmUcState st = NM_UC_OPEN;
++    std::vector<NmUcEntry> e;
++    int lowers = 0;        // end calls that lowered
++    bool committed = false;
++};
++
++struct Model {
++    std::vector<Surface> surf;
++    NmUcBalance bal;
++    uint64_t lower_calls = 0, double_lower = 0;
++
++    explicit Model(size_t n) : surf(n) {}
++    // -[NMV2CommandBuffer _recordCommandAccesses:] with a read of an IOSurface-backed texture
++    void collect(Cb &cb, size_t i) {
++        if (!nm_uc_may_collect(cb.st)) return;
++        for (const NmUcEntry &x : cb.e)
++            if (x.surface == &surf[i]) return;
++        surf[i].refs++;   // CFRetain
++        cb.e.push_back(NmUcEntry{&surf[i], 0u});
++    }
++    // -commit and -_executeCommitOnSubmitQueue
++    void raise(Cb &cb) {
++        if (!nm_uc_raise_step(&cb.st)) return;
++        for (NmUcEntry &x : cb.e) {
++            Surface *s = (Surface *)x.surface;
++            s->use++;   // IOSurfaceIncrementUseCount
++            x.seed_at_raise = s->seed;
++        }
++        nm_uc_note_raise(&bal, cb.e.size());
++    }
++    // completion, failure, dealloc
++    void end(Cb &cb, NmUcEnd how) {
++        const bool lower = nm_uc_end_step(&cb.st);
++        std::vector<NmUcEntry> snap;
++        snap.swap(cb.e);
++        uint64_t changed = 0;
++        for (const NmUcEntry &x : snap) {
++            Surface *s = (Surface *)x.surface;
++            if (lower) {
++                if (s->seed != x.seed_at_raise) changed++;
++                s->use--;   // IOSurfaceDecrementUseCount
++                if (s->use < 0) s->went_negative = true;
++            }
++            s->refs--;   // CFRelease
++        }
++        if (lower) {
++            cb.lowers++;
++            lower_calls++;
++            if (cb.lowers > 1) double_lower++;
++            if (!snap.empty()) nm_uc_note_lower(&bal, snap.size(), changed, how);
++        } else if (!snap.empty()) {
++            nm_uc_note_release_unraised(&bal, snap.size());
++        }
++    }
++    // An app that draws only when IOSurfaceIsInUse() says no.
++    void app_draw(size_t i) {
++        if (surf[i].use == 0) surf[i].seed++;
++    }
++};
++
++struct Totals {
++    uint64_t rounds = 0, steps = 0, cbs = 0, raised = 0, completed = 0, failed = 0, unretired = 0, lost = 0,
++             dropped_open = 0, dropped_raised = 0, dealloc_after_end = 0, held_max = 0;
++};
++
++void run_round(uint64_t seed, Totals &t) {
++    Rng r{seed};
++    Model m(12);
++    std::vector<Cb> live;
++    const int steps = 4000;
++    for (int k = 0; k < steps; ++k) {
++        const uint32_t op = r.below(100);
++        if (op < 12 && live.size() < 24) {
++            live.emplace_back();
++            t.cbs++;
++        } else if (live.empty()) {
++            continue;
++        } else if (op < 40) {   // a read recorded
++            Cb &cb = live[r.below((uint32_t)live.size())];
++            m.collect(cb, r.below((uint32_t)m.surf.size()));
++        } else if (op < 52) {   // -commit, sometimes followed by the submit path's raise call
++            Cb &cb = live[r.below((uint32_t)live.size())];
++            const bool first = cb.st == NM_UC_OPEN;
++            m.raise(cb);
++            if (r.below(2)) m.raise(cb);
++            if (first && cb.st == NM_UC_RAISED) { cb.committed = true; t.raised++; }
++        } else if (op < 70) {   // completion of a committed buffer: done, error, or no retired fence
++            const size_t i = r.below((uint32_t)live.size());
++            Cb &cb = live[i];
++            if (!cb.committed || cb.st != NM_UC_RAISED) continue;
++            const uint32_t how = r.below(10);
++            const NmUcEnd e = how < 7 ? NM_UC_END_COMPLETED : (how < 9 ? NM_UC_END_ERROR : NM_UC_END_UNRETIRED);
++            m.end(cb, e);
++            if (e == NM_UC_END_COMPLETED) t.completed++; else if (e == NM_UC_END_ERROR) t.failed++; else t.unretired++;
++            if (r.below(4) == 0) m.end(cb, e);   // a second completion call
++            m.end(cb, NM_UC_END_DROPPED);        // dealloc after the end
++            t.dealloc_after_end++;
++            live.erase(live.begin() + (long)i);
++        } else if (op < 76) {   // dropped: never committed, or committed and no completion ever came
++            const size_t i = r.below((uint32_t)live.size());
++            if (live[i].st == NM_UC_RAISED) t.dropped_raised++;
++            else if (live[i].st == NM_UC_OPEN) t.dropped_open++;
++            else t.dealloc_after_end++;   // ended by a device loss, now released
++            m.end(live[i], NM_UC_END_DROPPED);
++            live.erase(live.begin() + (long)i);
++        } else if (op < 77) {   // device lost: every committed buffer fails with no retired fence
++            for (Cb &cb : live)
++                if (cb.st == NM_UC_RAISED) { m.end(cb, NM_UC_END_UNRETIRED); t.lost++; }
++        } else {                // apps draw into free buffers
++            m.app_draw(r.below((uint32_t)m.surf.size()));
++        }
++        for (const Surface &s : m.surf)
++            if (s.use < 0 || s.went_negative) { check(false, "use count went below 0"); return; }
++    }
++    // Teardown: every buffer still alive ends one way or another.
++    for (Cb &cb : live) {
++        if (cb.st == NM_UC_RAISED && r.below(2)) m.end(cb, NM_UC_END_COMPLETED);
++        m.end(cb, NM_UC_END_DROPPED);
++    }
++    bool zero = true, refs = true;
++    for (const Surface &s : m.surf) {
++        zero = zero && s.use == 0 && !s.went_negative;
++        refs = refs && s.refs == 1;
++    }
++    check(zero, "every surface's use count ends at 0 and never went below 0");
++    check(refs, "every CFRetain has its CFRelease");
++    check(m.double_lower == 0, "no command buffer lowers twice");
++    check(m.bal.held == 0 && m.bal.underflow == 0 && m.bal.raised == m.bal.lowered, "balance: held 0, no underflow");
++    check(m.bal.seed_changed == 0, "an app that honours IOSurfaceIsInUse never changes a surface the GPU reads");
++    if (m.bal.held_max > t.held_max) t.held_max = m.bal.held_max;
++    t.rounds++;
++    t.steps += steps;
++}
++}  // namespace
++
++int main() {
++    // The state machine alone.
++    {
++        NmUcState s = NM_UC_OPEN;
++        check(nm_uc_may_collect(s), "open: collect");
++        check(nm_uc_raise_step(&s) && s == NM_UC_RAISED, "first raise raises");
++        check(!nm_uc_may_collect(s), "raised: no more collecting");
++        check(!nm_uc_raise_step(&s), "second raise does nothing");
++        check(nm_uc_end_step(&s) && s == NM_UC_DONE, "end after raise lowers");
++        check(!nm_uc_end_step(&s), "second end lowers nothing");
++        check(!nm_uc_raise_step(&s), "raise after the end does nothing");
++        NmUcState o = NM_UC_OPEN;
++        check(!nm_uc_end_step(&o) && o == NM_UC_DONE, "end of a never-committed buffer lowers nothing");
++        check(!nm_uc_may_collect(o), "ended: no more collecting");
++    }
++    // The balance and the seed counter.
++    {
++        Model m(2);
++        Cb a, b;
++        m.collect(a, 0);
++        m.collect(a, 0);   // the same surface twice: once
++        m.collect(a, 1);
++        check(a.e.size() == 2, "a surface is collected once per command buffer");
++        m.raise(a);
++        m.collect(b, 0);
++        m.raise(b);
++        check(m.surf[0].use == 2 && m.surf[1].use == 1, "two buffers reading one surface hold it twice");
++        check(m.bal.held == 3 && m.bal.held_max == 3, "held and held_max");
++        m.app_draw(0);
++        check(m.surf[0].seed == 0, "a well-behaved app does not draw into a surface in use");
++        m.surf[1].seed++;   // a writer that ignores the count
++        m.end(a, NM_UC_END_COMPLETED);
++        check(m.bal.seed_changed == 1, "seed changed while the GPU read it: counted");
++        m.end(b, NM_UC_END_ERROR);
++        check(m.bal.lowered_error == 1 && m.bal.held == 0 && m.surf[0].use == 0, "error path lowers");
++        NmUcBalance u;
++        nm_uc_note_lower(&u, 1, 0, NM_UC_END_COMPLETED);
++        check(u.underflow == 1 && u.held == 0, "a lower with nothing held is an underflow, held stays 0");
++        check(nm_uc_log_due(0, 5) && !nm_uc_log_due(1000, 1000 + kNmUseCountLogPeriodNs - 1) &&
++                  nm_uc_log_due(1000, 1000 + kNmUseCountLogPeriodNs),
++              "10 s counter line cadence");
++    }
++    // Seeded random interleavings.
++    Totals t;
++    for (uint64_t seed = 1; seed <= 300; ++seed) run_round(seed * 0x2545f4914f6cdd1dULL, t);
++    check(t.completed > 0 && t.failed > 0 && t.unretired > 0 && t.lost > 0 && t.dropped_open > 0 &&
++              t.dropped_raised > 0,
++          "every way out was exercised");
++    if (g_fail) {
++        std::fprintf(stderr, "FAIL: %d of %d check(s)\n", g_fail, g_checks);
++        return 1;
++    }
++    std::printf("PASS: WindowServer surface use count: %d checks; %llu seeded rounds, %llu steps, %llu command buffers "
++                "(%llu raised; ends: %llu completed, %llu failed, %llu unretired, %llu device lost, %llu dropped open, "
++                "%llu dropped raised, %llu dealloc after the end); every use count back at 0, never below 0, no double "
++                "lower, most held at once %llu\n",
++                g_checks, (unsigned long long)t.rounds, (unsigned long long)t.steps, (unsigned long long)t.cbs,
++                (unsigned long long)t.raised, (unsigned long long)t.completed, (unsigned long long)t.failed,
++                (unsigned long long)t.unretired, (unsigned long long)t.lost, (unsigned long long)t.dropped_open,
++                (unsigned long long)t.dropped_raised, (unsigned long long)t.dealloc_after_end,
++                (unsigned long long)t.held_max);
++    return 0;
++}
+-- 
+2.43.0
+
