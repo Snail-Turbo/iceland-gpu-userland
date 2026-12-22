@@ -304,6 +304,18 @@ No GPL code is used.
 |---|---|---|
 | 0179 | `.mm`, `objc/NativeAdrenoMetalV2/{nm_surface_use_count.h,tests/nm_surface_use_count_test.cpp}` (SPDX MIT) | the method of mccding/Snapdragon8Elite-Hackintosh commit 17ff3d2c2b, `metal-v2/stage4-tools/patch-surface-use-count.py` (MIT), per-command-buffer part only: in WindowServer every IOSurface a command buffer reads holds one use count from -commit (or the submission) until the buffer has finished, failed or gone away, given back exactly once; written fresh, the lifetime hold and the submit wait of that file not taken, built in (off: `nm-usecount=0`) |
 
+## Patches 0180-0182 (22 Dec 2026, this project's own measurement tool)
+
+No third-party code: the scene is this project's own, in a file that carries SPDX `MIT`. The measurement method (the
+same blended full-screen draw into a compressed and a plain target) is that of mateusseiboth/darwin-lisa 067608d0
+(MIT, `NOTICE` item 42); no text is taken. No GPL code is used.
+
+| Patch | Files | Basis |
+|---|---|---|
+| 0180 | `tools/nm-gpubench/{nm_gpubench.mm,README.md}` (SPDX MIT) | own code: nm-gpubench scene `scanoutubwc`, a 3392x2400 blended frame timed into a Private (UBWC) and a linear buffer-backed BGRA8 target, verdict `SCANOUT-UBWC worth=yes` at a ratio of at most 0.5; measurement only |
+| 0181 | `tools/nm-gpubench/{nm_gpubench.mm,README.md,build.sh}` (SPDX MIT) | own code: scanoutubwc contents flat / desktop / noise, a linear IOSurface target (the buffer-backed one kept), framebuffer-fetch blending, pass path and UBWC passes from the plug-in's emitter counters, `--scanout-compare` against a `NATIVE_METAL_DISABLE_UBWC=1` run; measurement only |
+| 0182 | `tools/nm-gpubench/{nm_gpubench.mm,README.md}` (SPDX MIT) | own code: scanoutubwc times an empty frame per target (the same pass, clear only, no draws) and subtracts it from each content's median before the ratios, labelled "submit to completion, minus empty frame"; measurement only |
+
 ## UniXNU/NativeMetal at f884d7ea60
 
 - No `LICENSE` file in the repository.

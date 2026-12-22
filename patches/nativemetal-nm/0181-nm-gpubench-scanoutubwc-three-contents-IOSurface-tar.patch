@@ -1,0 +1,675 @@
+From b9609c9219017fd36560aa61bb2e70215d3cf7c4 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:41:21 +0200
+Subject: [PATCH 181/182] nm-gpubench scanoutubwc: three contents, IOSurface
+ target, fetch blending, pass path, compare mode
+
+The scene now answers the question with a realistic picture and with a
+proof that the compressed target was compressed:
+
+- Contents, generated in the shader from the pixel position, with the
+  same draws: flat (best case), desktop (about a third each of large
+  flat panels, a smooth wallpaper gradient and 1-2 px text-like
+  strokes) and noise (a different value per pixel, worst case). The
+  verdict comes from desktop only.
+- Targets: the linear target is now a linear IOSurface ('BGRA',
+  3392x2400, aligned bytes per row, newTextureWithDescriptor:iosurface:
+  plane:0), as WindowServer allocates its screen buffers; the
+  buffer-backed linear texture stays as a third column.
+- Blending: fixed-function 50% blending and programmable blending with
+  framebuffer fetch ([[color(0)]]), drawing the same picture.
+- Pass path: one untimed frame per target reads NativeMetal's emitter
+  counters (nm_pm4_a8xx_get_pass_emit_stats and
+  nm_pm4_a8xx_get_a840_ubwc_passes, looked up at run time) and prints
+  whether the pass ran in tile memory or system memory and how many
+  passes began with a UBWC target; "path unknown" when the counters are
+  not found. A ratio counts only when the compressed and the IOSurface
+  target took the same path.
+- Verdict: the single run prints "SCANOUT-UBWC provisional worth=..."
+  from the desktop, fixed-function ratio compressed/iosurface.
+  --scanout-compare PLAIN.json NOUBWC.json (the second run with
+  NATIVE_METAL_DISABLE_UBWC=1) prints "SCANOUT-UBWC not measured" when
+  the compressed target's desktop time is the same within 5 % in both
+  runs, otherwise the worth verdict of the plain run.
+
+The scene's shaders are their own library, so a compile problem there
+fails only this scene. Correctness: flat against the CPU value
+(tolerance 2) on all targets; desktop and noise: the three targets
+against each other, exact. build.sh links IOSurface.
+---
+ tools/nm-gpubench/README.md      |   8 +-
+ tools/nm-gpubench/build.sh       |   2 +-
+ tools/nm-gpubench/nm_gpubench.mm | 508 +++++++++++++++++++++++++------
+ 3 files changed, 420 insertions(+), 98 deletions(-)
+
+diff --git a/tools/nm-gpubench/README.md b/tools/nm-gpubench/README.md
+index d2483c1..cb029e4 100644
+--- a/tools/nm-gpubench/README.md
++++ b/tools/nm-gpubench/README.md
+@@ -12,7 +12,9 @@ ARCH=arm64 tools/nm-gpubench/build.sh       # plain arm64
+ tools/nm-gpubench/out/nm-gpubench [--iters N] [--warmup N] [--only a,b] [--json out.json] [--mip-frames N]
+ tools/nm-gpubench/out/nm-gpubench --only mipcheck --mip-frames 300 --warmup 10   # mipmapped texture check + sampling frames (default gate only)
+ NM_GPU_TIMESTAMPS=1 tools/nm-gpubench/out/nm-gpubench --json nm.json   # NativeMetal real GPU timestamps
+-NM_GPU_TIMESTAMPS=1 tools/nm-gpubench/out/nm-gpubench --only scanoutubwc --iters 60 --json scanout.json
++NM_GPU_TIMESTAMPS=1 tools/nm-gpubench/out/nm-gpubench --only scanoutubwc --iters 60 --json plain.json
++NM_GPU_TIMESTAMPS=1 NATIVE_METAL_DISABLE_UBWC=1 tools/nm-gpubench/out/nm-gpubench --only scanoutubwc --iters 60 --json noubwc.json
++tools/nm-gpubench/out/nm-gpubench --scanout-compare plain.json noubwc.json   # final scanoutubwc verdict
+ ```
+ 
+ Defaults: `--iters 60`, `--warmup 5`. Run it where the process can open a Metal device: inside some sandboxes `MTLCreateSystemDefaultDevice` returns nil. Exit status: 0 all checks pass, 1 a check failed or errored, 2 usage error, 3 no Metal device.
+@@ -28,9 +30,11 @@ Defaults: `--iters 60`, `--warmup 5`. Run it where the process can open a Metal
+ | `optc_boundary_sentinel` | no | 61×57 linear BGRA8 target in a buffer with padded rows (≥40 B per row), 256 B (aligned) before and 256 B after, all filled with canary bytes; a full pass, then scissored odd strips at the right and bottom edges, a 2×2 corner, a viewport touching the right and bottom edges, and an 11×11 blit into the bottom-right corner | canary bytes untouched (`corrupted/total`); image pixels against the CPU value, tolerance 2 |
+ | `optc_rt_sentinel` | no | same layout; clear-only pass, full blend, framebuffer-fetch passes, and opaque writes to the top row and the last column | same |
+ | `mipcheck` | with `--mip-frames N` | Private 256×256 RGBA8 texture with its 9 levels; one command buffer fills every level by a blit from a buffer, a second reads every level texel by texel through a compute shader (`texture.read(coord, level)`); with `--mip-frames N`, N timed frames of one 1024×1024 BGRA8 pass whose full-screen triangle samples all 9 levels (trilinear, level chosen by the x position) | every texel of every level against the value written (exact; a texel the read never wrote counts as wrong); wrong texels per level, and the status and error of both command buffers. The timed frames are valid only with the default (`NM_A840_UBWC_MIP` unset or 0): with the gate open the upload fails and the frames sample a texture that was never filled |
+-| `scanoutubwc` | yes | 3392×2400 BGRA8 (the built-in panel); one Clear+Store pass of 4 full-screen fixed-function 50% blend draws per frame, timed into a Private target (compressed by the driver, UBWC) and into a linear buffer-backed shared target (WindowServer's screen-buffer layout), in the order linear, compressed, compressed, linear with `--iters`/2 each; stderr gets the median and p95 GPU ms of each, the ratio compressed/linear of the medians and `SCANOUT-UBWC worth=yes` when it is at most 0.5 (`worth=no` otherwise or without GPU timestamps); the timing table shows the compressed target, the JSON `correctness` has both | both images against the CPU value, tolerance 2, and against each other, exact |
++| `scanoutubwc` | yes | 3392×2400 BGRA8 (the built-in panel); one Clear+Store pass of 4 full-screen draws per frame. Contents generated in the shader from the pixel position: `flat` (one colour per layer, best case), `desktop` (about a third each of large flat panels, a smooth wallpaper gradient and 1-2 px text-like strokes), `noise` (a different value per pixel, worst case). Blending: fixed-function 50% (`ff`) and framebuffer fetch (`fetch`, `[[color(0)]]`, same picture). Targets: `compressed` (Private, UBWC by the driver), `iosurface` (linear IOSurface 'BGRA' as WindowServer allocates, `newTextureWithDescriptor:iosurface:plane:0`), `buffer` (linear, buffer-backed). Per content and blend the targets run compressed, iosurface, buffer, buffer, iosurface, compressed with `--iters`/2 each. stderr: median and p95 GPU ms per target, the pass path (tile memory or system memory, and UBWC passes, from the NativeMetal emitter counters when the plug-in exports them, else `path unknown`), ratios compressed/iosurface and compressed/buffer, and `SCANOUT-UBWC provisional worth=yes` when the desktop fixed-function ratio compressed/iosurface is at most 0.5 and the two targets took the same path. The timing table shows the compressed target, desktop content | flat: all targets against the CPU value, tolerance 2; desktop and noise: the three targets against each other, exact |
+ | `fetch_blend_order` | no | 512×512 BGRA8; one pass, ONE draw of 256 large overlapping right triangles, programmable blend `out = fb·0.5 + c_tri·0.5` with a flat per-triangle colour | all pixels against the triangles applied in submission order, tolerance 2; 5 repetitions, worst one reported |
+ 
++`--scanout-compare PLAIN.json NOUBWC.json` prints `SCANOUT-UBWC not measured` when the compressed target's desktop time (fixed-function) changes by 5 % or less between the plain run and the `NATIVE_METAL_DISABLE_UBWC=1` run (then the plain run was not compressed), otherwise `SCANOUT-UBWC worth=yes|no` from the plain run's desktop ratio (at most 0.5 = yes).
++
+ Notes on the references:
+ 
+ - Blend constants sit half-way between 8-bit codes (`(k+0.5)/255`). That keeps every rounding away from a tie, so the CPU reference is exact; Apple GPUs give `max_abs_err 0` everywhere.
+diff --git a/tools/nm-gpubench/build.sh b/tools/nm-gpubench/build.sh
+index a2de294..801681d 100755
+--- a/tools/nm-gpubench/build.sh
++++ b/tools/nm-gpubench/build.sh
+@@ -13,7 +13,7 @@ BIN="$OUT/nm-gpubench"
+ mkdir -p "$OUT"
+ clang++ -std=c++20 -fobjc-arc -O2 -Wall -Wextra -Werror \
+   -arch "$ARCH" -mmacosx-version-min="$MACOSX_MIN" \
+-  -framework Foundation -framework Metal \
++  -framework Foundation -framework Metal -framework IOSurface \
+   "$HERE/nm_gpubench.mm" -o "$BIN"
+ codesign --force --sign - --pagesize 4096 --identifier org.unixnu.nmgpubench "$BIN"
+ echo "built $BIN ($ARCH)"
+diff --git a/tools/nm-gpubench/nm_gpubench.mm b/tools/nm-gpubench/nm_gpubench.mm
+index faa1fbe..b32ebcf 100644
+--- a/tools/nm-gpubench/nm_gpubench.mm
++++ b/tools/nm-gpubench/nm_gpubench.mm
+@@ -11,11 +11,14 @@
+ //   * a timed iteration is: create command buffer, encode, commit, wait;
+ //   * correctness readback happens outside the timed region.
+ //
+-// Build: tools/nm-gpubench/build.sh    Usage: nm-gpubench --help
++// Build: tools/nm-gpubench/build.sh (Foundation, Metal, IOSurface)    Usage: nm-gpubench --help
+ 
+ #import <Foundation/Foundation.h>
+ #import <Metal/Metal.h>
++#include <IOSurface/IOSurfaceRef.h>
+ 
++#include <dlfcn.h>
++#include <mach-o/dyld.h>
+ #include <mach/mach_time.h>
+ 
+ #include <algorithm>
+@@ -1464,50 +1467,213 @@ struct MipCheck : Scenario {
+ // ----------------------------------------------------------------------------
+ // I. scanoutubwc
+ // ----------------------------------------------------------------------------
+-// Is a compressed (UBWC) screen buffer worth it? The same blended full-screen frame at the built-in panel's size
+-// (3392x2400) is drawn into (a) a Private BGRA8 render target, which the driver compresses (UBWC), and (b) a linear
+-// BGRA8 target backed by a shared buffer, the layout WindowServer's screen buffers have (plain rows, bytes per row
+-// aligned to the device's linear texture alignment). One frame = one command buffer with one Clear+Store pass and
+-// LAYERS full-screen fixed-function 50% blend draws. GPU time per frame from GPUStartTime / GPUEndTime. The targets
+-// are timed in the order linear, compressed, compressed, linear (half the iterations each time) so a clock or
+-// thermal drift falls on both. Prints the median (nearest-rank p50) and p95 GPU ms of each target, the ratio
+-// compressed / linear of the medians, and the verdict "SCANOUT-UBWC worth=yes" when that ratio is at most 0.5
+-// ("worth=no" otherwise, and when GPU timestamps are missing). Correctness: both images against the CPU value
+-// (tolerance 2) and against each other (exact).
++// Is a compressed (UBWC) screen buffer worth it? The same frame at the built-in panel's size (3392x2400 BGRA8), one
++// Clear+Store pass of LAYERS full-screen draws, is timed into three targets:
++//   compressed  a Private render target, which the driver compresses (UBWC);
++//   iosurface   a linear IOSurface ('BGRA', 3392x2400, 4 bytes per element, aligned bytes per row) as WindowServer
++//               allocates its screen buffers, texture from newTextureWithDescriptor:iosurface:plane:0;
++//   buffer      a linear texture on a shared MTLBuffer (same rows; third column).
++// Three contents with the same draws, generated in the shader from the pixel position:
++//   flat     one colour per layer (best case for compression);
++//   desktop  about a third each of large flat panels, a smooth photo-like gradient (wallpaper) and fine text-like
++//            detail (1-2 px dark strokes in 8x16 cells on a light background);
++//   noise    a different value for every pixel (worst case).
++// Two blend kinds: fixed-function (dst = 0.5 dst + 0.5 src) and programmable blending with framebuffer fetch
++// ([[color(0)]], the mechanism fetch_blend_heavy uses; the shader returns 0.5 fb + 0.5 content, so both kinds draw the
++// same picture). GPU time per frame from GPUStartTime / GPUEndTime. Per content and blend kind the targets are timed in
++// the order compressed, iosurface, buffer, buffer, iosurface, compressed with --iters/2 each, so drift falls on all.
++// Pass path: when the NativeMetal plug-in's emitter counters can be looked up in the process
++// (nm_pm4_a8xx_get_pass_emit_stats, nm_pm4_a8xx_get_a840_ubwc_passes), one untimed frame per target tells whether its
++// pass ran in tile memory (GMEM) or system memory and whether the pass was begun with a UBWC target; otherwise
++// "path unknown". A ratio counts only when the compressed and the IOSurface target took the same path (or the path is
++// unknown, then it is marked so). Single-run verdict, provisional:
++//   SCANOUT-UBWC provisional worth=yes|no   from the desktop content, fixed-function blend, compressed / iosurface
++// The final verdict needs a second run with NATIVE_METAL_DISABLE_UBWC=1 and --scanout-compare (below).
++// Correctness: flat against the CPU value (tolerance 2) on all targets; desktop and noise: the three targets against
++// each other (exact).
++
++const char *kScanSource = R"MSL(
++#include <metal_stdlib>
++using namespace metal;
++
++struct FsTri { float4 pos [[position]]; };
++vertex FsTri scan_tri_vs(uint vid [[vertex_id]]) {
++    float2 uv = float2(float((vid << 1) & 2u), float(vid & 2u));
++    FsTri o;
++    o.pos = float4(uv * 2.0 - 1.0, 0.5, 1.0);
++    return o;
++}
++
++struct ScanParams { float4 color; uint mode; uint layer; uint width; uint height; };
++
++static uint scan_hash(uint x) {
++    x ^= x >> 16; x *= 0x7feb352du;
++    x ^= x >> 15; x *= 0x846ca68bu;
++    x ^= x >> 16;
++    return x;
++}
++static float4 scan_rgb_half(uint h) {
++    return float4(float(h & 255u), float((h >> 8) & 255u), float((h >> 16) & 255u), 127.5) * (1.0 / 255.0);
++}
++// mode 0 flat, 1 desktop, 2 noise; alpha is always 0.5
++static float4 scan_content(float2 pos, constant ScanParams &p) {
++    if (p.mode == 0u) return p.color;
++    uint x = uint(pos.x), y = uint(pos.y);
++    if (p.mode == 2u) return scan_rgb_half(scan_hash(x * 0x9e3779b1u ^ scan_hash(y + p.layer * 0x632be5abu)));
++    uint third = p.width / 3u;
++    if (x < third) {  // large flat panels, 2 columns x 300 px bands
++        uint panel = (y / 300u) * 2u + (x * 2u) / third;
++        return scan_rgb_half(scan_hash(panel + p.layer * 17u));
++    }
++    if (x < 2u * third) {  // smooth wallpaper gradient
++        float2 uv = pos / float2(float(p.width), float(p.height));
++        float ph = float(p.layer) * 0.7;
++        return float4(0.5 + 0.5 * sin(uv.x * 3.1 + ph), 0.5 + 0.5 * sin(uv.y * 2.3 + uv.x + ph),
++                      0.5 + 0.5 * cos((uv.x + uv.y) * 1.7 + ph), 0.5);
++    }
++    // text-like: 8x16 cells, 1 px vertical / diagonal strokes and 2 px horizontal strokes, 3 px line gap
++    uint cx = x & 7u, cy = y & 15u;
++    uint g = scan_hash((x >> 3) * 0x27d4eb2du ^ (y >> 4) * 0x165667b1u ^ p.layer);
++    uint hy = 6u + ((g >> 4) & 3u);
++    bool ink = (((g & 1u) != 0u) && cx == 1u + ((g >> 1) & 3u)) ||
++               (((g & 8u) != 0u) && (cy == hy || cy == hy + 1u) && cx < 6u) ||
++               (((g & 64u) != 0u) && cx == cy / 2u);
++    if (cy >= 13u) ink = false;
++    return ink ? float4(0.08, 0.08, 0.10, 0.5) : float4(0.96, 0.96, 0.94, 0.5);
++}
++fragment float4 scan_ff_fs(FsTri in [[stage_in]], constant ScanParams &p [[buffer(0)]]) {
++    return scan_content(in.pos.xy, p);
++}
++fragment float4 scan_fetch_fs(FsTri in [[stage_in]], float4 fb [[color(0)]], constant ScanParams &p [[buffer(0)]]) {
++    float4 c = scan_content(in.pos.xy, p);
++    return float4(fb.rgb * 0.5 + c.rgb * 0.5, fb.a);
++}
++)MSL";
++
++struct ScanParams { float color[4]; uint32_t mode, layer, width, height; };
++
++// NativeMetal's PM4 emitter counters (C ABI of the plug-in), looked up at run time; absent on other drivers.
++struct NmPassEmitStats { uint64_t gmem_emitted, sysmem_emitted, a740_high_tile_demoted; };
++struct PassProbe {
++    void (*getPass)(NmPassEmitStats *) = nullptr;
++    uint64_t (*getUbwc)(void) = nullptr;
++    static void *find(const char *sym) {
++        if (void *p = dlsym(RTLD_DEFAULT, sym)) return p;
++        for (uint32_t i = 0, n = _dyld_image_count(); i < n; ++i) {
++            const char *img = _dyld_get_image_name(i);
++            if (!img) continue;
++            void *h = dlopen(img, RTLD_LAZY | RTLD_NOLOAD);
++            if (!h) continue;
++            void *p = dlsym(h, sym);
++            dlclose(h);
++            if (p) return p;
++        }
++        return nullptr;
++    }
++    void init() {
++        getPass = (void (*)(NmPassEmitStats *))find("nm_pm4_a8xx_get_pass_emit_stats");
++        if (!getPass) getPass = (void (*)(NmPassEmitStats *))find("nm_pm4_a740_get_pass_emit_stats");
++        getUbwc = (uint64_t(*)(void))find("nm_pm4_a8xx_get_a840_ubwc_passes");
++    }
++};
+ 
+ struct ScanoutUbwc : Scenario {
+-    static constexpr int W = 3392, H = 2400, LAYERS = 4;
+-    id<MTLTexture> compressed, linear;
++    static constexpr int W = 3392, H = 2400, LAYERS = 4, NT = 3, NC = 3, NB = 2;
++    static constexpr uint32_t kBGRA = 0x42475241u;  // 'BGRA'
++    static constexpr const char *kTarget[NT] = {"compressed", "iosurface", "buffer"};
++    static constexpr const char *kContent[NC] = {"flat", "desktop", "noise"};
++    static constexpr const char *kBlend[NB] = {"ff", "fetch"};
++    id<MTLLibrary> lib;
++    id<MTLRenderPipelineState> pFF, pFetch;
++    id<MTLTexture> tex[NT];
++    MTLRenderPassDescriptor *rp[NT];
++    IOSurfaceRef surf = nullptr;
+     id<MTLBuffer> linBuf, readback;
+-    size_t linBpr = 0;
+-    MTLRenderPassDescriptor *rpCompressed, *rpLinear;
++    size_t linBpr = 0, iosBpr = 0;
++    PassProbe probe;
+     RGBA clear = {mid8(20), mid8(40), mid8(60), 1.f};
+     RGBA col[LAYERS] = {{mid8(200), mid8(30), mid8(90), 0.5f},
+                         {mid8(10), mid8(220), mid8(140), 0.5f},
+                         {mid8(128), mid8(64), mid8(250), 0.5f},
+                         {mid8(77), mid8(180), mid8(5), 0.5f}};
+ 
++    ~ScanoutUbwc() override {
++        if (surf) CFRelease(surf);
++    }
+     const char *name() const override { return "scanoutubwc"; }
+     const char *desc() const override {
+-        return "3392x2400 BGRA8, one Clear+Store pass of 4 full-screen fixed-function 50% blend draws per frame, "
+-               "timed into a Private (driver-compressed, UBWC) target and into a linear buffer-backed target "
+-               "(WindowServer screen-buffer layout); median/p95 GPU ms each, ratio compressed/linear, "
+-               "SCANOUT-UBWC worth=yes when the ratio is at most 0.5";
++        return "3392x2400 BGRA8, one Clear+Store pass of 4 full-screen draws per frame; contents flat / desktop / "
++               "noise, fixed-function and framebuffer-fetch blending; timed into a Private (UBWC) target, a linear "
++               "IOSurface ('BGRA', WindowServer's screen-buffer kind) and a linear buffer-backed texture; pass path "
++               "from the plug-in's emitter counters; SCANOUT-UBWC provisional worth from desktop, fixed-function, "
++               "compressed/iosurface <= 0.5 (final verdict: --scanout-compare with a NATIVE_METAL_DISABLE_UBWC=1 run)";
++    }
++    id<MTLRenderPipelineState> pipeline(Ctx &c, const char *fs, bool fixedBlend) {
++        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
++        d.label = @(fs);
++        d.vertexFunction = [lib newFunctionWithName:@"scan_tri_vs"];
++        d.fragmentFunction = [lib newFunctionWithName:@(fs)];
++        if (!d.vertexFunction || !d.fragmentFunction) fail(std::string("missing scanoutubwc shader ") + fs);
++        d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
++        if (fixedBlend) {
++            MTLRenderPipelineColorAttachmentDescriptor *ca = d.colorAttachments[0];
++            ca.blendingEnabled = YES;
++            ca.rgbBlendOperation = MTLBlendOperationAdd;
++            ca.alphaBlendOperation = MTLBlendOperationAdd;
++            ca.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
++            ca.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
++            ca.sourceAlphaBlendFactor = MTLBlendFactorZero;  // keep destination alpha
++            ca.destinationAlphaBlendFactor = MTLBlendFactorOne;
++        }
++        NSError *err = nil;
++        id<MTLRenderPipelineState> p = [c.dev newRenderPipelineStateWithDescriptor:d error:&err];
++        if (!p) fail(std::string("scanoutubwc pipeline ") + fs, err);
++        return p;
+     }
+     void setup(Ctx &c) override {
+-        compressed = makeTexture(c, MTLPixelFormatBGRA8Unorm, W, H, MTLTextureUsageRenderTarget);
++        NSError *err = nil;
++        lib = [c.dev newLibraryWithSource:@(kScanSource) options:[MTLCompileOptions new] error:&err];
++        if (!lib) fail("scanoutubwc shader compile", err);
++        pFF = pipeline(c, "scan_ff_fs", true);
++        pFetch = pipeline(c, "scan_fetch_fs", false);
++        tex[0] = makeTexture(c, MTLPixelFormatBGRA8Unorm, W, H, MTLTextureUsageRenderTarget);
++        iosBpr = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, (size_t)W * 4);
++        NSDictionary *props = @{
++            (__bridge NSString *)kIOSurfaceWidth : @(W),
++            (__bridge NSString *)kIOSurfaceHeight : @(H),
++            (__bridge NSString *)kIOSurfaceBytesPerElement : @4,
++            (__bridge NSString *)kIOSurfaceBytesPerRow : @(iosBpr),
++            (__bridge NSString *)kIOSurfaceAllocSize : @(iosBpr * (size_t)H),
++            (__bridge NSString *)kIOSurfacePixelFormat : @(kBGRA),
++        };
++        surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
++        if (!surf) fail("IOSurfaceCreate 3392x2400 BGRA");
++        iosBpr = IOSurfaceGetBytesPerRow(surf);
++        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++                                                                                      width:W height:H mipmapped:NO];
++        td.storageMode = MTLStorageModeShared;
++        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
++        tex[1] = [c.dev newTextureWithDescriptor:td iosurface:surf plane:0];
++        if (!tex[1]) fail("newTextureWithDescriptor:iosurface:plane:0 returned nil");
+         linBpr = alignUp((size_t)W * 4, linearAlignment(c));
+         linBuf = makeBuffer(c, linBpr * H);
+-        linear = makeLinearTexture(linBuf, W, H, 0, linBpr);
++        tex[2] = makeLinearTexture(linBuf, W, H, 0, linBpr);
+         readback = makeBuffer(c, (size_t)W * H * 4);
+-        rpCompressed = colorPass(compressed, MTLLoadActionClear, MTLStoreActionStore, clear);
+-        rpLinear = colorPass(linear, MTLLoadActionClear, MTLStoreActionStore, clear);
++        for (int t = 0; t < NT; ++t) rp[t] = colorPass(tex[t], MTLLoadActionClear, MTLStoreActionStore, clear);
++        probe.init();
+     }
+-    void encode(Ctx &c, id<MTLCommandBuffer> cb, MTLRenderPassDescriptor *rp) {
+-        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+-        [e setRenderPipelineState:c.pBlend];
++    ScanParams params(int content, int layer) const {
++        ScanParams p;
++        p.color[0] = col[layer].r; p.color[1] = col[layer].g; p.color[2] = col[layer].b; p.color[3] = col[layer].a;
++        p.mode = (uint32_t)content; p.layer = (uint32_t)layer; p.width = W; p.height = H;
++        return p;
++    }
++    void encode(id<MTLCommandBuffer> cb, int t, int content, int blend) {
++        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp[t]];
++        [e setRenderPipelineState:blend == 0 ? pFF : pFetch];
+         for (int k = 0; k < LAYERS; ++k) {
+-            [e setFragmentBytes:&col[k] length:sizeof(RGBA) atIndex:0];
++            ScanParams p = params(content, k);
++            [e setFragmentBytes:&p length:sizeof p atIndex:0];
+             drawFullScreen(e);
+         }
+         [e endEncoding];
+@@ -1523,86 +1689,230 @@ struct ScanoutUbwc : Scenario {
+         for (const Sample &s : v) g.push_back(s.gpuMs);
+         return g;
+     }
++    // One untimed frame: which memory the pass ran in, and whether it was begun with a UBWC target.
++    std::string probePath(Ctx &c, int t, int content, int blend, long long &ubwcPasses) {
++        ubwcPasses = -1;
++        NmPassEmitStats a{}, b{};
++        uint64_t ua = 0, ub = 0;
++        if (probe.getPass) probe.getPass(&a);
++        if (probe.getUbwc) ua = probe.getUbwc();
++        id<MTLCommandBuffer> cb = [c.q commandBuffer];
++        encode(cb, t, content, blend);
++        submitWait(cb, "scanoutubwc path probe");
++        if (probe.getUbwc) { ub = probe.getUbwc(); ubwcPasses = (long long)(ub - ua); }
++        if (!probe.getPass) return "path unknown";
++        probe.getPass(&b);
++        const uint64_t dg = b.gmem_emitted - a.gmem_emitted, ds = b.sysmem_emitted - a.sysmem_emitted;
++        if (dg && !ds) return "tile (GMEM)";
++        if (ds && !dg) return "system memory";
++        if (ds && dg) return "mixed";
++        return "path unknown";
++    }
++    // Pixel at (x, y) of target t after its last frame; compressed comes from `readback` (tight rows).
++    const uint8_t *pixelRow(int t, int y) const {
++        if (t == 0) return (const uint8_t *)readback.contents + (size_t)y * W * 4;
++        if (t == 1) return (const uint8_t *)IOSurfaceGetBaseAddress(surf) + (size_t)y * iosBpr;
++        return (const uint8_t *)linBuf.contents + (size_t)y * linBpr;
++    }
+     void run(Ctx &c, const Config &cfg, Result &r) override {
+         r.timed = true;
+         Config half = cfg;
+         half.iters = std::max(1, (cfg.iters + 1) / 2);
+-        auto timeOn = [&](MTLRenderPassDescriptor *rp) {
+-            return runTimed(c, half, [&](id<MTLCommandBuffer> cb) { encode(c, cb, rp); });
+-        };
+-        std::vector<Sample> lin = timeOn(rpLinear);
+-        std::vector<Sample> cmpS = timeOn(rpCompressed);
+-        std::vector<Sample> cmpS2 = timeOn(rpCompressed);
+-        std::vector<Sample> lin2 = timeOn(rpLinear);
+-        cmpS.insert(cmpS.end(), cmpS2.begin(), cmpS2.end());
+-        lin.insert(lin.end(), lin2.begin(), lin2.end());
+-        r.samples = cmpS;  // the timing table shows the compressed target; the linear one is in correctness
+-
+-        const Stats sc = computeStats(gpuMs(cmpS)), sl = computeStats(gpuMs(lin));
+-        const double ratio = (sc.n && sl.n && sl.p50 > 0) ? sc.p50 / sl.p50 : NAN;
+-        const bool worth = std::isfinite(ratio) && ratio <= 0.5;
+-
+-        // Correctness: both targets still hold the last frame.
+-        int exp[4];
+-        clearToBytes(clear, exp);
++        const char *envUbwc = getenv("NATIVE_METAL_DISABLE_UBWC");
++        fprintf(stderr, "scanoutubwc: NATIVE_METAL_DISABLE_UBWC=%s, emitter counters %s, iosurface bpr %zu, "
++                        "buffer bpr %zu\n",
++                envUbwc ? envUbwc : "<unset>", probe.getPass ? "found" : "not found (path unknown)", iosBpr,
++                linBpr);
++        int flatExp[4];
++        clearToBytes(clear, flatExp);
+         for (const RGBA &k : col) {
+-            exp[0] = blendHalf(exp[0], k.r); exp[1] = blendHalf(exp[1], k.g); exp[2] = blendHalf(exp[2], k.b);
++            flatExp[0] = blendHalf(flatExp[0], k.r); flatExp[1] = blendHalf(flatExp[1], k.g);
++            flatExp[2] = blendHalf(flatExp[2], k.b);
+         }
+-        id<MTLCommandBuffer> cb = [c.q commandBuffer];
+-        blitTextureToBuffer(cb, compressed, MTLOriginMake(0, 0, 0), MTLSizeMake(W, H, 1), readback, 0, (size_t)W * 4);
+-        submitWait(cb, "scanoutubwc readback");
+-        Cmp cmpC, cmpL;
+-        long long differ = 0;
+-        const uint8_t *pc = (const uint8_t *)readback.contents;
+-        const uint8_t *pl = (const uint8_t *)linBuf.contents;
+-        for (int y = 0; y < H; ++y) {
+-            const uint8_t *rc = pc + (size_t)y * W * 4;
+-            const uint8_t *rl = pl + (size_t)y * linBpr;
+-            for (int x = 0; x < W; ++x) {
+-                int gc[4], gl[4];
+-                loadBGRA(rc + x * 4, gc);
+-                loadBGRA(rl + x * 4, gl);
+-                cmpC.add(gc, exp, 2);
+-                cmpL.add(gl, exp, 2);
+-                if (memcmp(rc + x * 4, rl + x * 4, 4) != 0) ++differ;
++        bool allOk = true;
++        double verdictRatio = NAN;
++        std::string verdictComparable = "unknown";
++        JV combos = JV::array();
++        JV flatKeys = JV::object();
++        for (int content = 0; content < NC; ++content) {
++            for (int blend = 0; blend < NB; ++blend) {
++                std::vector<Sample> s[NT];
++                const int order[2 * NT] = {0, 1, 2, 2, 1, 0};
++                for (int t : order) {
++                    std::vector<Sample> part =
++                        runTimed(c, half, [&](id<MTLCommandBuffer> cb) { encode(cb, t, content, blend); });
++                    s[t].insert(s[t].end(), part.begin(), part.end());
++                }
++                std::string path[NT];
++                long long ubwcPasses[NT];
++                for (int t = 0; t < NT; ++t) path[t] = probePath(c, t, content, blend, ubwcPasses[t]);
++                // All targets hold this combination's probe frame now.
++                id<MTLCommandBuffer> cb = [c.q commandBuffer];
++                blitTextureToBuffer(cb, tex[0], MTLOriginMake(0, 0, 0), MTLSizeMake(W, H, 1), readback, 0,
++                                    (size_t)W * 4);
++                submitWait(cb, "scanoutubwc readback");
++                IOSurfaceLock(surf, kIOSurfaceLockReadOnly, nullptr);
++                Cmp flatCmp[NT];
++                long long differ[NT] = {0, 0, 0};
++                int maxDiff[NT] = {0, 0, 0};
++                for (int y = 0; y < H; ++y) {
++                    const uint8_t *row[NT] = {pixelRow(0, y), pixelRow(1, y), pixelRow(2, y)};
++                    for (int x = 0; x < W; ++x) {
++                        int g[NT][4];
++                        for (int t = 0; t < NT; ++t) loadBGRA(row[t] + x * 4, g[t]);
++                        if (content == 0)
++                            for (int t = 0; t < NT; ++t) flatCmp[t].add(g[t], flatExp, 2);
++                        for (int t = 1; t < NT; ++t) {
++                            int e = 0;
++                            for (int ch = 0; ch < 4; ++ch) e = std::max(e, std::abs(g[t][ch] - g[0][ch]));
++                            if (e) ++differ[t];
++                            maxDiff[t] = std::max(maxDiff[t], e);
++                        }
++                    }
++                }
++                IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, nullptr);
++                bool ok = differ[1] == 0 && differ[2] == 0;
++                if (content == 0) ok = ok && flatCmp[0].wrong == 0 && flatCmp[1].wrong == 0 && flatCmp[2].wrong == 0;
++                allOk = allOk && ok;
++
++                Stats st[NT];
++                for (int t = 0; t < NT; ++t) st[t] = computeStats(gpuMs(s[t]));
++                auto ratio = [&](int t) {
++                    return (st[0].n && st[t].n && st[t].p50 > 0) ? st[0].p50 / st[t].p50 : NAN;
++                };
++                const double rIos = ratio(1), rBuf = ratio(2);
++                const bool known = path[0] != "path unknown" && path[1] != "path unknown";
++                const std::string comparable = !known ? "unknown" : (path[0] == path[1] ? "yes" : "no");
++                const std::string tag = std::string(kContent[content]) + "/" + kBlend[blend];
++                for (int t = 0; t < NT; ++t)
++                    fprintf(stderr, "scanoutubwc %-14s %-10s gpu_ms median %s p95 %s n=%zu  %s%s\n", tag.c_str(),
++                            kTarget[t], ms3(st[t].p50).c_str(), ms3(st[t].p95).c_str(), st[t].n, path[t].c_str(),
++                            ubwcPasses[t] < 0 ? ""
++                                              : (std::string(", ubwc passes ") + std::to_string(ubwcPasses[t])).c_str());
++                fprintf(stderr, "scanoutubwc %-14s ratio compressed/iosurface %s, compressed/buffer %s, same path: %s"
++                                "%s\n",
++                        tag.c_str(), ms3(rIos).c_str(), ms3(rBuf).c_str(), comparable.c_str(),
++                        comparable == "no" ? " (ratio does not count)" : "");
++                if (content == 1 && blend == 0) { verdictRatio = rIos; verdictComparable = comparable; }
++
++                JV j = JV::object();
++                j.set("content", JV::str(kContent[content])).set("blend", JV::str(kBlend[blend]));
++                for (int t = 0; t < NT; ++t) {
++                    JV tj = JV::object();
++                    JV samples = JV::array();
++                    for (const Sample &x : s[t]) samples.push(JV::num(x.gpuMs));
++                    tj.set("gpu_ms", statsJson(st[t])).set("path", JV::str(path[t]))
++                        .set("ubwc_passes_in_probe", ubwcPasses[t] < 0 ? JV::null() : JV::integer(ubwcPasses[t]))
++                        .set("samples_gpu_ms", samples);
++                    if (t > 0)
++                        tj.set("pixels_differing_from_compressed", JV::integer(differ[t]))
++                            .set("max_abs_diff_from_compressed", JV::integer(maxDiff[t]));
++                    if (content == 0) tj.set("flat_wrong_pixels", JV::integer(flatCmp[t].wrong));
++                    j.set(kTarget[t], tj);
++                }
++                j.set("ratio_compressed_over_iosurface", JV::num(rIos))
++                    .set("ratio_compressed_over_buffer", JV::num(rBuf)).set("same_path", JV::str(comparable))
++                    .set("ok", JV::boolean(ok));
++                combos.push(j);
++                const std::string fk = std::string("scanout_") + kContent[content] + "_" + kBlend[blend] + "_";
++                flatKeys.set(fk + "compressed_p50_ms", JV::num(st[0].p50))
++                    .set(fk + "iosurface_p50_ms", JV::num(st[1].p50)).set(fk + "ratio", JV::num(rIos))
++                    .set(fk + "same_path", JV::str(comparable))
++                    .set(fk + "compressed_ubwc_passes", ubwcPasses[0] < 0 ? JV::null() : JV::integer(ubwcPasses[0]));
++                if (content == 1) r.samples.insert(r.samples.end(), s[0].begin(), s[0].end());
+             }
+         }
+-        r.pass = cmpC.wrong == 0 && cmpL.wrong == 0 && differ == 0;
+-
+-        char line[256];
+-        snprintf(line, sizeof line, "scanoutubwc compressed (Private, UBWC)  gpu_ms median %s p95 %s n=%zu",
+-                 ms3(sc.p50).c_str(), ms3(sc.p95).c_str(), sc.n);
+-        fprintf(stderr, "%s\n", line);
+-        snprintf(line, sizeof line, "scanoutubwc linear (buffer, bpr %zu)    gpu_ms median %s p95 %s n=%zu", linBpr,
+-                 ms3(sl.p50).c_str(), ms3(sl.p95).c_str(), sl.n);
+-        fprintf(stderr, "%s\n", line);
+-        snprintf(line, sizeof line, "scanoutubwc ratio compressed/linear (median) %s",
+-                 std::isfinite(ratio) ? ms3(ratio).c_str() : "- (no GPU timestamps)");
+-        fprintf(stderr, "%s\n", line);
+-        fprintf(stderr, "SCANOUT-UBWC worth=%s\n", worth ? "yes" : "no");
+-
+-        JV linJ = JV::object();
+-        linJ.set("gpu_ms", statsJson(sl));
+-        JV linSamples = JV::array();
+-        for (const Sample &s : lin) linSamples.push(JV::num(s.gpuMs));
+-        linJ.set("samples_gpu_ms", linSamples).set("bytes_per_row", JV::integer((long long)linBpr));
++        const bool worth = std::isfinite(verdictRatio) && verdictRatio <= 0.5 && verdictComparable != "no";
++        std::string line = std::string("SCANOUT-UBWC provisional worth=") + (worth ? "yes" : "no") + " ratio " +
++                           ms3(verdictRatio) + " (desktop, fixed-function, compressed/iosurface; same path: " +
++                           verdictComparable + "); confirm with --scanout-compare against a NATIVE_METAL_DISABLE_UBWC=1 run";
++        fprintf(stderr, "%s\n", line.c_str());
++        r.pass = allOk;
++        flatKeys.set("scanout_env_NATIVE_METAL_DISABLE_UBWC", envUbwc ? JV::str(envUbwc) : JV::null())
++            .set("scanout_provisional_worth", JV::str(worth ? "yes" : "no"));
+         r.correctness.set("width", JV::integer(W)).set("height", JV::integer(H)).set("layers", JV::integer(LAYERS))
+-            .set("order", JV::str("linear, compressed, compressed, linear (iters/2 each)"))
+-            .set("compressed_gpu_ms", statsJson(sc)).set("linear", linJ)
+-            .set("ratio_compressed_over_linear", std::isfinite(ratio) ? JV::num(ratio) : JV::null())
+-            .set("worth", JV::str(worth ? "yes" : "no"))
+-            .set("checked_pixels", JV::integer((long long)W * H))
+-            .set("wrong_pixels_compressed", JV::integer(cmpC.wrong)).set("wrong_pixels_linear", JV::integer(cmpL.wrong))
+-            .set("pixels_differing_between_targets", JV::integer(differ)).set("tolerance", JV::integer(2))
+-            .set("expected_rgba", JV::array().push(JV::integer(exp[0])).push(JV::integer(exp[1]))
+-                                      .push(JV::integer(exp[2])).push(JV::integer(exp[3])));
+-        r.verdict = std::string("SCANOUT-UBWC worth=") + (worth ? "yes" : "no") + ", ratio " +
+-                    (std::isfinite(ratio) ? ms3(ratio) : std::string("-")) + ", wrong " +
+-                    fmtCount(cmpC.wrong, (long long)W * H) + " / " + fmtCount(cmpL.wrong, (long long)W * H) +
+-                    " px (compressed / linear), " + std::to_string(differ) + " px differ between targets";
++            .set("iosurface_bytes_per_row", JV::integer((long long)iosBpr))
++            .set("buffer_bytes_per_row", JV::integer((long long)linBpr))
++            .set("emitter_counters", JV::boolean(probe.getPass != nullptr))
++            .set("order", JV::str("per content and blend: compressed, iosurface, buffer, buffer, iosurface, "
++                                  "compressed (iters/2 each)"))
++            .set("timing_table_shows", JV::str("compressed target, desktop content, both blends"))
++            .set("compare", flatKeys).set("combinations", combos);
++        r.verdict = line + (allOk ? ", images agree" : ", IMAGE MISMATCH (see correctness.combinations)");
+     }
+ };
+ 
++// --scanout-compare PLAIN.json NOUBWC.json: the scene run twice, plain and with NATIVE_METAL_DISABLE_UBWC=1. When the
++// compressed target's desktop time (fixed-function) is the same within 5 % in both runs, the plain run was not
++// compressed: "SCANOUT-UBWC not measured". Otherwise the plain run's desktop ratio gives the verdict (<= 0.5: yes).
++bool scanReadFile(const char *path, std::string &out) {
++    FILE *f = fopen(path, "rb");
++    if (!f) return false;
++    char buf[65536];
++    size_t n;
++    while ((n = fread(buf, 1, sizeof buf, f)) > 0) out.append(buf, n);
++    fclose(f);
++    return true;
++}
++// The compare keys are unique in the document ("scanout_..."), so a plain search finds them.
++bool scanJsonValue(const std::string &doc, const std::string &key, std::string &raw) {
++    const std::string k = "\"" + key + "\": ";
++    size_t p = doc.find(k);
++    if (p == std::string::npos) return false;
++    p += k.size();
++    size_t e = doc.find_first_of(",\n}", p);
++    raw = doc.substr(p, e == std::string::npos ? std::string::npos : e - p);
++    return true;
++}
++bool scanJsonNumber(const std::string &doc, const std::string &key, double &v) {
++    std::string raw;
++    if (!scanJsonValue(doc, key, raw) || raw == "null") return false;
++    char *end = nullptr;
++    v = strtod(raw.c_str(), &end);
++    return end != raw.c_str();
++}
++std::string scanJsonText(const std::string &doc, const std::string &key) {
++    std::string raw;
++    if (!scanJsonValue(doc, key, raw)) return "?";
++    if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') return raw.substr(1, raw.size() - 2);
++    return raw;
++}
++int scanoutCompare(const char *plainPath, const char *noUbwcPath) {
++    std::string a, b;
++    if (!scanReadFile(plainPath, a)) { fprintf(stderr, "scanout-compare: cannot read %s\n", plainPath); return 1; }
++    if (!scanReadFile(noUbwcPath, b)) { fprintf(stderr, "scanout-compare: cannot read %s\n", noUbwcPath); return 1; }
++    double ca = NAN, cb = NAN, ratio = NAN;
++    if (!scanJsonNumber(a, "scanout_desktop_ff_compressed_p50_ms", ca) ||
++        !scanJsonNumber(b, "scanout_desktop_ff_compressed_p50_ms", cb) ||
++        !scanJsonNumber(a, "scanout_desktop_ff_ratio", ratio) || !(cb > 0)) {
++        fprintf(stderr, "scanout-compare: a desktop timing is missing (scanoutubwc not run, or no GPU timestamps)\n");
++        return 1;
++    }
++    const std::string envA = scanJsonText(a, "scanout_env_NATIVE_METAL_DISABLE_UBWC");
++    const std::string envB = scanJsonText(b, "scanout_env_NATIVE_METAL_DISABLE_UBWC");
++    const std::string same = scanJsonText(a, "scanout_desktop_ff_same_path");
++    fprintf(stderr, "plain   %s: compressed desktop median %.3f ms, NATIVE_METAL_DISABLE_UBWC=%s, ubwc passes %s\n",
++            plainPath, ca, envA.c_str(), scanJsonText(a, "scanout_desktop_ff_compressed_ubwc_passes").c_str());
++    fprintf(stderr, "no-UBWC %s: compressed desktop median %.3f ms, NATIVE_METAL_DISABLE_UBWC=%s, ubwc passes %s\n",
++            noUbwcPath, cb, envB.c_str(), scanJsonText(b, "scanout_desktop_ff_compressed_ubwc_passes").c_str());
++    if (envA == "1" || envB != "1")
++        fprintf(stderr, "warning: expected the plain run without and the second run with NATIVE_METAL_DISABLE_UBWC=1\n");
++    const double change = (ca - cb) / cb;
++    fprintf(stderr, "change of the compressed target's desktop time: %+.1f %%\n", change * 100.0);
++    if (std::fabs(change) <= 0.05) {
++        printf("SCANOUT-UBWC not measured (compressed target's desktop time %.3f vs %.3f ms, within 5 %%: the plain "
++               "run was not compressed)\n", ca, cb);
++        return 0;
++    }
++    if (same == "no") {
++        printf("SCANOUT-UBWC not measured (plain run: the compressed and the IOSurface target took different paths)\n");
++        return 0;
++    }
++    printf("SCANOUT-UBWC worth=%s ratio %.3f (plain run, desktop, fixed-function, compressed/iosurface; same path: %s)\n",
++           ratio <= 0.5 ? "yes" : "no", ratio, same.c_str());
++    return 0;
++}
++
+ // ============================================================================
+ // Output
+ // ============================================================================
+@@ -1666,12 +1976,15 @@ void printSummary(const std::vector<Result> &results) {
+ void usage(FILE *f) {
+     fprintf(f,
+             "usage: nm-gpubench [--iters N] [--warmup N] [--only name[,name...]] [--json out.json]\n"
++            "       nm-gpubench --scanout-compare PLAIN.json NOUBWC.json\n"
+             "  --iters N    timed iterations per timed scenario (default 60)\n"
+             "  --warmup N   untimed warmup iterations (default 5)\n"
+             "  --only LIST  comma-separated scenario names\n"
+             "  --json PATH  write the JSON document to PATH instead of stdout\n"
+             "  --mip-frames N  mipcheck also times N frames sampling its texture (default 0: correctness only);\n"
+             "               the timings are valid only with the default (NM_A840_UBWC_MIP unset or 0)\n"
++            "  --scanout-compare PLAIN.json NOUBWC.json  final scanoutubwc verdict from two runs, the second with\n"
++            "               NATIVE_METAL_DISABLE_UBWC=1 (no Metal device needed)\n"
+             "scenarios: pass_fusion_plain_1k fetch_blend_heavy blur_chain_offscreen pass_fusion_matrix\n"
+             "           optc_boundary_sentinel optc_rt_sentinel fetch_blend_order mipcheck\n"
+             "           scanoutubwc\n"
+@@ -1711,6 +2024,11 @@ int main(int argc, char **argv) {
+                     pos = comma + 1;
+                 }
+             } else if (a == "--json") cfg.jsonPath = next();
++            else if (a == "--scanout-compare") {
++                const char *plain = next();
++                const char *noUbwc = next();
++                return scanoutCompare(plain, noUbwc);
++            }
+             else if (a == "-h" || a == "--help") { usage(stdout); return 0; }
+             else { fprintf(stderr, "unknown argument %s\n", a.c_str()); usage(stderr); return 2; }
+         }
+-- 
+2.43.0
+

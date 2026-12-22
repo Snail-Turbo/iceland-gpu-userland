@@ -1,0 +1,223 @@
+From 03547b7ba0e35575e8f5b700bc5c999a3d9dd7b2 Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 09:34:46 +0200
+Subject: [PATCH 180/182] nm-gpubench: scanoutubwc scene (compressed against
+ linear screen-size target)
+
+Measures whether a compressed (UBWC) screen buffer would pay off before
+any change of the desktop. The same frame, one Clear+Store pass of four
+full-screen fixed-function 50% blend draws at 3392x2400 BGRA8 (the
+built-in panel), is timed into:
+ (a) a Private render target, which the driver compresses (UBWC);
+ (b) a linear target backed by a shared buffer, rows aligned to the
+     device's linear texture alignment (WindowServer's screen-buffer
+     layout).
+
+GPU time per frame from GPUStartTime / GPUEndTime, as in the other
+timed scenes. The targets run in the order linear, compressed,
+compressed, linear with --iters/2 each, so drift falls on both. stderr
+gets the median and p95 GPU ms of each target, the ratio
+compressed/linear of the medians, and "SCANOUT-UBWC worth=yes" when the
+ratio is at most 0.5 ("worth=no" otherwise or without GPU timestamps).
+The JSON correctness block carries both targets' statistics and
+samples.
+
+Correctness: both final images against the CPU value (tolerance 2) and
+against each other (exact).
+---
+ tools/nm-gpubench/README.md      |   2 +
+ tools/nm-gpubench/nm_gpubench.mm | 144 +++++++++++++++++++++++++++++++
+ 2 files changed, 146 insertions(+)
+
+diff --git a/tools/nm-gpubench/README.md b/tools/nm-gpubench/README.md
+index b19b366..d2483c1 100644
+--- a/tools/nm-gpubench/README.md
++++ b/tools/nm-gpubench/README.md
+@@ -12,6 +12,7 @@ ARCH=arm64 tools/nm-gpubench/build.sh       # plain arm64
+ tools/nm-gpubench/out/nm-gpubench [--iters N] [--warmup N] [--only a,b] [--json out.json] [--mip-frames N]
+ tools/nm-gpubench/out/nm-gpubench --only mipcheck --mip-frames 300 --warmup 10   # mipmapped texture check + sampling frames (default gate only)
+ NM_GPU_TIMESTAMPS=1 tools/nm-gpubench/out/nm-gpubench --json nm.json   # NativeMetal real GPU timestamps
++NM_GPU_TIMESTAMPS=1 tools/nm-gpubench/out/nm-gpubench --only scanoutubwc --iters 60 --json scanout.json
+ ```
+ 
+ Defaults: `--iters 60`, `--warmup 5`. Run it where the process can open a Metal device: inside some sandboxes `MTLCreateSystemDefaultDevice` returns nil. Exit status: 0 all checks pass, 1 a check failed or errored, 2 usage error, 3 no Metal device.
+@@ -27,6 +28,7 @@ Defaults: `--iters 60`, `--warmup 5`. Run it where the process can open a Metal
+ | `optc_boundary_sentinel` | no | 61×57 linear BGRA8 target in a buffer with padded rows (≥40 B per row), 256 B (aligned) before and 256 B after, all filled with canary bytes; a full pass, then scissored odd strips at the right and bottom edges, a 2×2 corner, a viewport touching the right and bottom edges, and an 11×11 blit into the bottom-right corner | canary bytes untouched (`corrupted/total`); image pixels against the CPU value, tolerance 2 |
+ | `optc_rt_sentinel` | no | same layout; clear-only pass, full blend, framebuffer-fetch passes, and opaque writes to the top row and the last column | same |
+ | `mipcheck` | with `--mip-frames N` | Private 256×256 RGBA8 texture with its 9 levels; one command buffer fills every level by a blit from a buffer, a second reads every level texel by texel through a compute shader (`texture.read(coord, level)`); with `--mip-frames N`, N timed frames of one 1024×1024 BGRA8 pass whose full-screen triangle samples all 9 levels (trilinear, level chosen by the x position) | every texel of every level against the value written (exact; a texel the read never wrote counts as wrong); wrong texels per level, and the status and error of both command buffers. The timed frames are valid only with the default (`NM_A840_UBWC_MIP` unset or 0): with the gate open the upload fails and the frames sample a texture that was never filled |
++| `scanoutubwc` | yes | 3392×2400 BGRA8 (the built-in panel); one Clear+Store pass of 4 full-screen fixed-function 50% blend draws per frame, timed into a Private target (compressed by the driver, UBWC) and into a linear buffer-backed shared target (WindowServer's screen-buffer layout), in the order linear, compressed, compressed, linear with `--iters`/2 each; stderr gets the median and p95 GPU ms of each, the ratio compressed/linear of the medians and `SCANOUT-UBWC worth=yes` when it is at most 0.5 (`worth=no` otherwise or without GPU timestamps); the timing table shows the compressed target, the JSON `correctness` has both | both images against the CPU value, tolerance 2, and against each other, exact |
+ | `fetch_blend_order` | no | 512×512 BGRA8; one pass, ONE draw of 256 large overlapping right triangles, programmable blend `out = fb·0.5 + c_tri·0.5` with a flat per-triangle colour | all pixels against the triangles applied in submission order, tolerance 2; 5 repetitions, worst one reported |
+ 
+ Notes on the references:
+diff --git a/tools/nm-gpubench/nm_gpubench.mm b/tools/nm-gpubench/nm_gpubench.mm
+index be3a7db..faa1fbe 100644
+--- a/tools/nm-gpubench/nm_gpubench.mm
++++ b/tools/nm-gpubench/nm_gpubench.mm
+@@ -1461,6 +1461,148 @@ struct MipCheck : Scenario {
+     }
+ };
+ 
++// ----------------------------------------------------------------------------
++// I. scanoutubwc
++// ----------------------------------------------------------------------------
++// Is a compressed (UBWC) screen buffer worth it? The same blended full-screen frame at the built-in panel's size
++// (3392x2400) is drawn into (a) a Private BGRA8 render target, which the driver compresses (UBWC), and (b) a linear
++// BGRA8 target backed by a shared buffer, the layout WindowServer's screen buffers have (plain rows, bytes per row
++// aligned to the device's linear texture alignment). One frame = one command buffer with one Clear+Store pass and
++// LAYERS full-screen fixed-function 50% blend draws. GPU time per frame from GPUStartTime / GPUEndTime. The targets
++// are timed in the order linear, compressed, compressed, linear (half the iterations each time) so a clock or
++// thermal drift falls on both. Prints the median (nearest-rank p50) and p95 GPU ms of each target, the ratio
++// compressed / linear of the medians, and the verdict "SCANOUT-UBWC worth=yes" when that ratio is at most 0.5
++// ("worth=no" otherwise, and when GPU timestamps are missing). Correctness: both images against the CPU value
++// (tolerance 2) and against each other (exact).
++
++struct ScanoutUbwc : Scenario {
++    static constexpr int W = 3392, H = 2400, LAYERS = 4;
++    id<MTLTexture> compressed, linear;
++    id<MTLBuffer> linBuf, readback;
++    size_t linBpr = 0;
++    MTLRenderPassDescriptor *rpCompressed, *rpLinear;
++    RGBA clear = {mid8(20), mid8(40), mid8(60), 1.f};
++    RGBA col[LAYERS] = {{mid8(200), mid8(30), mid8(90), 0.5f},
++                        {mid8(10), mid8(220), mid8(140), 0.5f},
++                        {mid8(128), mid8(64), mid8(250), 0.5f},
++                        {mid8(77), mid8(180), mid8(5), 0.5f}};
++
++    const char *name() const override { return "scanoutubwc"; }
++    const char *desc() const override {
++        return "3392x2400 BGRA8, one Clear+Store pass of 4 full-screen fixed-function 50% blend draws per frame, "
++               "timed into a Private (driver-compressed, UBWC) target and into a linear buffer-backed target "
++               "(WindowServer screen-buffer layout); median/p95 GPU ms each, ratio compressed/linear, "
++               "SCANOUT-UBWC worth=yes when the ratio is at most 0.5";
++    }
++    void setup(Ctx &c) override {
++        compressed = makeTexture(c, MTLPixelFormatBGRA8Unorm, W, H, MTLTextureUsageRenderTarget);
++        linBpr = alignUp((size_t)W * 4, linearAlignment(c));
++        linBuf = makeBuffer(c, linBpr * H);
++        linear = makeLinearTexture(linBuf, W, H, 0, linBpr);
++        readback = makeBuffer(c, (size_t)W * H * 4);
++        rpCompressed = colorPass(compressed, MTLLoadActionClear, MTLStoreActionStore, clear);
++        rpLinear = colorPass(linear, MTLLoadActionClear, MTLStoreActionStore, clear);
++    }
++    void encode(Ctx &c, id<MTLCommandBuffer> cb, MTLRenderPassDescriptor *rp) {
++        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
++        [e setRenderPipelineState:c.pBlend];
++        for (int k = 0; k < LAYERS; ++k) {
++            [e setFragmentBytes:&col[k] length:sizeof(RGBA) atIndex:0];
++            drawFullScreen(e);
++        }
++        [e endEncoding];
++    }
++    static std::string ms3(double v) {
++        if (!std::isfinite(v)) return "-";
++        char b[32];
++        snprintf(b, sizeof b, "%.3f", v);
++        return b;
++    }
++    static std::vector<double> gpuMs(const std::vector<Sample> &v) {
++        std::vector<double> g;
++        for (const Sample &s : v) g.push_back(s.gpuMs);
++        return g;
++    }
++    void run(Ctx &c, const Config &cfg, Result &r) override {
++        r.timed = true;
++        Config half = cfg;
++        half.iters = std::max(1, (cfg.iters + 1) / 2);
++        auto timeOn = [&](MTLRenderPassDescriptor *rp) {
++            return runTimed(c, half, [&](id<MTLCommandBuffer> cb) { encode(c, cb, rp); });
++        };
++        std::vector<Sample> lin = timeOn(rpLinear);
++        std::vector<Sample> cmpS = timeOn(rpCompressed);
++        std::vector<Sample> cmpS2 = timeOn(rpCompressed);
++        std::vector<Sample> lin2 = timeOn(rpLinear);
++        cmpS.insert(cmpS.end(), cmpS2.begin(), cmpS2.end());
++        lin.insert(lin.end(), lin2.begin(), lin2.end());
++        r.samples = cmpS;  // the timing table shows the compressed target; the linear one is in correctness
++
++        const Stats sc = computeStats(gpuMs(cmpS)), sl = computeStats(gpuMs(lin));
++        const double ratio = (sc.n && sl.n && sl.p50 > 0) ? sc.p50 / sl.p50 : NAN;
++        const bool worth = std::isfinite(ratio) && ratio <= 0.5;
++
++        // Correctness: both targets still hold the last frame.
++        int exp[4];
++        clearToBytes(clear, exp);
++        for (const RGBA &k : col) {
++            exp[0] = blendHalf(exp[0], k.r); exp[1] = blendHalf(exp[1], k.g); exp[2] = blendHalf(exp[2], k.b);
++        }
++        id<MTLCommandBuffer> cb = [c.q commandBuffer];
++        blitTextureToBuffer(cb, compressed, MTLOriginMake(0, 0, 0), MTLSizeMake(W, H, 1), readback, 0, (size_t)W * 4);
++        submitWait(cb, "scanoutubwc readback");
++        Cmp cmpC, cmpL;
++        long long differ = 0;
++        const uint8_t *pc = (const uint8_t *)readback.contents;
++        const uint8_t *pl = (const uint8_t *)linBuf.contents;
++        for (int y = 0; y < H; ++y) {
++            const uint8_t *rc = pc + (size_t)y * W * 4;
++            const uint8_t *rl = pl + (size_t)y * linBpr;
++            for (int x = 0; x < W; ++x) {
++                int gc[4], gl[4];
++                loadBGRA(rc + x * 4, gc);
++                loadBGRA(rl + x * 4, gl);
++                cmpC.add(gc, exp, 2);
++                cmpL.add(gl, exp, 2);
++                if (memcmp(rc + x * 4, rl + x * 4, 4) != 0) ++differ;
++            }
++        }
++        r.pass = cmpC.wrong == 0 && cmpL.wrong == 0 && differ == 0;
++
++        char line[256];
++        snprintf(line, sizeof line, "scanoutubwc compressed (Private, UBWC)  gpu_ms median %s p95 %s n=%zu",
++                 ms3(sc.p50).c_str(), ms3(sc.p95).c_str(), sc.n);
++        fprintf(stderr, "%s\n", line);
++        snprintf(line, sizeof line, "scanoutubwc linear (buffer, bpr %zu)    gpu_ms median %s p95 %s n=%zu", linBpr,
++                 ms3(sl.p50).c_str(), ms3(sl.p95).c_str(), sl.n);
++        fprintf(stderr, "%s\n", line);
++        snprintf(line, sizeof line, "scanoutubwc ratio compressed/linear (median) %s",
++                 std::isfinite(ratio) ? ms3(ratio).c_str() : "- (no GPU timestamps)");
++        fprintf(stderr, "%s\n", line);
++        fprintf(stderr, "SCANOUT-UBWC worth=%s\n", worth ? "yes" : "no");
++
++        JV linJ = JV::object();
++        linJ.set("gpu_ms", statsJson(sl));
++        JV linSamples = JV::array();
++        for (const Sample &s : lin) linSamples.push(JV::num(s.gpuMs));
++        linJ.set("samples_gpu_ms", linSamples).set("bytes_per_row", JV::integer((long long)linBpr));
++        r.correctness.set("width", JV::integer(W)).set("height", JV::integer(H)).set("layers", JV::integer(LAYERS))
++            .set("order", JV::str("linear, compressed, compressed, linear (iters/2 each)"))
++            .set("compressed_gpu_ms", statsJson(sc)).set("linear", linJ)
++            .set("ratio_compressed_over_linear", std::isfinite(ratio) ? JV::num(ratio) : JV::null())
++            .set("worth", JV::str(worth ? "yes" : "no"))
++            .set("checked_pixels", JV::integer((long long)W * H))
++            .set("wrong_pixels_compressed", JV::integer(cmpC.wrong)).set("wrong_pixels_linear", JV::integer(cmpL.wrong))
++            .set("pixels_differing_between_targets", JV::integer(differ)).set("tolerance", JV::integer(2))
++            .set("expected_rgba", JV::array().push(JV::integer(exp[0])).push(JV::integer(exp[1]))
++                                      .push(JV::integer(exp[2])).push(JV::integer(exp[3])));
++        r.verdict = std::string("SCANOUT-UBWC worth=") + (worth ? "yes" : "no") + ", ratio " +
++                    (std::isfinite(ratio) ? ms3(ratio) : std::string("-")) + ", wrong " +
++                    fmtCount(cmpC.wrong, (long long)W * H) + " / " + fmtCount(cmpL.wrong, (long long)W * H) +
++                    " px (compressed / linear), " + std::to_string(differ) + " px differ between targets";
++    }
++};
++
+ // ============================================================================
+ // Output
+ // ============================================================================
+@@ -1532,6 +1674,7 @@ void usage(FILE *f) {
+             "               the timings are valid only with the default (NM_A840_UBWC_MIP unset or 0)\n"
+             "scenarios: pass_fusion_plain_1k fetch_blend_heavy blur_chain_offscreen pass_fusion_matrix\n"
+             "           optc_boundary_sentinel optc_rt_sentinel fetch_blend_order mipcheck\n"
++            "           scanoutubwc\n"
+             "Human summary goes to stderr. Exit status: 0 all pass, 1 a check failed/errored, 2 usage, 3 no device.\n");
+ }
+ 
+@@ -1581,6 +1724,7 @@ int main(int argc, char **argv) {
+         all.emplace_back(new OptcSentinel(true));
+         all.emplace_back(new FetchBlendOrder);
+         all.emplace_back(new MipCheck);
++        all.emplace_back(new ScanoutUbwc);
+         for (const std::string &n : cfg.only) {
+             bool known = std::any_of(all.begin(), all.end(), [&](const auto &s) { return n == s->name(); });
+             if (!known) { fprintf(stderr, "unknown scenario %s\n", n.c_str()); usage(stderr); return 2; }
+-- 
+2.43.0
+

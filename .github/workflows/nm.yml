@@ -387,7 +387,8 @@ jobs:
             -framework CoreGraphics userland/nm-m5/nmm5.m -o "$out/nmm5" 2>&1 | tee "$out/nmm5-compile.txt"
           test -s "$out/nmm5"
           if xcrun clang++ -target "$TARGET" -isysroot "$SDK_PATH" -std=c++20 -fobjc-arc -O2 -Wall -Wextra -Werror \
-               -Wno-deprecated-declarations -framework Foundation -framework Metal nm/tools/nm-gpubench/nm_gpubench.mm \
+               -Wno-deprecated-declarations -framework Foundation -framework Metal -framework IOSurface \
+               nm/tools/nm-gpubench/nm_gpubench.mm \
                -o "$out/nmgb" > "$out/nmgb-compile.txt" 2>&1; then
             echo "nmgb built"
           else

@@ -1,0 +1,206 @@
+From 97a114e958bbac4e0ecd7fa2745d4c1e4e4e11eb Mon Sep 17 00:00:00 2001
+From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 10:28:54 +0200
+Subject: [PATCH 182/182] nm-gpubench: scanoutubwc subtracts an empty frame per
+ target before the ratios
+
+gpu_ms is the time from submission to completion, not true GPU time:
+it carries the fixed cost of every frame (submission, the pass's clear
+and store, completion), which pulls a ratio of two short frames towards
+1.
+
+Before the contents, each target (compressed, iosurface, buffer) now
+times an empty frame: the same Clear+Store pass with no draws, in the
+same order as the contents (compressed, iosurface, buffer, buffer,
+iosurface, compressed, --iters/2 each). Its median is printed, and it is
+subtracted from each content's median before the ratios
+compressed/iosurface and compressed/buffer and the provisional verdict.
+A difference of 0 or less gives no ratio.
+
+These numbers are labelled "submit to completion, minus empty frame" on
+stderr, in the verdict lines and in the JSON (ratio_basis, timing,
+empty_frame_gpu_ms and median_minus_empty_frame_ms per target, and the
+compare keys scanout_empty_frame_<target>_p50_ms and
+scanout_<content>_<blend>_{compressed,iosurface}_minus_empty_ms). The raw
+submit-to-completion medians are still printed and stored.
+--scanout-compare keeps its 5 % test on the raw compressed desktop
+medians and reports the plain run's ratio, which is now the one minus
+the empty frame.
+---
+ tools/nm-gpubench/README.md      |  2 +-
+ tools/nm-gpubench/nm_gpubench.mm | 73 ++++++++++++++++++++++++++------
+ 2 files changed, 61 insertions(+), 14 deletions(-)
+
+diff --git a/tools/nm-gpubench/README.md b/tools/nm-gpubench/README.md
+index cb029e4..9d30389 100644
+--- a/tools/nm-gpubench/README.md
++++ b/tools/nm-gpubench/README.md
+@@ -30,7 +30,7 @@ Defaults: `--iters 60`, `--warmup 5`. Run it where the process can open a Metal
+ | `optc_boundary_sentinel` | no | 61×57 linear BGRA8 target in a buffer with padded rows (≥40 B per row), 256 B (aligned) before and 256 B after, all filled with canary bytes; a full pass, then scissored odd strips at the right and bottom edges, a 2×2 corner, a viewport touching the right and bottom edges, and an 11×11 blit into the bottom-right corner | canary bytes untouched (`corrupted/total`); image pixels against the CPU value, tolerance 2 |
+ | `optc_rt_sentinel` | no | same layout; clear-only pass, full blend, framebuffer-fetch passes, and opaque writes to the top row and the last column | same |
+ | `mipcheck` | with `--mip-frames N` | Private 256×256 RGBA8 texture with its 9 levels; one command buffer fills every level by a blit from a buffer, a second reads every level texel by texel through a compute shader (`texture.read(coord, level)`); with `--mip-frames N`, N timed frames of one 1024×1024 BGRA8 pass whose full-screen triangle samples all 9 levels (trilinear, level chosen by the x position) | every texel of every level against the value written (exact; a texel the read never wrote counts as wrong); wrong texels per level, and the status and error of both command buffers. The timed frames are valid only with the default (`NM_A840_UBWC_MIP` unset or 0): with the gate open the upload fails and the frames sample a texture that was never filled |
+-| `scanoutubwc` | yes | 3392×2400 BGRA8 (the built-in panel); one Clear+Store pass of 4 full-screen draws per frame. Contents generated in the shader from the pixel position: `flat` (one colour per layer, best case), `desktop` (about a third each of large flat panels, a smooth wallpaper gradient and 1-2 px text-like strokes), `noise` (a different value per pixel, worst case). Blending: fixed-function 50% (`ff`) and framebuffer fetch (`fetch`, `[[color(0)]]`, same picture). Targets: `compressed` (Private, UBWC by the driver), `iosurface` (linear IOSurface 'BGRA' as WindowServer allocates, `newTextureWithDescriptor:iosurface:plane:0`), `buffer` (linear, buffer-backed). Per content and blend the targets run compressed, iosurface, buffer, buffer, iosurface, compressed with `--iters`/2 each. stderr: median and p95 GPU ms per target, the pass path (tile memory or system memory, and UBWC passes, from the NativeMetal emitter counters when the plug-in exports them, else `path unknown`), ratios compressed/iosurface and compressed/buffer, and `SCANOUT-UBWC provisional worth=yes` when the desktop fixed-function ratio compressed/iosurface is at most 0.5 and the two targets took the same path. The timing table shows the compressed target, desktop content | flat: all targets against the CPU value, tolerance 2; desktop and noise: the three targets against each other, exact |
++| `scanoutubwc` | yes | 3392×2400 BGRA8 (the built-in panel); one Clear+Store pass of 4 full-screen draws per frame. Contents generated in the shader from the pixel position: `flat` (one colour per layer, best case), `desktop` (about a third each of large flat panels, a smooth wallpaper gradient and 1-2 px text-like strokes), `noise` (a different value per pixel, worst case). Blending: fixed-function 50% (`ff`) and framebuffer fetch (`fetch`, `[[color(0)]]`, same picture). Targets: `compressed` (Private, UBWC by the driver), `iosurface` (linear IOSurface 'BGRA' as WindowServer allocates, `newTextureWithDescriptor:iosurface:plane:0`), `buffer` (linear, buffer-backed). Per content and blend the targets run compressed, iosurface, buffer, buffer, iosurface, compressed with `--iters`/2 each. Before the contents, each target times an empty frame (the same pass, clear only, no draws); its median is subtracted from each content's median before the ratios, and these numbers are labelled "submit to completion, minus empty frame" (gpu_ms is submit to completion, not true GPU time). stderr: the empty frame per target, then per target the median minus the empty frame, the median and p95 submit to completion, the pass path (tile memory or system memory, and UBWC passes, from the NativeMetal emitter counters when the plug-in exports them, else `path unknown`), ratios compressed/iosurface and compressed/buffer (both minus the empty frame), and `SCANOUT-UBWC provisional worth=yes` when the desktop fixed-function ratio compressed/iosurface is at most 0.5 and the two targets took the same path. The timing table shows the compressed target, desktop content | flat: all targets against the CPU value, tolerance 2; desktop and noise: the three targets against each other, exact |
+ | `fetch_blend_order` | no | 512×512 BGRA8; one pass, ONE draw of 256 large overlapping right triangles, programmable blend `out = fb·0.5 + c_tri·0.5` with a flat per-triangle colour | all pixels against the triangles applied in submission order, tolerance 2; 5 repetitions, worst one reported |
+ 
+ `--scanout-compare PLAIN.json NOUBWC.json` prints `SCANOUT-UBWC not measured` when the compressed target's desktop time (fixed-function) changes by 5 % or less between the plain run and the `NATIVE_METAL_DISABLE_UBWC=1` run (then the plain run was not compressed), otherwise `SCANOUT-UBWC worth=yes|no` from the plain run's desktop ratio (at most 0.5 = yes).
+diff --git a/tools/nm-gpubench/nm_gpubench.mm b/tools/nm-gpubench/nm_gpubench.mm
+index b32ebcf..6be1f1a 100644
+--- a/tools/nm-gpubench/nm_gpubench.mm
++++ b/tools/nm-gpubench/nm_gpubench.mm
+@@ -1605,8 +1605,11 @@ struct ScanoutUbwc : Scenario {
+         return "3392x2400 BGRA8, one Clear+Store pass of 4 full-screen draws per frame; contents flat / desktop / "
+                "noise, fixed-function and framebuffer-fetch blending; timed into a Private (UBWC) target, a linear "
+                "IOSurface ('BGRA', WindowServer's screen-buffer kind) and a linear buffer-backed texture; pass path "
+-               "from the plug-in's emitter counters; SCANOUT-UBWC provisional worth from desktop, fixed-function, "
+-               "compressed/iosurface <= 0.5 (final verdict: --scanout-compare with a NATIVE_METAL_DISABLE_UBWC=1 run)";
++               "from the plug-in's emitter counters; an empty frame per target (the same pass, clear only, no "
++               "draws) is timed and subtracted from each content's median before the ratios (submit to completion, "
++               "minus empty frame; gpu_ms is not true GPU time); SCANOUT-UBWC provisional worth from desktop, "
++               "fixed-function, compressed/iosurface <= 0.5 (final verdict: --scanout-compare with a "
++               "NATIVE_METAL_DISABLE_UBWC=1 run)";
+     }
+     id<MTLRenderPipelineState> pipeline(Ctx &c, const char *fs, bool fixedBlend) {
+         MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+@@ -1678,6 +1681,11 @@ struct ScanoutUbwc : Scenario {
+         }
+         [e endEncoding];
+     }
++    // The empty frame: the same pass (Clear + Store into target t), no draws.
++    void encodeEmpty(id<MTLCommandBuffer> cb, int t) {
++        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp[t]];
++        [e endEncoding];
++    }
+     static std::string ms3(double v) {
+         if (!std::isfinite(v)) return "-";
+         char b[32];
+@@ -1729,6 +1737,25 @@ struct ScanoutUbwc : Scenario {
+             flatExp[0] = blendHalf(flatExp[0], k.r); flatExp[1] = blendHalf(flatExp[1], k.g);
+             flatExp[2] = blendHalf(flatExp[2], k.b);
+         }
++        // gpu_ms is submit to completion, not true GPU time: it carries the fixed cost of a frame (submission, the
++        // pass's clear and store, completion). Each target's empty frame (same pass, clear only, no draws) is timed
++        // first, in the same order as the contents, and its median is subtracted from each content's median before
++        // the ratios. Labelled "submit to completion, minus empty frame".
++        static constexpr const char *kNetLabel = "submit to completion, minus empty frame";
++        Stats emptySt[NT];
++        {
++            std::vector<Sample> es[NT];
++            const int order[2 * NT] = {0, 1, 2, 2, 1, 0};
++            for (int t : order) {
++                std::vector<Sample> part = runTimed(c, half, [&](id<MTLCommandBuffer> cb) { encodeEmpty(cb, t); });
++                es[t].insert(es[t].end(), part.begin(), part.end());
++            }
++            for (int t = 0; t < NT; ++t) {
++                emptySt[t] = computeStats(gpuMs(es[t]));
++                fprintf(stderr, "scanoutubwc empty frame    %-10s submit to completion median %s p95 %s n=%zu\n",
++                        kTarget[t], ms3(emptySt[t].p50).c_str(), ms3(emptySt[t].p95).c_str(), emptySt[t].n);
++            }
++        }
+         bool allOk = true;
+         double verdictRatio = NAN;
+         std::string verdictComparable = "unknown";
+@@ -1777,21 +1804,30 @@ struct ScanoutUbwc : Scenario {
+ 
+                 Stats st[NT];
+                 for (int t = 0; t < NT; ++t) st[t] = computeStats(gpuMs(s[t]));
++                // content median minus the target's empty-frame median; NaN when either is missing or the rest is <= 0
++                double net[NT];
++                for (int t = 0; t < NT; ++t) {
++                    const double d = st[t].p50 - emptySt[t].p50;
++                    net[t] = (st[t].n && emptySt[t].n && std::isfinite(d) && d > 0) ? d : NAN;
++                }
+                 auto ratio = [&](int t) {
+-                    return (st[0].n && st[t].n && st[t].p50 > 0) ? st[0].p50 / st[t].p50 : NAN;
++                    return (std::isfinite(net[0]) && std::isfinite(net[t])) ? net[0] / net[t] : NAN;
+                 };
+                 const double rIos = ratio(1), rBuf = ratio(2);
+                 const bool known = path[0] != "path unknown" && path[1] != "path unknown";
+                 const std::string comparable = !known ? "unknown" : (path[0] == path[1] ? "yes" : "no");
+                 const std::string tag = std::string(kContent[content]) + "/" + kBlend[blend];
+                 for (int t = 0; t < NT; ++t)
+-                    fprintf(stderr, "scanoutubwc %-14s %-10s gpu_ms median %s p95 %s n=%zu  %s%s\n", tag.c_str(),
+-                            kTarget[t], ms3(st[t].p50).c_str(), ms3(st[t].p95).c_str(), st[t].n, path[t].c_str(),
++                    fprintf(stderr,
++                            "scanoutubwc %-14s %-10s %s: median %s (submit to completion median %s p95 %s n=%zu, "
++                            "empty frame %s)  %s%s\n",
++                            tag.c_str(), kTarget[t], kNetLabel, ms3(net[t]).c_str(), ms3(st[t].p50).c_str(),
++                            ms3(st[t].p95).c_str(), st[t].n, ms3(emptySt[t].p50).c_str(), path[t].c_str(),
+                             ubwcPasses[t] < 0 ? ""
+                                               : (std::string(", ubwc passes ") + std::to_string(ubwcPasses[t])).c_str());
+-                fprintf(stderr, "scanoutubwc %-14s ratio compressed/iosurface %s, compressed/buffer %s, same path: %s"
+-                                "%s\n",
+-                        tag.c_str(), ms3(rIos).c_str(), ms3(rBuf).c_str(), comparable.c_str(),
++                fprintf(stderr, "scanoutubwc %-14s ratio (%s) compressed/iosurface %s, compressed/buffer %s, same "
++                                "path: %s%s\n",
++                        tag.c_str(), kNetLabel, ms3(rIos).c_str(), ms3(rBuf).c_str(), comparable.c_str(),
+                         comparable == "no" ? " (ratio does not count)" : "");
+                 if (content == 1 && blend == 0) { verdictRatio = rIos; verdictComparable = comparable; }
+ 
+@@ -1801,7 +1837,8 @@ struct ScanoutUbwc : Scenario {
+                     JV tj = JV::object();
+                     JV samples = JV::array();
+                     for (const Sample &x : s[t]) samples.push(JV::num(x.gpuMs));
+-                    tj.set("gpu_ms", statsJson(st[t])).set("path", JV::str(path[t]))
++                    tj.set("gpu_ms", statsJson(st[t])).set("empty_frame_gpu_ms", statsJson(emptySt[t]))
++                        .set("median_minus_empty_frame_ms", JV::num(net[t])).set("path", JV::str(path[t]))
+                         .set("ubwc_passes_in_probe", ubwcPasses[t] < 0 ? JV::null() : JV::integer(ubwcPasses[t]))
+                         .set("samples_gpu_ms", samples);
+                     if (t > 0)
+@@ -1810,13 +1847,15 @@ struct ScanoutUbwc : Scenario {
+                     if (content == 0) tj.set("flat_wrong_pixels", JV::integer(flatCmp[t].wrong));
+                     j.set(kTarget[t], tj);
+                 }
+-                j.set("ratio_compressed_over_iosurface", JV::num(rIos))
++                j.set("ratio_basis", JV::str(kNetLabel)).set("ratio_compressed_over_iosurface", JV::num(rIos))
+                     .set("ratio_compressed_over_buffer", JV::num(rBuf)).set("same_path", JV::str(comparable))
+                     .set("ok", JV::boolean(ok));
+                 combos.push(j);
+                 const std::string fk = std::string("scanout_") + kContent[content] + "_" + kBlend[blend] + "_";
+                 flatKeys.set(fk + "compressed_p50_ms", JV::num(st[0].p50))
+-                    .set(fk + "iosurface_p50_ms", JV::num(st[1].p50)).set(fk + "ratio", JV::num(rIos))
++                    .set(fk + "iosurface_p50_ms", JV::num(st[1].p50))
++                    .set(fk + "compressed_minus_empty_ms", JV::num(net[0]))
++                    .set(fk + "iosurface_minus_empty_ms", JV::num(net[1])).set(fk + "ratio", JV::num(rIos))
+                     .set(fk + "same_path", JV::str(comparable))
+                     .set(fk + "compressed_ubwc_passes", ubwcPasses[0] < 0 ? JV::null() : JV::integer(ubwcPasses[0]));
+                 if (content == 1) r.samples.insert(r.samples.end(), s[0].begin(), s[0].end());
+@@ -1824,10 +1863,14 @@ struct ScanoutUbwc : Scenario {
+         }
+         const bool worth = std::isfinite(verdictRatio) && verdictRatio <= 0.5 && verdictComparable != "no";
+         std::string line = std::string("SCANOUT-UBWC provisional worth=") + (worth ? "yes" : "no") + " ratio " +
+-                           ms3(verdictRatio) + " (desktop, fixed-function, compressed/iosurface; same path: " +
++                           ms3(verdictRatio) + " (" + kNetLabel +
++                           "; desktop, fixed-function, compressed/iosurface; same path: " +
+                            verdictComparable + "); confirm with --scanout-compare against a NATIVE_METAL_DISABLE_UBWC=1 run";
+         fprintf(stderr, "%s\n", line.c_str());
+         r.pass = allOk;
++        for (int t = 0; t < NT; ++t)
++            flatKeys.set(std::string("scanout_empty_frame_") + kTarget[t] + "_p50_ms", JV::num(emptySt[t].p50));
++        flatKeys.set("scanout_ratio_basis", JV::str(kNetLabel));
+         flatKeys.set("scanout_env_NATIVE_METAL_DISABLE_UBWC", envUbwc ? JV::str(envUbwc) : JV::null())
+             .set("scanout_provisional_worth", JV::str(worth ? "yes" : "no"));
+         r.correctness.set("width", JV::integer(W)).set("height", JV::integer(H)).set("layers", JV::integer(LAYERS))
+@@ -1837,6 +1880,9 @@ struct ScanoutUbwc : Scenario {
+             .set("order", JV::str("per content and blend: compressed, iosurface, buffer, buffer, iosurface, "
+                                   "compressed (iters/2 each)"))
+             .set("timing_table_shows", JV::str("compressed target, desktop content, both blends"))
++            .set("timing", JV::str("gpu_ms is submit to completion, not true GPU time; ratios use each content's "
++                                   "median minus the target's empty-frame median (submit to completion, minus "
++                                   "empty frame)"))
+             .set("compare", flatKeys).set("combinations", combos);
+         r.verdict = line + (allOk ? ", images agree" : ", IMAGE MISMATCH (see correctness.combinations)");
+     }
+@@ -1908,7 +1954,8 @@ int scanoutCompare(const char *plainPath, const char *noUbwcPath) {
+         printf("SCANOUT-UBWC not measured (plain run: the compressed and the IOSurface target took different paths)\n");
+         return 0;
+     }
+-    printf("SCANOUT-UBWC worth=%s ratio %.3f (plain run, desktop, fixed-function, compressed/iosurface; same path: %s)\n",
++    printf("SCANOUT-UBWC worth=%s ratio %.3f (plain run, submit to completion, minus empty frame; desktop, "
++           "fixed-function, compressed/iosurface; same path: %s)\n",
+            ratio <= 0.5 ? "yes" : "no", ratio, same.c_str());
+     return 0;
+ }
+-- 
+2.43.0
+
