@@ -1,6 +1,6 @@
-From f452c94d1b29548423a5c66cd9b0b5d68653747e Mon Sep 17 00:00:00 2001
+From 393b5c8813ad2031f94f629226c8e3c649e54644 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
-Date: Tue, 22 Dec 2026 10:15:50 +0200
+Date: Tue, 22 Dec 2026 10:17:31 +0200
 Subject: [PATCH 176/177] UBWC for textures with a mip chain is opt-in on the
  A840 (nm-ubwc-mip, default 0)
 
@@ -274,14 +274,14 @@ index faeb02f..e444404 100644
  // methods; our kernel's own selector, inbox/inst18wb/U8-SELECTOR.md). Default off until the tablet passes: on with the
  // boot word nm-displayhold=1 -> NATIVE_METAL_DISPLAYHOLD=1 at dylib load, or that env var for one process. Needs the
 diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
-index 565ad90..0ee7232 100644
+index 565ad90..e6c7e1d 100644
 --- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
 +++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
 @@ -3801,6 +3801,74 @@ static void test_sched_scheduled_present_defaults(id<MTLDevice>) {
             nmv2_sched_present_expected_for(chips[3]) ? 1 : 0, nmv2_sched_present_expected_for(chips[4]) ? 1 : 0);
  }
  
-+// Item 27 (NM_A840_UBWC_MIP opt-in): with the gate at its default (NM_A840_UBWC_MIP unset or 0, no nm-ubwc-mip=1), a
++// NM_A840_UBWC_MIP opt-in (nm-ubwc-mip): with the gate at its default (NM_A840_UBWC_MIP unset or 0, no nm-ubwc-mip=1), a
 +// Private mipmapped colour texture is created linear, on the device, in an automatic heap and in a placement heap: the
 +// copies into a mipmapped UBWC texture use a one-level layout the sampler does not read. 256x256, 9 levels, R8, RGBA8
 +// and RGB9E5. With the opt-in set the layouts are only printed (the A840 may then take UBWC 4.0).

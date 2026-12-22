@@ -1,4 +1,4 @@
-From 31347121e0243c841c78e4c19de3503a9d44dcee Mon Sep 17 00:00:00 2001
+From 3c4c83c5f9cb4e4e1c277dc531055f62eb8505e7 Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 10:12:45 +0200
 Subject: [PATCH 178/178] WindowServer: no GPU wait for frame-update

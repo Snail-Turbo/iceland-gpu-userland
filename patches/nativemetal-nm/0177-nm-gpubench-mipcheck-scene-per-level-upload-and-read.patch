@@ -1,4 +1,4 @@
-From 499023f3d7aa82efe48745e11dafb4ad95cfea76 Mon Sep 17 00:00:00 2001
+From c1657d3bea7b034b6333ab08748a4ac66056abde Mon Sep 17 00:00:00 2001
 From: mzakamin-hub <mzakamin-hub@users.noreply.github.com>
 Date: Tue, 22 Dec 2026 09:04:06 +0200
 Subject: [PATCH 177/177] nm-gpubench: mipcheck scene (per-level upload and
