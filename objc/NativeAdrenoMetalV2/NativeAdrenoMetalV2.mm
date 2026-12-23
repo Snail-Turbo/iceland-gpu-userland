@@ -34428,7 +34428,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 const uint64_t sz = _boundSizes[encSlot]
                     ? _boundSizes[encSlot]
                     : ((b->_length > off) ? (b->_length - off) : 0ULL);
-                if (sz > 134217728ULL) { // > 128 MiB: route to 64-bit GlobalAddr via VA table
+                if (sz > 268435452ULL) { // > 256 MiB - 4B (A7xx FMT6_16_UINT SSBO 27-bit elem limit): route to 64-bit GlobalAddr
                     largeBufMask |= (1u << slot);
                 }
             }
@@ -46488,7 +46488,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                 for (uint32_t k = 0; k < vr.input_count && vr.inputs != nullptr; ++k) {
                     if (!vr.inputs[k].sysval && vr.inputs[k].location == (uint32_t)a) {
                         const uint32_t cmask = vr.inputs[k].compmask & 0xFu;
-                        attrDstRegid = (vr.inputs[k].regid & 0xFFu) | (cmask << 8u);
+                        const uint32_t floatConv =
+                            (vr.inputs[k].interp_mode == NM_AIR_VS_INPUT_TYPE_FLOAT)
+                                ? NM_VTX_DST_REGID_FLOAT_CONVERT
+                                : 0u;
+                        attrDstRegid = (vr.inputs[k].regid & 0xFFu) | (cmask << 8u) | floatConv;
                         foundAttr = YES;
                         break;
                     }
@@ -47535,7 +47539,11 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                         const uint32_t rId = bvr.inputs[k].regid & 0xFFu;
                                         if (rId != 0xFCu) {
                                             const uint32_t cmask = bvr.inputs[k].compmask & 0xFu;
-                                            bReg = (uint16_t)(rId | (cmask << 8u));
+                                            const uint32_t floatConv =
+                                                (bvr.inputs[k].interp_mode == NM_AIR_VS_INPUT_TYPE_FLOAT)
+                                                    ? NM_VTX_DST_REGID_FLOAT_CONVERT
+                                                    : 0u;
+                                            bReg = (uint16_t)(rId | (cmask << 8u) | floatConv);
                                             binActiveAttrs += 1u;
                                         }
                                         break;

@@ -3899,6 +3899,8 @@ private:
                     av.ssa = raw;
                 }
                 b_.shader->num_inputs = std::max(b_.shader->num_inputs, loc + 1);
+                meta_.input_interp_by_slot[VERT_ATTRIB_GENERIC0 + loc] =
+                    fp ? NM_AIR_VS_INPUT_TYPE_FLOAT : NM_AIR_VS_INPUT_TYPE_INT;
                 if (!arg.arg_name.empty()) {
                     meta_.input_name_by_slot[VERT_ATTRIB_GENERIC0 + loc] = arg.arg_name;
                 }
@@ -5472,7 +5474,13 @@ private:
         if (ptr.kind == PtrKind::GlobalAddr) {
             nir_def *addr = effective_global_va(ptr);
             const uint32_t elem_bytes = std::max(1u, load_bs / 8u);
-            const enum gl_access_qualifier gacc = ptr.is_constant_space
+            const bool is_ro_direct_ga =
+                !ptr.is_promoted_tp_argbuf && ptr.metal_index < 31u &&
+                ((opts_.global_addr_buffer_mask & (1u << ptr.metal_index)) != 0u) &&
+                (!(ptr.access & NM_AIR_ACCESS_WRITE)) &&
+                (!module_has_device_writes_ ||
+                 ((cfg_ro_direct_dev_mask_ & (1u << ptr.metal_index)) != 0u));
+            const enum gl_access_qualifier gacc = (ptr.is_constant_space || is_ro_direct_ga)
                 ? static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)
                 : (!(ptr.access & NM_AIR_ACCESS_WRITE)
                        ? static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE)
