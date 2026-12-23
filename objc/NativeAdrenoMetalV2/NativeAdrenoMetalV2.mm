@@ -161,6 +161,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include "../../cpp/pm4-a740/include/pm4_a740/descriptors_a740.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/ubwc_a740.h"
 #include "../../cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h"
+#include "nm_surface_use_count.h"
 
 struct NMV2Lock {
     os_unfair_lock unfair;
@@ -3800,6 +3801,7 @@ struct NMV2CmdPhysAccess {
     BOOL isWrite;
     BOOL syncDirectWrite = NO;           // wait GPU fence + cache acquire before IPC return (capture)
     id gpuRotTex = nil;
+    IOSurfaceRef useSurface = nullptr;   // nm-usecount: the IOSurface a WindowServer read of this texture holds in use
 };
 
 @interface NMV2ShadowSyncEntry : NSObject {
@@ -11001,6 +11003,7 @@ static void nm_v2_register_spi_protocols(void);
     BOOL _isImmutableGpuRo; // #912 P0-1: inherited from immutable-RO parent buffer (blocks BOTH GPU & CPU writes)
     BOOL _aliasable;
     BOOL _iosurfaceUseCounted;
+    BOOL _iosurfaceMetalDrawable;  // nm-usecount: _iosurface is a CAMetalLayer drawable (read once, WindowServer only)
     BOOL _isBufferShadow;
     NSUInteger _bufShadowOrigBpr;
     NSUInteger _bufShadowLastRowBytes;
@@ -13014,6 +13017,8 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     BOOL _finished;
     BOOL _countedDeferredPresent;
     std::vector<uint32_t> _scheduledPresentTokens;
+    NmUcState _ucState;          // nm-usecount: open / raised / done (nm_surface_use_count.h)
+    std::vector<NmUcEntry> _ucEntries;  // nm-usecount: CFRetained IOSurfaces this buffer reads
     BOOL _hasGpuCommands;
     BOOL _hasDirectCaptureWrite;
     BOOL _hasExternalIosurfaceWrite;
@@ -13085,6 +13090,9 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
 - (void)_executeCommitOnSubmitQueue;
 - (void)_executeCommitOnSubmitQueueWithCoalesced:(NSArray<NMV2CommandBuffer *> *)coalescedFollowers;
 - (void)_runCommitTimeUboCopies;
+- (void)_ucRaise;                               // nm-usecount: raise the collected surfaces once
+- (void)_ucEnd:(NmUcEnd)how;                    // nm-usecount: every way out lowers once, releases always
+- (void)_ucCollectSurface:(IOSurfaceRef)surf;  // nm-usecount: the source of a CPU copy at the submission
 - (void)_completeWithWaitCode:(int32_t)wrc
                  fenceRetired:(BOOL)fenceRetired
                   deviceState:(NMV2DeviceState *)capturedState
@@ -13648,13 +13656,125 @@ static inline NMV2Texture *nm_v2_texture_gpu_rot_root(__unsafe_unretained NMV2Te
     return nil;
 }
 
+// nm-usecount (method of mccding/Snapdragon8Elite-Hackintosh 17ff3d2c2b, patch-surface-use-count.py, MIT; rules in
+// nm_surface_use_count.h): in WindowServer every IOSurface a command buffer reads (also the source of a copy the CPU
+// does at the submission) holds one use count from -commit / -commitAndWaitUntilSubmitted (or the submission) until the
+// buffer has finished, failed or gone away, and never longer than 40 ms. WindowServer decides by IOSurfaceIsInUse()
+// when a picture may be drawn into again; a CPU-painted window asks before it draws. WindowServer looks again at a
+// picture it skipped only when something on that display is updated, and the display waits 50 ms for the GPU, so the
+// hold ends after 40 ms at the latest (lowered_late). Metal windows are not held: a texture WindowServer makes of a
+// CAMetalLayer drawable (the surface name QuartzCore gives it, read once when the texture is made) gives no surface
+// (metal_skipped). Nobody else counts a drawable, and the app's next write to it is GPU work that the one GPU ring runs
+// after our read anyway; a hold could only make WindowServer skip the drawable, and a late completion could then stop
+// a Metal window on a still screen until something else on that display is updated. This relies on the one GPU ring
+// in submission order; with a second ring or preemption it must be looked at again. Surfaces made with
+// kIOSurfaceProhibitUseCount are never touched (prohibited). Built in (1); off: boot word nm-usecount=0 or
+// NATIVE_METAL_DISABLE_USECOUNT=1. Not in other processes. One line every 10 s in WindowServer:
+//   nmv2-usecount raised=<n> lowered=<n> held=<n> held_max=<n> sole_holder=<n> lowered_late=<n> seed_changed=<n>
+//                 lowered_error=<n> lowered_unretired=<n> lowered_dropped=<n> released_unraised=<n> prohibited=<n>
+//                 metal_skipped=<n> underflow=<n>
+// sole_holder counts lowered surfaces that others had in use before our raise and nobody had in use after our lower.
+// It speaks only for CPU-painted windows, and only as the difference between two phases (with and without a window
+// that repaints): a picture WindowServer reads in every frame and nobody else counts adds to it in every phase, so read
+// alone it proves nothing. seed_changed is no evidence either way (an app that asks does not lock while we hold, and
+// the seed also moves on a write lock taken without drawing). metal_skipped counts texture reads of CAMetalLayer
+// drawables that were not held. underflow must stay 0.
+static bool nm_v2_usecount_on(void) {
+    static const bool on = nm_v2_is_window_server_proc() && []() {
+        const char *e = getenv("NATIVE_METAL_DISABLE_USECOUNT");
+        if (e && e[0] == '1') return false;
+        return !nm_v2_bootarg_set("nm-usecount=0");
+    }();
+    return on;
+}
+static os_unfair_lock gNmUcLock = OS_UNFAIR_LOCK_INIT;
+static NmUcBalance gNmUcBal;                         // guarded by gNmUcLock
+static std::atomic<uint64_t> gNmUcLogLastNs{0};
+static void nm_v2_uc_log_maybe(uint64_t nowNs) {
+    uint64_t last = gNmUcLogLastNs.load(std::memory_order_relaxed);
+    if (!nm_uc_log_due(last, nowNs)) return;
+    if (!gNmUcLogLastNs.compare_exchange_strong(last, nowNs, std::memory_order_relaxed)) return;
+    os_unfair_lock_lock(&gNmUcLock);
+    const NmUcBalance b = gNmUcBal;
+    os_unfair_lock_unlock(&gNmUcLock);
+    os_log(nm_v2_os_log(),
+           "nmv2-usecount raised=%llu lowered=%llu held=%llu held_max=%llu sole_holder=%llu lowered_late=%llu "
+           "seed_changed=%llu lowered_error=%llu lowered_unretired=%llu lowered_dropped=%llu released_unraised=%llu "
+           "prohibited=%llu metal_skipped=%llu underflow=%llu",
+           (unsigned long long)b.raised, (unsigned long long)b.lowered, (unsigned long long)b.held,
+           (unsigned long long)b.held_max, (unsigned long long)b.sole_holder, (unsigned long long)b.lowered_late,
+           (unsigned long long)b.seed_changed, (unsigned long long)b.lowered_error,
+           (unsigned long long)b.lowered_unretired, (unsigned long long)b.lowered_dropped,
+           (unsigned long long)b.released_unraised, (unsigned long long)b.prohibited,
+           (unsigned long long)b.metal_skipped, (unsigned long long)b.underflow);
+}
+// The IOSurface behind a texture (its view parents, or the buffer it aliases) to hold, or nullptr. A CAMetalLayer
+// drawable gives nullptr (counted as metal_skipped).
+static inline IOSurfaceRef nm_v2_texture_use_surface(NMV2Texture *tex) {
+    for (int depth = 0; tex && depth < 8; ++depth) {
+        if (tex->_iosurface) {
+            IOSurfaceRef s =
+                (IOSurfaceRef)nm_uc_hold_surface(tex->_iosurface, tex->_iosurfaceMetalDrawable ? true : false);
+            if (!s) {
+                os_unfair_lock_lock(&gNmUcLock);
+                nm_uc_note_metal_skipped(&gNmUcBal, 1);
+                os_unfair_lock_unlock(&gNmUcLock);
+            }
+            return s;
+        }
+        if (tex->_parentBuffer && tex->_parentBuffer->_iosurface) return tex->_parentBuffer->_iosurface;
+        tex = tex->_parentTexture;
+    }
+    return nullptr;
+}
+// nm-usecount, read once when WindowServer makes a texture of an IOSurface: true when its name is the one QuartzCore
+// gives a CAMetalLayer drawable. No name, another name, or an error reading it: false, the surface is held as before.
+static bool nm_v2_uc_metal_drawable(IOSurfaceRef s) {
+    if (!s || !nm_v2_usecount_on()) return false;
+    CFTypeRef v = IOSurfaceCopyValue(s, kIOSurfaceName);
+    if (!v) return false;
+    bool drawable = false;
+    char name[sizeof(kNmUcMetalDrawableName) + 1];
+    if (CFGetTypeID(v) == CFStringGetTypeID() &&
+        CFStringGetCString((CFStringRef)v, name, (CFIndex)sizeof(name), kCFStringEncodingUTF8))
+        drawable = nm_uc_name_is_metal_drawable(name);
+    CFRelease(v);
+    return drawable;
+}
+// A surface made with kIOSurfaceProhibitUseCount: IOSurface.framework aborts the process on any use-count call for it
+// (IOSurfaceIsInUse included), so it is never collected. IOSurfaceGetProhibitUseCount is looked up at run time.
+static bool nm_v2_uc_prohibited(IOSurfaceRef s) {
+    typedef Boolean (*NmUcProhibitFn)(IOSurfaceRef);
+    static const NmUcProhibitFn fn = (NmUcProhibitFn)dlsym(RTLD_DEFAULT, "IOSurfaceGetProhibitUseCount");
+    return fn != nullptr && fn(s);
+}
+// Under the command buffer's lock: keep `s` once (CFRetained) while the buffer is open.
+static NmUcCollect nm_v2_uc_collect_locked(NmUcState st, std::vector<NmUcEntry> &v, IOSurfaceRef s) {
+    bool have = false;
+    for (const NmUcEntry &e : v) {
+        if (e.surface == (const void *)s) { have = true; break; }
+    }
+    const NmUcCollect c = nm_uc_collect_decide(st, have, !have && nm_uc_may_collect(st) && nm_v2_uc_prohibited(s));
+    if (c == NM_UC_COLLECT_ADD) {
+        CFRetain(s);
+        v.push_back(NmUcEntry{(const void *)s, 0u, false});
+    }
+    return c;
+}
+static void nm_v2_uc_note_prohibited(uint64_t n) {
+    if (n == 0) return;
+    os_unfair_lock_lock(&gNmUcLock);
+    nm_uc_note_prohibited(&gNmUcBal, n);
+    os_unfair_lock_unlock(&gNmUcLock);
+}
+
 static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess> &out,
                                                  __unsafe_unretained NMV2Texture *tex,
                                                  BOOL isWrite) {
     if (!tex) return;
     // Fast-exit for private owned/heap textures (90%+ of WindowServer texture binds):
     // no buffer shadow, no IOSurface/CPU physRange, no parent texture/buffer, no plane 1, no GPU rot.
-    if (__builtin_expect(!tex->_isBufferShadow && !tex->_iosurfaceShadowRoot &&
+    if (__builtin_expect(!tex->_isBufferShadow && !tex->_iosurfaceShadowRoot && !tex->_iosurface &&
                          tex->_physRange.byteExtent == 0ULL && !tex->_parentTexture &&
                          !tex->_parentBuffer && !tex->_plane1ShadowRoot &&
                          tex->_plane1Res.token_id == 0u && tex->_gpuRotMode == 0u, 1)) {
@@ -13671,10 +13791,14 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess> 
         }
     }
     const BOOL syncDirect = isWrite && nm_v2_is_ws_linear_iosurface_write(tex);
+    // nm-usecount: a WindowServer read of an IOSurface-backed texture holds the surface in use (plane 0 carries it)
+    IOSurfaceRef useSurf = (!isWrite && __builtin_expect(nm_v2_usecount_on(), 0)) ? nm_v2_texture_use_surface(tex)
+                                                                                  : nullptr;
     // Plane 0 (shadow OR direct)
     if (tex->_iosurfaceShadowRoot) {
         out.push_back(NMV2CmdPhysAccess{
             tex->_iosurfaceShadowRoot, tex->_iosurfaceShadowRoot->_physRange, NmV2ResourceInfo{}, isWrite});
+        out.back().useSurface = useSurf;
     } else {
         // v455: Propagate cached vmObjectId from IOSurfaceRoot onto tex->_physRange (or resolve once
         // when live NoCopy roots exist) so every CB lease copies a pre-resolved vmObjectId with zero
@@ -13704,6 +13828,7 @@ static inline void nm_v2_append_texture_accesses(std::vector<NMV2CmdPhysAccess> 
         NMV2PhysRange pr{};
         if (nm_v2_texture_effective_phys_range(tex, &pr)) {
             out.push_back(NMV2CmdPhysAccess{nil, pr, tex->_res, isWrite, syncDirect});
+            out.back().useSurface = useSurf;
         }
     }
     // Plane 1 (bi-planar YCbCr: shadow OR direct, #510 P2 #17)
@@ -17242,6 +17367,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
     pinTransferred = YES;
     view->_iosurface = _iosurface;
     if (view->_iosurface) CFRetain(view->_iosurface);
+    view->_iosurfaceMetalDrawable = _iosurfaceMetalDrawable;
     view->_iosurfacePlane = _iosurfacePlane;
     view->_rotation = _rotation;
     view->_gpuRotMode = _gpuRotMode;
@@ -25197,6 +25323,74 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
 }
 
 @implementation NMV2CommandBuffer
+// nm-usecount (nm_surface_use_count.h): raise the collected surfaces once, at -commit, -commitAndWaitUntilSubmitted or
+// the submission, whichever comes first. Under the buffer's lock, so the end (which takes the same lock) never overtakes
+// it. The raise starts the 40 ms hold limit.
+- (void)_ucRaise {
+    uint64_t n = 0;
+    NMV2_LOCK(self) {
+        // nothing collected: the buffer stays open (a later call, e.g. at the submission, raises what came since)
+        if (!_ucEntries.empty() && nm_uc_raise_step(&_ucState)) {
+            for (NmUcEntry &e : _ucEntries) {
+                IOSurfaceRef surf = (IOSurfaceRef)e.surface;
+                e.others_at_raise = IOSurfaceIsInUse(surf) ? true : false;   // before our count: sole_holder
+                IOSurfaceIncrementUseCount(surf);
+                e.seed_at_raise = IOSurfaceGetSeed(surf);
+            }
+            n = _ucEntries.size();
+        }
+    }
+    if (n == 0) return;
+    // Booked before the timer starts, so the timer's lower can never be booked first.
+    os_unfair_lock_lock(&gNmUcLock);
+    nm_uc_note_raise(&gNmUcBal, n);
+    os_unfair_lock_unlock(&gNmUcLock);
+    // The hold limit: after 40 ms the count goes back even if the GPU has not finished (lowered_late); a later end of
+    // this buffer then does nothing. The timer holds the buffer weakly, so a freed buffer (dealloc ended it) has none.
+    __weak NMV2CommandBuffer *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)kNmUseCountHoldLimitNs),
+                   dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        NMV2CommandBuffer *cb = weakSelf;
+        if (cb) [cb _ucEnd:NM_UC_END_LATE];
+    });
+    nm_v2_uc_log_maybe(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+}
+// nm-usecount: every way out (completion, failure, dealloc, the 40 ms hold limit) calls this; only the first call of a
+// raised buffer lowers, every call releases what is still held, and the buffer collects nothing afterwards.
+- (void)_ucEnd:(NmUcEnd)how {
+    std::vector<NmUcEntry> snap;
+    bool lower = false;
+    NMV2_LOCK(self) {
+        lower = nm_uc_end_step(&_ucState);
+        snap.swap(_ucEntries);
+    }
+    if (snap.empty()) return;
+    uint64_t changed = 0, sole = 0;
+    for (const NmUcEntry &e : snap) {
+        IOSurfaceRef surf = (IOSurfaceRef)e.surface;
+        if (lower) {
+            if (IOSurfaceGetSeed(surf) != e.seed_at_raise) changed++;
+            IOSurfaceDecrementUseCount(surf);
+            // others had it before our raise, nobody has it now: they let go while the GPU was still reading
+            if (e.others_at_raise && nm_uc_sole_holder(true, IOSurfaceIsInUse(surf) ? true : false)) sole++;
+        }
+        CFRelease(surf);
+    }
+    os_unfair_lock_lock(&gNmUcLock);
+    if (lower) nm_uc_note_lower(&gNmUcBal, snap.size(), changed, sole, how);
+    else nm_uc_note_release_unraised(&gNmUcBal, snap.size());
+    os_unfair_lock_unlock(&gNmUcLock);
+    nm_v2_uc_log_maybe(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+}
+// nm-usecount: a copy the CPU does at the submission records no access; its source surface is held like a GPU read.
+- (void)_ucCollectSurface:(IOSurfaceRef)surf {
+    if (!surf) return;
+    NmUcCollect c = NM_UC_COLLECT_CLOSED;
+    NMV2_LOCK(self) {
+        c = nm_v2_uc_collect_locked(_ucState, _ucEntries, surf);
+    }
+    if (c == NM_UC_COLLECT_PROHIBITED) nm_v2_uc_note_prohibited(1);
+}
 + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalCommandBuffer"; }
 - (id<MTLDevice>)device { return _device; }
 - (id<MTLCommandQueue>)commandQueue { return _queue; }
@@ -25770,12 +25964,29 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
     BOOL anyShadow = NO;
     BOOL anySyncDirect = NO;
     BOOL anyExtIosWrite = NO;
+    BOOL anyUseSurface = NO;
     for (const NMV2CmdPhysAccess &a : accesses) {
         if (a.shadowRoot != nil) anyShadow = YES;
         if (a.syncDirectWrite) anySyncDirect = YES;
         if (a.isWrite && (a.range.iosurfaceId != 0u || a.range.fallbackSurfPtr != 0ULL)) {
             anyExtIosWrite = YES;
         }
+        if (a.useSurface) anyUseSurface = YES;
+    }
+    if (__builtin_expect(anyUseSurface, 0)) {
+        // nm-usecount: collect each read surface once while the buffer is open (CFRetained until the end)
+        uint64_t prohibited = 0;
+        NMV2_LOCK(self) {
+            if (nm_uc_may_collect(_ucState)) {
+                for (const NMV2CmdPhysAccess &a : accesses) {
+                    if (a.useSurface &&
+                        nm_v2_uc_collect_locked(_ucState, _ucEntries, a.useSurface) == NM_UC_COLLECT_PROHIBITED) {
+                        prohibited++;
+                    }
+                }
+            }
+        }
+        nm_v2_uc_note_prohibited(prohibited);
     }
     if (__builtin_expect(anySyncDirect || anyExtIosWrite, 0)) {
         NMV2_LOCK(self) {
@@ -26812,6 +27023,11 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 (unsigned long long)_fenceValue,(nowSec-_gpuStartTime)*1000.0,
                 _diagDrawCount,_diagDispatchCount,(int)wrc);
     }
+    // nm-usecount: the GPU has finished with this buffer (or it failed): give the surfaces it read back, before the
+    // events, presents and completed handlers
+    if (__builtin_expect(nm_v2_usecount_on(), 0))
+        [self _ucEnd:(wrc == NM_V2_OK ? NM_UC_END_COMPLETED
+                                      : (fenceRetired ? NM_UC_END_ERROR : NM_UC_END_UNRETIRED))];
     if (fpNotifyComplete) {
         if (const NMV2FramePacingAPI *fpApi = nm_v2_fp_api()) {
             fpApi->cbCompleted(fpApi->svc, fpApi->selCompleted, (__bridge void *)self, fpGpuStart, fpGpuEnd);
@@ -27072,6 +27288,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
 }
 - (void)_executeCommitOnSubmitQueueWithCoalesced:(NSArray<NMV2CommandBuffer *> *)coalescedFollowers {
     NM_CPUPROF_SCOPE(kNmProfCommit);
+    if (__builtin_expect(nm_v2_usecount_on(), 0)) [self _ucRaise];   // nm-usecount: raised before the submission
     NSArray<NMV2PendingEventOp *> *waits = nil;
     NSArray<NMV2CmdSegment *> *segs = nil;
     NSArray<NMV2ShadowSyncEntry *> *tailExplicitShadowSyncs = nil;
@@ -28576,6 +28793,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
 }
 - (void)commit {
     [self _waitForActiveEncodersBeforeCommit];
+    // nm-usecount: raised at -commit, before WindowServer can go on and drop its own count
+    if (__builtin_expect(nm_v2_usecount_on(), 0)) [self _ucRaise];
     if (_queue) {
         static dispatch_once_t inlineCommitOnce;
         static BOOL inlineCommitEnabled = YES;
@@ -28731,6 +28950,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
 }
 - (BOOL)commitAndWaitUntilSubmitted {
     [self _waitForActiveEncodersBeforeCommit];
+    // nm-usecount: raised here as in -commit, before the async offload path returns ahead of the submission
+    if (__builtin_expect(nm_v2_usecount_on(), 0)) [self _ucRaise];
     static const BOOL sWsSyncCaw = []() -> BOOL {
         const char *e1 = getenv("NM_V2_WS_SYNC_CAW");
         const char *e2 = getenv("NM_V2_WS_INLINE_COMMIT");
@@ -30683,6 +30904,8 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     return enc;
 }
 - (void)dealloc {
+    // nm-usecount: never committed, or no completion ever came (thrown away, device lost): give back what is held
+    if (__builtin_expect(_ucState != NM_UC_DONE && !_ucEntries.empty(), 0)) [self _ucEnd:NM_UC_END_DROPPED];
     if (_committedShadowWriteRoots.count > 0 || _committedDirectWriteId != 0ULL) {
         NMV2DeviceState *st = nm_v2_state(_device);
         if (st) {
@@ -31925,6 +32148,8 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
         nm_v2_collect_cpu_blit_shadow_roots_one(s);
     NSMutableArray<NMV2IoSurfaceShadowRoot *> *writeShadows =
         nm_v2_collect_cpu_blit_shadow_roots_one(d);
+    // nm-usecount: the CPU reads the source at the submission; hold its surface like a GPU read
+    if (__builtin_expect(nm_v2_usecount_on(), 0)) [_cmdBuf _ucCollectSurface:nm_v2_texture_use_surface(s)];
     [_cmdBuf _appendDeferredCpuBlitToRootToken:nm_v2_texture_root_token(d)
                                    iosurfaceId:(d->_iosurface ? IOSurfaceGetID(d->_iosurface) : 0u)
                                   srcPhysRange:(hasSPr ? &sPr : nullptr)
@@ -33367,6 +33592,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         const BOOL hasDSubPr = nm_v2_buffer_sub_phys_range(d, (uint64_t)destinationOffset, totalDstSpan, &dSubPr);
         NSMutableArray<NMV2IoSurfaceShadowRoot *> *readShadows =
             nm_v2_collect_cpu_blit_shadow_roots_one(s);
+        // nm-usecount: the CPU reads the source at the submission; hold its surface like a GPU read
+        if (__builtin_expect(nm_v2_usecount_on(), 0)) [_cmdBuf _ucCollectSurface:nm_v2_texture_use_surface(s)];
         [_cmdBuf _appendDeferredCpuBlitToRootToken:nm_v2_buffer_root_token(d)
                                        iosurfaceId:(d->_iosurface ? IOSurfaceGetID(d->_iosurface) : 0u)
                                       srcPhysRange:(hasSPr ? &sPr : nullptr)
@@ -42625,6 +42852,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             tex->_hwSampleCount = 1u;
             CFRetain(iosurface);
             tex->_iosurface = iosurface;
+            tex->_iosurfaceMetalDrawable = nm_v2_uc_metal_drawable(iosurface) ? YES : NO;
             tex->_iosurfacePlane = plane;
             tex->_rotation = rawDescRot;
             tex->_bytesPerRow = wantUbwc4 ? (NSUInteger)ubwcScanoutLayout.pixel_pitch : bpr;
@@ -42745,6 +42973,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
                         tex->_hwSampleCount = 1u;
                         CFRetain(iosurface);
                         tex->_iosurface = iosurface;
+                        tex->_iosurfaceMetalDrawable = nm_v2_uc_metal_drawable(iosurface) ? YES : NO;
                         tex->_iosurfacePlane = plane;
                         tex->_rotation = rawDescRot;
                         tex->_bytesPerRow = (NSUInteger)logicalBpr;
@@ -42956,6 +43185,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     tex->_hwSampleCount = 1u;
     CFRetain(iosurface);
     tex->_iosurface = iosurface;
+    tex->_iosurfaceMetalDrawable = nm_v2_uc_metal_drawable(iosurface) ? YES : NO;
     tex->_iosurfacePlane = plane;
     tex->_rotation = rawDescRot;
     tex->_bytesPerRow = activeGpuBpr;
@@ -43096,6 +43326,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
             tex->_hwSampleCount = 1u;
             CFRetain(iosurface);
             tex->_iosurface = iosurface;
+            tex->_iosurfaceMetalDrawable = nm_v2_uc_metal_drawable(iosurface) ? YES : NO;
             tex->_iosurfacePlane = plane;
             tex->_bytesPerRow = bpr;
             tex->_bytesPerImage = (NSUInteger)sliceAccessible;
@@ -43142,6 +43373,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     tex->_hwSampleCount = 1u;
     CFRetain(iosurface);
     tex->_iosurface = iosurface;
+    tex->_iosurfaceMetalDrawable = nm_v2_uc_metal_drawable(iosurface) ? YES : NO;
     tex->_iosurfacePlane = plane;
     tex->_bytesPerRow = (NSUInteger)sr->_shadowBpr;
     tex->_bytesPerImage = (NSUInteger)sr->_shadowViewBytes;
