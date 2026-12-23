@@ -1,0 +1,138 @@
+From 1f3c28ac88b72065af052677e718fb2fa04f208e Mon Sep 17 00:00:00 2001
+From: li-yiyang <li-yiyang@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 15:45:15 +0800
+Subject: [PATCH] TB323FU: follow the active display refresh in the
+ WindowServer free-wakeup hook
+
+nextWakeupTime keeps the refresh period it was started with as the vsync
+fallback and takes the live period from CAWindowServerDisplay
+-minimumFrameTime, sampled every 250 ms (maximumRefreshRate is a stub on
+macOS 27 and returns FLT_MAX). A display timing switch among 60, 90, 120,
+144 and 164 Hz now paces at the active rate instead of the boot rate.
+---
+ .../NativeAdrenoMetalV2.mm                    | 73 +++++++++++++++++--
+ 1 file changed, 66 insertions(+), 7 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 6b54d45..ba1a431 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -9,6 +9,7 @@
+ #include <CommonCrypto/CommonDigest.h>
+ #include <IOKit/IOKitLib.h>
+ #include <mach/mach.h>
++#include <mach/mach_time.h>
+ #include <mach/mach_vm.h>
+ #include <mach/thread_policy.h>
+ #include <malloc/malloc.h>
+@@ -3687,11 +3688,13 @@ static void nm_v2_cpuprof_on_commit(void) {
+ //   ca-free-wakeup=1    wraps CAWindowServerDisplay -nextWakeupTime so CA wakes ~0.5 ms before the next refresh instead of at
+ //                       the hardware grid, and -beginExternalUpdate:usingSoftwareRenderer: to learn when the update began
+ // Env spellings for one process: NATIVE_METAL_CA_TRIPLE_BUFFER=1, NATIVE_METAL_CA_FREE_WAKEUP=1. Live A/B with no reboot, both
+-// words on: touch /tmp/nm_disable_triple_buf and /tmp/nm_disable_free_wakeup (read once a second). The refresh period is
+-// vsync=<Hz> from the boot line (default 120, our panel's rate); the upstream hw.opd2404_panel_hz sysctl (another device) is
+-// not used. QuartzCore's class and symbols are ABI-checked (type encoding, argument count) and the hook is skipped with one
+-// os_log line when they differ, so a different OS build keeps stock pacing. WindowServer only. Increments the F190 profiler's
+-// WindowServer frame counter while a profile is running.
++// words on: touch /tmp/nm_disable_triple_buf and /tmp/nm_disable_free_wakeup (read once a second). The refresh period follows
++// -[CAWindowServerDisplay minimumFrameTime] (sampled every 250 ms, so a display timing switch among 60/90/120/144/164 Hz paces
++// at the active rate); vsync=<Hz> from the boot line (default 120) is only the fallback when minimumFrameTime is absent.
++// maximumRefreshRate is a stub on macOS 27 (always FLT_MAX), so it is not used. The upstream hw.opd2404_panel_hz sysctl
++// (another device) is not used. QuartzCore's class and symbols are ABI-checked (type encoding, argument count) and the hook is
++// skipped with one os_log line when they differ, so a different OS build keeps stock pacing. WindowServer only. Increments the
++// F190 profiler's WindowServer frame counter while a profile is running.
+ // ============================================================================
+ static const char *nm_v2_bootarg_token(const char *args, const char *prefix) {
+     const size_t len = strlen(prefix);
+@@ -3715,6 +3718,55 @@ static std::atomic<bool> gNmCaTripleBufCur{false};
+ static std::atomic<bool> gNmCaFreeWakeupDisabled{false};
+ static std::atomic<uint64_t> gNmCaToggleLastCheckNs{0};
+ static std::atomic<bool> gNmCaWakeInstalled{false};
++static std::atomic<double> gNmCaRefreshSec{0.0};
++static std::atomic<uint64_t> gNmCaRefreshSampledNs{0};
++static uint64_t gNmCaLastFrameTicks{0};
++static bool gNmCaHasMinFrameTime{false};
++static SEL gNmCaMinFrameTimeSel{nullptr};
++static uint64_t nm_v2_ca_ticks_per_second(void) {
++    static std::atomic<uint64_t> cached{0};
++    uint64_t v = cached.load(std::memory_order_relaxed);
++    if (!v) {
++        mach_timebase_info_data_t base = {};
++        if (mach_timebase_info(&base) == KERN_SUCCESS && base.numer)
++            v = (uint64_t)((1e9 * (double)base.denom) / (double)base.numer);
++        if (v) cached.store(v, std::memory_order_relaxed);
++    }
++    return v;
++}
++static double nm_v2_ca_period_for_unit(uint64_t frame, double unit) {
++    if (!frame || !(unit > 0.0)) return 0.0;
++    const double hz = unit / (double)frame;
++    return (hz >= 30.0 && hz <= 240.0) ? ((double)frame / unit) : 0.0;
++}
++static double nm_v2_ca_refresh_of(uint64_t frame, double ticksPerSecond) {
++    double period = nm_v2_ca_period_for_unit(frame, ticksPerSecond);
++    if (period <= 0.0) period = nm_v2_ca_period_for_unit(frame, 1e9);
++    return period;
++}
++// Live refresh period for the display behind selfObj: -minimumFrameTime is in host ticks (the second candidate covers
++// nanoseconds), sampled every 250 ms, with the boot-line vsync=<Hz> period kept as the fallback.
++static double nm_v2_ca_live_refresh(id selfObj, uint64_t nowNs, double fallback) {
++    const uint64_t sampled = gNmCaRefreshSampledNs.load(std::memory_order_relaxed);
++    if (!sampled || nowNs < sampled || (nowNs - sampled) >= 250000000ULL) {
++        uint64_t prev = sampled;
++        if (gNmCaRefreshSampledNs.compare_exchange_strong(prev, nowNs, std::memory_order_relaxed) &&
++            gNmCaHasMinFrameTime && gNmCaMinFrameTimeSel) {
++            const uint64_t frame = reinterpret_cast<uint64_t (*)(id, SEL)>(objc_msgSend)(selfObj, gNmCaMinFrameTimeSel);
++            const double period = nm_v2_ca_refresh_of(frame, (double)nm_v2_ca_ticks_per_second());
++            if (period > 0.0) {
++                gNmCaRefreshSec.store(period, std::memory_order_relaxed);
++                if (frame != gNmCaLastFrameTicks) {
++                    gNmCaLastFrameTicks = frame;
++                    os_log(nm_v2_os_log(), "nmv2-ca-pacing free-wakeup frame %llu, refresh %.3f ms",
++                           (unsigned long long)frame, period * 1e3);
++                }
++            }
++        }
++    }
++    const double period = gNmCaRefreshSec.load(std::memory_order_relaxed);
++    return period > 0.0 ? period : fallback;
++}
+ static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs) {
+     uint64_t prev = gNmCaToggleLastCheckNs.load(std::memory_order_relaxed);
+     if (nowNs - prev < 1000000000ULL) return;
+@@ -3746,6 +3798,10 @@ static bool nm_v2_ca_install_free_wakeup_locked(unsigned hz) {
+         return true;
+     }
+     const double refresh = 1.0 / (double)hz;
++    static SEL minFrameTimeSel = sel_registerName("minimumFrameTime");
++    Method minFrameTime = display ? class_getInstanceMethod(display, minFrameTimeSel) : nullptr;
++    gNmCaHasMinFrameTime = minFrameTime && method_getTypeEncoding(minFrameTime)[0] == 'Q';
++    gNmCaMinFrameTimeSel = gNmCaHasMinFrameTime ? minFrameTimeSel : nullptr;
+     gNmCaFreeWakeupDisabled.store(access("/tmp/nm_disable_free_wakeup", F_OK) == 0, std::memory_order_relaxed);
+     static auto wakeGrid = reinterpret_cast<double (*)(id, SEL)>(method_getImplementation(wake));
+     static auto beginOriginal = reinterpret_cast<uint64_t (*)(id, SEL, void *, uint64_t)>(method_getImplementation(begin));
+@@ -3771,9 +3827,10 @@ static bool nm_v2_ca_install_free_wakeup_locked(unsigned hz) {
+         if (!gNmCaFreeWakeupDisabled.load(std::memory_order_relaxed) && grid > 0.0 && beganNs) {
+             const double now = (double)nowNs * 1e-9;
+             const double start = (double)beganNs * 1e-9;
++            const double period = nm_v2_ca_live_refresh(selfObj, nowNs, refresh);
+             if (now - start <= 1.0) {
+-                const double due = start + refresh - 0.0005;
+-                const double ahead = start + 1.25 * refresh + 0.001;
++                const double due = start + period - 0.0005;
++                const double ahead = start + 1.25 * period + 0.001;
+                 if (now < due) {
+                     if (due < grid) { ret = due; mode = 0; }
+                     else { ret = grid; mode = 1; }
+@@ -3809,6 +3866,8 @@ static bool nm_v2_ca_install_free_wakeup_locked(unsigned hz) {
+     }));
+     gNmCaWakeInstalled.store(true, std::memory_order_release);
+     os_log(nm_v2_os_log(), "nmv2-ca-pacing free-wakeup on (%.2f ms, hz=%u)", refresh * 1e3, hz);
++    os_log(nm_v2_os_log(), "nmv2-ca-pacing free-wakeup live-refresh %{public}s",
++           gNmCaHasMinFrameTime ? "on (minimumFrameTime)" : "off (vsync fallback)");
+     return true;
+ }
+ static bool nm_v2_ca_install_free_wakeup(unsigned hz) {
+-- 
+2.53.0
+
