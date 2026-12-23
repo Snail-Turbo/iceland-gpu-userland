@@ -11301,7 +11301,7 @@ fn batch_commit_impl(
                     || taken_plan.pass_count() as u64,
                     |p| p.telemetry.gmem_pass_count + p.telemetry.sysmem_pass_count,
                 );
-                let has_work = if prof_mode == 2u32 {
+                let has_work = if prof_mode == 2u32 || pre_pid_trig.is_some() || pre_global_trig {
                     total_rp >= 1
                 } else {
                     total_rp >= 2
