@@ -13411,9 +13411,20 @@ pub extern "C" fn nm_v2_wait_fence(
                 if poll_err {
                     g.sync_registry_generation();
                     d.retired_fence.store(0, Ordering::Release);
+                    // Cross-process GPU recovery guard (PR #97 d84ec6a): if the kernel already
+                    // retired this client's fence after another process triggered recovery and this
+                    // client is not poisoned, return OK instead of FAULT. Returning FAULT would
+                    // quarantine innocent WindowServer display ranges until restart.
+                    let client_poisoned = d
+                        .status_page_ptr
+                        .and_then(|p| XnuAdrenoBackend::<ActiveTransport>::peek_status_page_retired(p))
+                        .map(|(flags, _, _, _)| {
+                            (flags & backend_xnu_adreno::abi::status_page::FLAG_POISONED) != 0
+                        })
+                        .unwrap_or(true);
                     drop(g);
                     let _ = finish_unlocked_bo_frees(d, connect, selector, unlocked_frees);
-                    return NM_V2_ERR_FAULT;
+                    return if client_poisoned { NM_V2_ERR_FAULT } else { NM_V2_OK };
                 }
                 d.retired_fence.store(g.last_completed_fence, Ordering::Release);
                 g.telemetry.completed_count = g.telemetry.completed_count.saturating_add(1);
