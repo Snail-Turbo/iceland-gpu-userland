@@ -1,0 +1,290 @@
+From 97066c4c0dbdd64e54940ec5d1f5fe8ce584d9ed Mon Sep 17 00:00:00 2001
+From: li-yiyang <li-yiyang@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 13:44:54 +0800
+Subject: [PATCH] TB323FU: WindowServer frame-phase wall timing in the
+ nmv2-cpuprof dump
+
+Adds per-frame wall-time counters (begin/finish update, update gap, commitAndWaitUntilSubmitted, _commitBatchWithLiveSeeds, nm_v2_wait_fence calls, capture wait and nm_v2_query_vm_object_identity) to the existing WindowServer cpuprof trigger/dump (frame_unit=ca-update). Counters reset at the trigger and print as the WS_TIMING line; no behaviour change, armed only on the WindowServer main thread.
+---
+ .../NativeAdrenoMetalV2.mm                    | 146 ++++++++++++++++--
+ 1 file changed, 134 insertions(+), 12 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 3b84ae8..a63e198 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2624,6 +2624,68 @@ static inline BOOL nm_v2_is_window_server_proc(void) {
+     });
+     return sIsWs;
+ }
++
++// TB323FU attempt 120 diagnostic: wall-time phases of the WindowServer main thread.  Reset and dumped with the
++// existing nmv2-cpuprof trigger/dump files in WindowServer (frame_unit=ca-update); all fields are relaxed atomics so
++// non-main/other processes pay one branch only (armed is false outside the WindowServer main thread).
++struct NMV2WsTimingState {
++    std::atomic<uint64_t> commitNs{0}, commitCalls{0};
++    std::atomic<uint64_t> submitNs{0}, submitCalls{0}, submitMax{0};
++    std::atomic<uint64_t> waitNs{0}, waitCalls{0}, waitMax{0};
++    std::atomic<uint64_t> physNs{0}, physCalls{0}, physMax{0};
++    std::atomic<uint64_t> updNs{0}, updCalls{0}, updMax{0};
++    std::atomic<uint64_t> gapNs{0}, gapCalls{0}, gapMax{0};
++    std::atomic<uint64_t> finishNs{0}, finishCalls{0}, finishMax{0};
++    std::atomic<uint64_t> capNs{0}, capCalls{0};
++    std::atomic<uint64_t> newTexNs{0}, newTexCalls{0}, newTexMax{0};
++    std::atomic<uint64_t> rootNs{0}, rootCalls{0}, rootMax{0};
++    std::atomic<uint64_t> allocNs{0}, allocCalls{0}, allocMax{0};
++    std::atomic<uint64_t> lastFinishNs{0};
++    void reset() {
++        for (std::atomic<uint64_t> *a : {&commitNs, &commitCalls, &submitNs, &submitCalls, &submitMax,
++                                         &waitNs, &waitCalls, &waitMax, &physNs, &physCalls, &physMax,
++                                         &updNs, &updCalls, &updMax, &gapNs, &gapCalls, &gapMax,
++                                         &finishNs, &finishCalls, &finishMax, &capNs, &capCalls,
++                                         &newTexNs, &newTexCalls, &newTexMax, &rootNs, &rootCalls, &rootMax,
++                                         &allocNs, &allocCalls, &allocMax, &lastFinishNs})
++            a->store(0, std::memory_order_relaxed);
++    }
++};
++static NMV2WsTimingState gNmWsT;
++static inline void nm_ws_t_add(std::atomic<uint64_t> &total, std::atomic<uint64_t> &calls,
++                               std::atomic<uint64_t> *mx, uint64_t dt) {
++    total.fetch_add(dt, std::memory_order_relaxed);
++    calls.fetch_add(1u, std::memory_order_relaxed);
++    if (mx) {
++        uint64_t cur = mx->load(std::memory_order_relaxed);
++        while (dt > cur && !mx->compare_exchange_weak(cur, dt, std::memory_order_relaxed)) {
++        }
++    }
++}
++enum { NmWsTCommit = 0, NmWsTSubmit = 1, NmWsTWait = 2, NmWsTNewTex = 3, NmWsTRoot = 4, NmWsTAlloc = 5 };
++struct NmWsTScope {
++    int kind;
++    bool armed;
++    uint64_t t0;
++    explicit NmWsTScope(int k)
++        : kind(k), armed(nm_v2_is_window_server_proc() && pthread_main_np() != 0),
++          t0(armed ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0) {}
++    ~NmWsTScope() {
++        if (!armed) return;
++        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        const uint64_t dt = now > t0 ? (now - t0) : 0;
++        if (kind == NmWsTCommit) nm_ws_t_add(gNmWsT.commitNs, gNmWsT.commitCalls, nullptr, dt);
++        else if (kind == NmWsTSubmit) nm_ws_t_add(gNmWsT.submitNs, gNmWsT.submitCalls, &gNmWsT.submitMax, dt);
++        else if (kind == NmWsTWait) nm_ws_t_add(gNmWsT.waitNs, gNmWsT.waitCalls, &gNmWsT.waitMax, dt);
++        else if (kind == NmWsTNewTex) nm_ws_t_add(gNmWsT.newTexNs, gNmWsT.newTexCalls, &gNmWsT.newTexMax, dt);
++        else if (kind == NmWsTRoot) nm_ws_t_add(gNmWsT.rootNs, gNmWsT.rootCalls, &gNmWsT.rootMax, dt);
++        else if (kind == NmWsTAlloc) nm_ws_t_add(gNmWsT.allocNs, gNmWsT.allocCalls, &gNmWsT.allocMax, dt);
++    }
++};
++static inline int32_t nm_v2_wait_fence_prof(NmV2Device *dev, uint64_t fence_value, uint64_t timeout_ns) {
++    NmWsTScope s(NmWsTWait);
++    return nm_v2_wait_fence(dev, fence_value, timeout_ns);
++}
+ static inline uint64_t nm_v2_owned_pool_max_bytes(void) {
+     return 64ULL * 1024ULL * 1024ULL;
+ }
+@@ -2689,7 +2751,13 @@ static inline NMV2PhysRange nm_v2_make_phys_range(uint32_t iosurfaceId,
+     pr.relOffset = relOffset;
+     pr.byteExtent = byteExtent;
+     if (cpuBaseAddr != 0ULL && byteExtent > 0ULL) {
++        const bool trackPhys = nm_v2_is_window_server_proc() && pthread_main_np() != 0;
++        const uint64_t physT0 = trackPhys ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+         (void)nm_v2_query_vm_object_identity(cpuBaseAddr, byteExtent, &pr.vmObjectId, &pr.vmObjectOffset);
++        if (trackPhys) {
++            const uint64_t physT1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++            nm_ws_t_add(gNmWsT.physNs, gNmWsT.physCalls, &gNmWsT.physMax, physT1 > physT0 ? physT1 - physT0 : 0);
++        }
+     }
+     return pr;
+ }
+@@ -3463,6 +3531,7 @@ static void nm_v2_cpuprof_on_commit(void) {
+             gNmCpuProf.lastWaitKind.store(0, std::memory_order_relaxed);
+             gNmCpuProf.lastWaitDraws.store(0, std::memory_order_relaxed);
+             gNmCpuProf.lastWaitFlags.store(0, std::memory_order_relaxed);
++            gNmWsT.reset();
+             snprintf(gNmCpuProf.dir, sizeof(gNmCpuProf.dir), "%s", kDirs[d]);
+             gNmCpuProf.mainTidNp.store(nm_v2_cpuprof_tid(), std::memory_order_relaxed);
+             gNmCpuProf.startWallNs.store(clock_gettime_nsec_np(CLOCK_UPTIME_RAW), std::memory_order_relaxed);
+@@ -3529,6 +3598,38 @@ static void nm_v2_cpuprof_on_commit(void) {
+                         dli.dli_sname ? dli.dli_sname : "?", dli.dli_fname ? dli.dli_fname : "?");
+             }
+         }
++        fprintf(fp, "  WS_TIMING upd_us/f=%.1f(max %.1f) gap_us/f=%.1f(max %.1f) commit_us/f=%.1f "
++                    "submit_us/f=%.1f(max %.1f,calls %.1f) wait_us/f=%.1f(max %.1f,calls %.1f) "
++                    "cap_us/f=%.1f(calls %.1f) phys_us/f=%.1f(max %.1f,calls %.1f) finish_us/f=%.1f(max %.1f) "
++                    "newtex_us/f=%.1f(max %.1f,calls %.1f) root_us/f=%.1f(max %.1f,calls %.1f) "
++                    "alloc_us/f=%.1f(max %.1f,calls %.1f)\n",
++                (gNmWsT.updNs.load(std::memory_order_relaxed) / 1e3) / denom,
++                (gNmWsT.updMax.load(std::memory_order_relaxed) / 1e3),
++                (gNmWsT.gapNs.load(std::memory_order_relaxed) / 1e3) / denom,
++                (gNmWsT.gapMax.load(std::memory_order_relaxed) / 1e3),
++                (gNmWsT.commitNs.load(std::memory_order_relaxed) / 1e3) / denom,
++                (gNmWsT.submitNs.load(std::memory_order_relaxed) / 1e3) / denom,
++                (gNmWsT.submitMax.load(std::memory_order_relaxed) / 1e3),
++                gNmWsT.submitCalls.load(std::memory_order_relaxed) / denom,
++                (gNmWsT.waitNs.load(std::memory_order_relaxed) / 1e3) / denom,
++                (gNmWsT.waitMax.load(std::memory_order_relaxed) / 1e3),
++                gNmWsT.waitCalls.load(std::memory_order_relaxed) / denom,
++                (gNmWsT.capNs.load(std::memory_order_relaxed) / 1e3) / denom,
++                gNmWsT.capCalls.load(std::memory_order_relaxed) / denom,
++                (gNmWsT.physNs.load(std::memory_order_relaxed) / 1e3) / denom,
++                (gNmWsT.physMax.load(std::memory_order_relaxed) / 1e3),
++                gNmWsT.physCalls.load(std::memory_order_relaxed) / denom,
++                (gNmWsT.finishNs.load(std::memory_order_relaxed) / 1e3) / denom,
++                (gNmWsT.finishMax.load(std::memory_order_relaxed) / 1e3),
++                (gNmWsT.newTexNs.load(std::memory_order_relaxed) / 1e3) / denom,
++                (gNmWsT.newTexMax.load(std::memory_order_relaxed) / 1e3),
++                gNmWsT.newTexCalls.load(std::memory_order_relaxed) / denom,
++                (gNmWsT.rootNs.load(std::memory_order_relaxed) / 1e3) / denom,
++                (gNmWsT.rootMax.load(std::memory_order_relaxed) / 1e3),
++                gNmWsT.rootCalls.load(std::memory_order_relaxed) / denom,
++                (gNmWsT.allocNs.load(std::memory_order_relaxed) / 1e3) / denom,
++                (gNmWsT.allocMax.load(std::memory_order_relaxed) / 1e3),
++                gNmWsT.allocCalls.load(std::memory_order_relaxed) / denom);
+         fclose(fp);
+     }
+     unlink(trig);
+@@ -7005,6 +7106,7 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
+                                       wantGpuReadOnly:(BOOL)wantGpuReadOnly
+                                                 outRc:(int32_t *)outRc {
+     if (outRc) *outRc = NM_V2_OK;
++    NmWsTScope wsRootScope(NmWsTRoot);
+     if (!_dev || !iosurface || pageAlignedBase == 0ULL || totalPinBytes == 0ULL ||
+         totalPinBytes > UINT64_MAX - pageAlignedBase) {
+         if (outRc) *outRc = NM_V2_ERR_INVALID_ARG;
+@@ -7348,9 +7450,13 @@ nmv2_ios_root_unlocked:
+     // fence waits (`nm_v2_wait_fence`) can never invert lock ordering with `_releaseIoSurfaceRoot:`.
+     NmV2ResourceInfo rootInfo{};
+     uint32_t effGpuAccess = effWantRo ? 1u : 3u;
+-    int32_t rc = nm_v2_resource_alloc_ex(
+-        _dev, NM_RES_EXTERNAL_IOSURFACE, totalPinBytes, 4096, fmt, NM_LAYOUT_LINEAR,
+-        width, height, bpr, pageAlignedBase, effGpuAccess, &effGpuAccess, &rootInfo);
++    int32_t rc;
++    {
++        NmWsTScope wsAllocScope(NmWsTAlloc);
++        rc = nm_v2_resource_alloc_ex(
++            _dev, NM_RES_EXTERNAL_IOSURFACE, totalPinBytes, 4096, fmt, NM_LAYOUT_LINEAR,
++            width, height, bpr, pageAlignedBase, effGpuAccess, &effGpuAccess, &rootInfo);
++    }
+     if (rc != NM_V2_OK && rootInfo.token_id == 0 &&
+         (rc == NM_V2_ERR_BACKEND || rc == NM_V2_ERR_PLAN)) {
+         // Recover ONCE from hidden physical-page aliases (different VA/ID) or BO/IOVA/resident
+@@ -8652,6 +8758,7 @@ nmv2_ios_root_unlocked:
+ - (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
+                             outFence:(uint64_t *)outFence {
+     if (!_dev || !batch) return NM_V2_ERR_BACKEND;
++    NmWsTScope wsSubmitScope(NmWsTSubmit);
+     // iceland NMPERF (0042): the CPU time of a commit, from here to the return of the commit call (import seeds,
+     // the plan, the PM4 emit and the kernel submit; not the GPU's work), per process: commits, mean, longest, and
+     // how many took 2 ms or more and 8 ms or more. Logged with the nmv2-pass-emit cadence as
+@@ -22713,11 +22820,22 @@ static void nm_v2_ws_offload_install_locked(void) {
+     }));
+     method_setImplementation(finish, imp_implementationWithBlock(^BOOL(id selfObj, void *update, uint64_t flags,
+                                                                        uint64_t debugInfo) {
++        const uint64_t finNow = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        const uint64_t updStart = gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed);
++        if (finNow > updStart)
++            nm_ws_t_add(gNmWsT.updNs, gNmWsT.updCalls, &gNmWsT.updMax, finNow - updStart);
++        const uint64_t prevFin = gNmWsT.lastFinishNs.exchange(finNow, std::memory_order_relaxed);
++        if (prevFin && finNow > prevFin)
++            nm_ws_t_add(gNmWsT.gapNs, gNmWsT.gapCalls, &gNmWsT.gapMax, finNow - prevFin);
+         if (nm_v2_ws_offload_on()) nm_v2_ws_drain_pending_submits();
+         gNmWsInExternalUpdate.store(false, std::memory_order_release);
+         gNmWsUpdatesFinished.fetch_add(1u, std::memory_order_relaxed);
+-        nm_v2_wscap_log_maybe(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+-        return finishOriginal(selfObj, finishSel, update, flags, debugInfo);
++        nm_v2_wscap_log_maybe(finNow);
++        const uint64_t finT0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        const BOOL finRc = finishOriginal(selfObj, finishSel, update, flags, debugInfo);
++        const uint64_t finT1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        nm_ws_t_add(gNmWsT.finishNs, gNmWsT.finishCalls, &gNmWsT.finishMax, finT1 > finT0 ? finT1 - finT0 : 0);
++        return finRc;
+     }));
+     os_unfair_lock_unlock(&gNmCaBeginHookLock);
+     gNmWsFinishHooked.store(true, std::memory_order_release);
+@@ -24770,7 +24888,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+                     int32_t segWaitRc = NM_V2_OK;
+                     if (segFence != 0) {
+                         if (needSyncSegWait) {
+-                            segWaitRc = nm_v2_wait_fence(st->_dev, segFence, remainingWaitNs());
++                            segWaitRc = nm_v2_wait_fence_prof(st->_dev, segFence, remainingWaitNs());
+                             if (segWaitRc != NM_V2_OK) {
+                                 segRetired = NO;
+                                 allSubmittedFencesRetired = NO;
+@@ -24829,7 +24947,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+                             NMV2BackendBox *sigBox = st->_backendBox;
+                             dispatch_block_t sigBlock = ^{
+                                 NmV2Device *sigDev = sigBox ? sigBox->_dev : nullptr;
+-                                if (sigDev && nm_v2_wait_fence(sigDev, waitSegFence, nm_v2_fence_wait_timeout_ns()) == NM_V2_OK) {
++                                if (sigDev && nm_v2_wait_fence_prof(sigDev, waitSegFence, nm_v2_fence_wait_timeout_ns()) == NM_V2_OK) {
+                                     for (NMV2PendingEventOp *sig in asyncSigs) {
+                                         if (sig->_event) {
+                                             [sig->_event _signalFromGpuOrCpu:sig->_value];
+@@ -25078,7 +25196,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         if ((sSyncSubmit || sSlowSubmitMs > 0.0) &&
+             commitRc == NM_V2_OK && submittedFence != 0ULL) {
+             const double tWait0 = nm_v2_uptime_sec();
+-            const int32_t swrc = nm_v2_wait_fence(st->_dev, submittedFence, nm_v2_fence_wait_timeout_ns());
++            const int32_t swrc = nm_v2_wait_fence_prof(st->_dev, submittedFence, nm_v2_fence_wait_timeout_ns());
+             const double waitMs = (nm_v2_uptime_sec() - tWait0) * 1000.0;
+             if (sLogAllSubmits || (sSlowSubmitMs > 0.0 && waitMs >= sSlowSubmitMs)) {
+                 nm_v2_diag_logf("FENCE-DONE #%llu fence=%llu wrc=%d ms=%.2f draws=%u dispatches=%u segs=%lu rp=%ux%u(mrt=%u,lay=%u) cs=(%ux%u@%ux%u,pvt=%u,reg=%u)",
+@@ -25124,10 +25242,12 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         const uint64_t capFence = submittedFence ? submittedFence : lastAsyncSegFence;
+         if (capFence != 0ULL) {
+             const uint64_t capWaitT0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+-            const int32_t capWaitRc = nm_v2_wait_fence(st->_dev, capFence, nm_v2_fence_wait_timeout_ns());
++            const int32_t capWaitRc = nm_v2_wait_fence_prof(st->_dev, capFence, nm_v2_fence_wait_timeout_ns());
+             const uint64_t capWaitT1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+             if (capWaitRc != NM_V2_OK) gNmWsCapWaitFailed.fetch_add(1u, std::memory_order_relaxed);
+             const uint64_t capWaitNs = capWaitT1 - capWaitT0;
++            if (nm_v2_is_window_server_proc() && pthread_main_np() != 0)
++                nm_ws_t_add(gNmWsT.capNs, gNmWsT.capCalls, nullptr, capWaitNs);
+             uint64_t capMax = gNmWsCapWaitMaxNs.load(std::memory_order_relaxed);
+             while (capWaitNs > capMax &&
+                    !gNmWsCapWaitMaxNs.compare_exchange_weak(capMax, capWaitNs, std::memory_order_relaxed)) {
+@@ -25307,7 +25427,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         int32_t finalRc = commitRc;
+         BOOL allRetired = allSubmittedFencesRetired;
+         if (submittedFence != 0 && st && st->_dev) {
+-            const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());
++            const int32_t wrc = nm_v2_wait_fence_prof(st->_dev, submittedFence, remainingWaitNs());
+             const BOOL tailRetired = (wrc == NM_V2_OK);
+             allRetired = (allSubmittedFencesRetired && tailRetired);
+             finalRc = (wrc == NM_V2_ERR_TIMEOUT)
+@@ -25371,7 +25491,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     } else if (submittedFence != 0 && st && st->_dev) {
+         if (st->_completionQueue) {
+             [st _dispatchCompletion:^{
+-                const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());
++                const int32_t wrc = nm_v2_wait_fence_prof(st->_dev, submittedFence, remainingWaitNs());
+                 const BOOL tailRetired = (wrc == NM_V2_OK);
+                 const int32_t finalRc = (wrc == NM_V2_ERR_TIMEOUT)
+                     ? NM_V2_ERR_TIMEOUT
+@@ -25385,7 +25505,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+                           tailDirectLeaseId:tailDirectLeaseId];
+             }];
+         } else {
+-            const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());
++            const int32_t wrc = nm_v2_wait_fence_prof(st->_dev, submittedFence, remainingWaitNs());
+             const BOOL tailRetired = (wrc == NM_V2_OK);
+             const int32_t finalRc = (wrc == NM_V2_ERR_TIMEOUT)
+                 ? NM_V2_ERR_TIMEOUT
+@@ -25677,6 +25797,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     }
+ }
+ - (BOOL)commitAndWaitUntilSubmitted {
++    NmWsTScope wsCommitScope(NmWsTCommit);
+     if (__builtin_expect(nm_v2_commit_wait_on(), 0)) [self _t1WaitForOpenEncoders];
+     // nm-usecount: raised here as in -commit, also before the display-hold path below returns ahead of the submission
+     if (__builtin_expect(nm_v2_usecount_on(), 0)) [self _ucRaise];
+@@ -36458,6 +36579,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+ - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
+                                  iosurface:(IOSurfaceRef)iosurface
+                                      plane:(NSUInteger)plane {
++    NmWsTScope wsNewTexScope(NmWsTNewTex);
+     NMV2DeviceState *st = nm_v2_state(self);
+     if (!st || !st->_dev || !desc || !iosurface || desc.width == 0 || desc.height == 0) {
+         nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "invalid_args", desc, 0, 0);
+-- 
+2.53.0
+
