@@ -101,7 +101,7 @@ type ActiveTransport = backend_xnu_adreno::transport::iokit::IoKitAdrenoTranspor
 type ActiveTransport = backend_xnu_adreno::transport::MockXnuTransport;
 
 // Direct C ABI symbols provided by `libpm4_a740.a` and `libcompiler_shim.a` when linked into
-// `NativeAdrenoMetal.bundle` on macOS (`bl _nm_pm4_a740_emit_batch` — zero indirect PAC hazards).
+// `NMAdrenoMetal.bundle` on macOS (`bl _nm_pm4_a740_emit_batch` — zero indirect PAC hazards).
 #[allow(dead_code)]
 const NM_PM4_EMIT_FLAG_GMEM_IB2: u32 = 1 << 0;
 #[allow(dead_code)]

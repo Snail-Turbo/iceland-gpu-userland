@@ -708,14 +708,14 @@ static const char *nm_v2_air_cache_dir(void) {
             return;
         }
 
-        // _windowserver (uid 88) owns /private/var/tmp/NativeAdrenoMetal.cache (mounted read-only
-        // at /Library/GPUBundles/NativeAdrenoMetal.cache by XNU gpucache-system-shader-cache-view.patch).
+        // _windowserver (uid 88) owns /private/var/tmp/NMAdrenoMetal.cache (mounted read-only
+        // at /Library/GPUBundles/NMAdrenoMetal.cache by XNU gpucache-system-shader-cache-view.patch).
         // Publish WindowServer's compiled IR3 shaders into air-v3 so every sandboxed client
         // (WebKit.GPU, Safari, Finder, iconservicesagent) gets instant cross-process cache hits.
         const uid_t euid = geteuid();
         if ((euid == 88u || euid == 0u) &&
-            access("/private/var/tmp/NativeAdrenoMetal.cache", W_OK | X_OK) == 0) {
-            NSString *sysWrite = @"/private/var/tmp/NativeAdrenoMetal.cache/air-v3";
+            access("/private/var/tmp/NMAdrenoMetal.cache", W_OK | X_OK) == 0) {
+            NSString *sysWrite = @"/private/var/tmp/NMAdrenoMetal.cache/air-v3";
             BOOL isD = NO;
             BOOL okSys = NO;
             if ([fm fileExistsAtPath:sysWrite isDirectory:&isD]) {
@@ -792,12 +792,12 @@ static const char *nm_v2_air_cache_dir(void) {
     return sCacheEnabled ? sCacheDir : nullptr;
 }
 
-// Read-only kernel-mounted cross-process system AIR shader cache (/Library/GPUBundles/NativeAdrenoMetal.cache/air-v3
+// Read-only kernel-mounted cross-process system AIR shader cache (/Library/GPUBundles/NMAdrenoMetal.cache/air-v3
 // on macOS, or /var/mobile/Library/Caches/com.apple.backboardd/air-v3 on iOS/iPadOS 27).
 static const char *nm_v2_system_air_cache_dir(void) {
     static std::atomic<int> sState{0}; // 0=unchecked, 1=macOS path, 2=iOS backboardd path, -1=disabled
     const int cur = sState.load(std::memory_order_acquire);
-    if (cur == 1) return "/Library/GPUBundles/NativeAdrenoMetal.cache/air-v3";
+    if (cur == 1) return "/Library/GPUBundles/NMAdrenoMetal.cache/air-v3";
 #if !TARGET_OS_OSX
     if (cur == 2) return "/var/mobile/Library/Caches/com.apple.backboardd/air-v3";
 #endif
@@ -807,7 +807,7 @@ static const char *nm_v2_system_air_cache_dir(void) {
         sState.store(-1, std::memory_order_release);
         return nullptr;
     }
-    static constexpr const char *kSysCachePath = "/Library/GPUBundles/NativeAdrenoMetal.cache/air-v3";
+    static constexpr const char *kSysCachePath = "/Library/GPUBundles/NMAdrenoMetal.cache/air-v3";
     if (access(kSysCachePath, R_OK | X_OK) == 0) {
         sState.store(1, std::memory_order_release);
         return kSysCachePath;
@@ -1432,7 +1432,7 @@ static inline NSString *nm_v2_hex16(const uint8_t digest[16]) {
 }
 
 // Bounded (<= 64 KiB) lock-safe runtime diagnostic log (#354) persisted to
-// /private/var/tmp/NativeAdrenoMetal.cache/runtime-stderr.log (or NATIVE_METAL_DIAG_LOG).
+// /private/var/tmp/NMAdrenoMetal.cache/runtime-stderr.log (or NATIVE_METAL_DIAG_LOG).
 static void nm_v2_diag_logf(const char *fmt, ...) {
     static std::atomic<uint32_t> sBytesWritten{0};
     static std::atomic<bool> sFileDenied{false};
@@ -1465,7 +1465,7 @@ static void nm_v2_diag_logf(const char *fmt, ...) {
 
     const char *logPath = getenv("NATIVE_METAL_DIAG_LOG");
     if (!logPath || logPath[0] == '\0') {
-        // Never write /private/var/tmp/NativeAdrenoMetal.cache/runtime-stderr.log unconditionally:
+        // Never write /private/var/tmp/NMAdrenoMetal.cache/runtime-stderr.log unconditionally:
         // sandboxed processes (Safari, Siri AI, mediaanalysisd, WallpaperAerialsExtension, iconservicesagent)
         // trigger repeated file-write-data / file-write-mode sandbox violations on every log line.
         return;
@@ -1736,11 +1736,11 @@ static BOOL nm_check_publish_marker(void) {
     }
     NSString *exePath = [NSString stringWithUTF8String:info.dli_fname];
 #if TARGET_OS_OSX
-    // .../GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal
+    // .../GPUBundles/NMAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal
     NSString *bundleDir = [[[exePath stringByDeletingLastPathComponent]
         stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
 #else
-    // Flat iOS bundle: .../GPUBundles/NativeAdrenoMetal.bundle/NativeAdrenoMetal
+    // Flat iOS bundle: .../GPUBundles/NMAdrenoMetal.bundle/NativeAdrenoMetal
     NSString *bundleDir = [exePath stringByDeletingLastPathComponent];
 #endif
     NSString *gpuBundlesDir = [bundleDir stringByDeletingLastPathComponent];
@@ -13433,9 +13433,9 @@ static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained i
 
 // Principal discovery shell (`MetalPluginClassName` / `NSPrincipalClass` in Info.plist).
 #if TARGET_OS_OSX
-@interface NativeAdrenoMetalDevice : IOGPUMetalDevice
+@interface NMAdrenoMetalDevice : IOGPUMetalDevice
 #else
-@interface NativeAdrenoMetalDevice : _MTLDevice
+@interface NMAdrenoMetalDevice : _MTLDevice
 #endif
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
 @end
@@ -20126,7 +20126,7 @@ static MTLDataType nm_v2_unmap_air_fc_type(uint32_t airType) {
 }
 
 #if NM_V2_HAS_AIR_CACHE
-// Read-only pre-warmed seed cache shipped inside NativeAdrenoMetal.bundle/Contents/Resources/air-cache
+// Read-only pre-warmed seed cache shipped inside NMAdrenoMetal.bundle/Contents/Resources/air-cache
 // (or optional NATIVE_METAL_SEED_CACHE_DIR override). Never written to; serves cold-boot hits cleanly.
 static const char *nm_v2_bundle_air_seed_cache_dir(void) {
     static char sSeedDir[1024] = {0};
@@ -20165,7 +20165,7 @@ static const char *nm_v2_bundle_air_seed_cache_dir(void) {
     return sSeedEnabled ? sSeedDir : nullptr;
 }
 
-// Single-file read-only NMAIRPK1 seed pack shipped in NativeAdrenoMetal.bundle/Contents/Resources/air-cache.nmpack
+// Single-file read-only NMAIRPK1 seed pack shipped in NMAdrenoMetal.bundle/Contents/Resources/air-cache.nmpack
 // (or optional NATIVE_METAL_SEED_CACHE_PACK override). Shared read-only mmap across all sandboxed processes.
 static const char *nm_v2_bundle_air_seed_pack_path(BOOL *outAllowMmap) {
     static char sPackPath[1024] = {0};
@@ -48351,7 +48351,7 @@ static Class nm_v2_metal_device_class(void) {
     return deviceCls;
 }
 
-@implementation NativeAdrenoMetalDevice
+@implementation NMAdrenoMetalDevice
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
 #if TARGET_OS_OSX
@@ -48390,7 +48390,7 @@ static Class nm_v2_metal_device_class(void) {
     objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     nm_v2_fill_base_limits(deviceObj);
-    return (NativeAdrenoMetalDevice *)deviceObj;
+    return (NMAdrenoMetalDevice *)deviceObj;
 }
 @end
 
