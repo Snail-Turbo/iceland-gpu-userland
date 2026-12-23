@@ -4648,6 +4648,12 @@ static NmEmitStatus emit_sysmem_lrz_begin_for(IbWriter &writer, uint64_t lrz_scr
     if (lrz_scratch_va == 0ULL || (lrz_scratch_va & 0xFFFu) != 0ULL || lrz_scratch_bytes < 0x2000u) {
         return NM_EMIT_OK;
     }
+    // A740 LRZ metadata is not useful for sub-16x16 mip views and the hardware path can
+    // hang while clearing the fast-clear state for those tiny depth surfaces. Keep the
+    // ordinary depth path for these views instead of emitting LRZ_CLEAR/enable (PR #83).
+    if (rp.render_width < 16u || rp.render_height < 16u) {
+        return NM_EMIT_OK;
+    }
     if (!rp.has_depth_stencil || (rp.sample_count > 1u) || (rp.reserved > 1u)) {
         return NM_EMIT_OK;
     }

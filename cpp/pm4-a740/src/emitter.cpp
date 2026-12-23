@@ -4945,6 +4945,8 @@ static NmEmitStatus emit_command_batch_opts_for(const uint8_t *batch_bytes, size
                             !raster_order_feedback &&
                             (rp.sample_count <= 1u) &&
                             (rp.reserved <= 1u) &&
+                            rp.render_width >= 16u &&
+                            rp.render_height >= 16u &&
                             gmem_lrz_tile_ok &&
                             limits.lrz_tracker &&
                             limits.lrz_tracker->slot_bytes >= 0x2000u &&
