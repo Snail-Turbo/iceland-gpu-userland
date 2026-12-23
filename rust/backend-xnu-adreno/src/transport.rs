@@ -53,6 +53,16 @@ where
 /// `kIOReturnBadArgument`: what `IOUserClient::externalMethod` answers for a record of the wrong size.
 pub const K_IORETURN_BAD_ARGUMENT: i32 = 0xe000_02c2u32 as i32;
 
+/// True when a selector 1 `Query` answer uses only the direct-only A830 kext's flags
+/// (`NativeAdrenoParamsHostImport`, optionally `NativeAdrenoParamsGpuPrivate`). A full UniXNU
+/// tunnel kernel also answers selector 1, but always advertises tunnel-only flags (manifest,
+/// flex, seed, uncached-import probe and optionally owned coherence); those must stay on the
+/// tunnel channel, because `direct_translate_reply` drops them.
+pub fn direct_flags_are_direct_only(flags: u32) -> bool {
+    let direct = direct::kernel_params_flags::HOST_IMPORT | direct::kernel_params_flags::GPU_PRIVATE;
+    flags & !direct == 0
+}
+
 /// Checks a call against the direct kernel's selector table (`abi::direct`) before it is sent, and
 /// answers the way that kernel would: `UnsupportedMethod` when it has no such selector (17..=21, the
 /// handoff methods), `kIOReturnBadArgument` when a record's size differs (for instance the 3872-byte
@@ -208,6 +218,27 @@ fn channel_fallback_preserves_sandbox_selectors_and_forced_modes() {
         assert!(matches!(ChannelPolicy::Direct.select(rejected, tunnel),
             Err(XnuAdrenoError::UnsupportedMethod(method::QUERY))));
     }
+}
+
+#[test]
+fn full_tunnel_query_flags_stay_on_the_tunnel_channel() {
+    use crate::abi::{direct, params_flags};
+    let direct_only =
+        direct::kernel_params_flags::HOST_IMPORT | direct::kernel_params_flags::GPU_PRIVATE;
+    assert!(direct_flags_are_direct_only(direct::kernel_params_flags::HOST_IMPORT));
+    assert!(direct_flags_are_direct_only(direct_only));
+    // A full UniXNU Query reply always carries the manifest/flex/seed/uncached-probe bits.
+    let full = params_flags::HOST_IMPORT
+        | params_flags::SUBMIT_MANIFEST
+        | params_flags::SUBMIT_MANIFEST_SEED
+        | params_flags::SUBMIT_MANIFEST_FLEX
+        | params_flags::IMPORT_UNCACHED_PROBE;
+    assert!(!direct_flags_are_direct_only(full));
+    assert!(!direct_flags_are_direct_only(full | params_flags::OWNED_COHERENT));
+    assert_eq!(
+        direct::translate_params_flags(full | params_flags::OWNED_COHERENT),
+        params_flags::HOST_IMPORT
+    );
 }
 
 pub trait XnuAdrenoTransport: Send {
@@ -535,16 +566,40 @@ pub mod iokit {
             Self::open_with_policy(accelerator_service, ChannelPolicy::from_env())
         }
 
-        /// Direct `Query` on selector 1 with exact records: true when the kernel serves the direct
-        /// table at ABI version 2.
-        fn probe_direct(connect: IoConnect) -> Result<(), IoReturn> {
+        /// Direct `Query` on selector 1 with exact records; returns the raw flags the kernel answered.
+        fn probe_direct_query(connect: IoConnect) -> Result<u32, IoReturn> {
             let mut params = NativeAdrenoAbiParams::default();
-            match call_direct_raw(connect, method::QUERY, &[], crate::abi::as_bytes_mut(&mut params)) {
-                Ok(n) if n == size_of::<NativeAdrenoAbiParams>()
-                    && params.abi_version == NATIVE_ADRENO_ABI_VERSION => Ok(()),
-                Ok(_) => Err(-1),
-                Err(XnuAdrenoError::IoKitError { status, .. }) => Err(status),
-                Err(_) => Err(-1),
+            let mut out_len = size_of::<NativeAdrenoAbiParams>();
+            let kr: IoReturn = unsafe {
+                IOConnectCallStructMethod(
+                    connect,
+                    method::QUERY,
+                    core::ptr::null(),
+                    0,
+                    (&mut params as *mut NativeAdrenoAbiParams).cast::<u8>(),
+                    &mut out_len,
+                )
+            };
+            if kr != KERN_SUCCESS {
+                return Err(kr);
+            }
+            if out_len != size_of::<NativeAdrenoAbiParams>()
+                || params.abi_version != NATIVE_ADRENO_ABI_VERSION
+            {
+                return Err(-1);
+            }
+            Ok(params.flags)
+        }
+
+        /// Picks the direct table only for the direct-only A830 `Sm8750Gpu` kext. A full UniXNU
+        /// kernel also answers selector 1 `Query`, but with tunnel-only flags; returning an error
+        /// here makes `ChannelPolicy::Auto` probe the tunnel and keep the full ABI flags.
+        fn probe_direct(connect: IoConnect) -> Result<TransportChannel, IoReturn> {
+            let flags = Self::probe_direct_query(connect)?;
+            if direct_flags_are_direct_only(flags) {
+                Ok(TransportChannel::Direct)
+            } else {
+                Err(-2)
             }
         }
 
@@ -568,12 +623,29 @@ pub mod iokit {
                 return Err(XnuAdrenoError::IoKitError { method: 0, status: kr });
             }
 
-            let channel = policy.select(
-                || Self::probe_direct(connect)
-                    .map(|()| TransportChannel::Direct)
-                    .map_err(|status| XnuAdrenoError::IoKitError { method: method::QUERY, status }),
-                || Self::probe_tunnel(connect),
-            );
+            fn direct_error(status: IoReturn) -> XnuAdrenoError {
+                XnuAdrenoError::IoKitError {
+                    method: method::QUERY,
+                    status,
+                }
+            }
+            let channel = if policy == ChannelPolicy::Direct {
+                Self::probe_direct_query(connect)
+                    .map(|_| TransportChannel::Direct)
+                    .map_err(direct_error)
+            } else {
+                let selected = policy.select(
+                    || Self::probe_direct(connect).map_err(direct_error),
+                    || Self::probe_tunnel(connect),
+                );
+                if policy == ChannelPolicy::Auto && selected.is_err() {
+                    Self::probe_direct_query(connect)
+                        .map(|_| TransportChannel::Direct)
+                        .map_err(direct_error)
+                } else {
+                    selected
+                }
+            };
             match channel {
                 Ok(channel) => Ok(Self { connect, channel }),
                 Err(error) => {
