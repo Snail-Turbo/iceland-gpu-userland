@@ -69,6 +69,10 @@ jobs:
       MESA_BUILD_FIX: full-nir-darwin-v2
       TARGET: arm64e-apple-macos27.0
       RUST: 1.98.0
+      # Upstream UniXNU 6a8a363 (2026-12-23). The older pins/inputs.json unixnu d8210e script rewrote
+      # intra-function jump-table br through _nmb_pac_call_xN, clobbering live x16; 6a8a363 preserves
+      # jump tables, rewrites only verified tail-call br, and fails closed on unclassified sites.
+      UX_PAC_REWRITE_REF: 6a8a3639b16b2bae452034e3701b03d8d9a4b111
       # Mesa: compiler / ISA / util static libraries only; no Vulkan, no Gallium, no LLVM.
       MESA_OPTS: >-
         -Dbuildtype=release -Dgallium-drivers= -Dvulkan-drivers= -Dfreedreno-kmds= -Dplatforms= -Dglx=disabled
@@ -101,15 +105,16 @@ jobs:
           git init -q nm && git -C nm fetch -q --depth 1 "$NM_REPO" "refs/heads/$NM_SRC_REF" && git -C nm checkout -q FETCH_HEAD
           echo "NativeMetal source $(git -C nm rev-parse HEAD)"
           git -C nm log -1 --oneline
-          ux=$(python3 -c "import json;print(json.load(open('pins/inputs.json'))['unixnu']['commit'])")
-          git init -q ux && git -C ux fetch -q --depth 1 https://github.com/UniXNU/UniXNU "$ux" \
+          git init -q ux && git -C ux fetch -q --depth 1 https://github.com/UniXNU/UniXNU "$UX_PAC_REWRITE_REF" \
             && git -C ux checkout -q FETCH_HEAD -- scripts/rust-pac-rewrite.py
+          echo "PAC rewrite script from UniXNU $UX_PAC_REWRITE_REF"
           git init -q mesa && git -C mesa fetch -q --depth 1 "$MESA_URL" "$MESA_BASE" && git -C mesa checkout -q FETCH_HEAD
           [ "$(git -C mesa rev-parse HEAD)" = "$MESA_BASE" ]
           [ "$(git -C mesa rev-parse 'HEAD^{tree}')" = "$MESA_TREE" ] || { echo "::error::Mesa tree mismatch: $(git -C mesa rev-parse 'HEAD^{tree}')"; exit 1; }
-          # NativeMetal's pinned Mesa patches: 0003 promotes uniform load_global into the IR3 preamble;
-          # 0004 keeps full NIR built with -Dtools=freedreno and fixes Darwin CTR_EL0 SIGILL,
-          # open_memstream roundtrip, and the Mach-O LC_UUID disk-cache build-id assert.
+          # NativeMetal's pinned Mesa patches: 0002 keeps array-to-SSA across removed PHIs; 0003 promotes
+          # uniform load_global into the IR3 preamble; 0004 keeps full NIR built with -Dtools=freedreno and
+          # fixes Darwin CTR_EL0 SIGILL, open_memstream roundtrip and the Mach-O LC_UUID build-id assert;
+          # 0009 is the IR3 sparse spill next-use-distance patch.
           # shellcheck disable=SC2045
           for p in nm/patches/000*.patch; do
             echo "mesa: $p"
@@ -313,7 +318,8 @@ jobs:
             -framework IOKit -framework Foundation -lz objs/nmv2.o objs/pac.o $libs $(cat rust-native-libs.txt) \
             -o $bin
           python3 ux/scripts/rust-pac-rewrite.py $bin $out/link.map libnative_metal_v2_ffi.a | tee $out/pac-rewrite.txt
-          grep -q ', 0 x30 left' $out/pac-rewrite.txt || { echo "::error::PAC rewrite did not report 0 x30 left"; exit 1; }
+          grep -q '^PASS: Rust indirect branches routed through PAC trampolines:' $out/pac-rewrite.txt || { echo "::error::PAC rewrite did not report PASS"; exit 1; }
+          grep -q 'jump-table br preserved' $out/pac-rewrite.txt || { echo "::error::PAC rewrite did not audit jump tables"; exit 1; }
           xcrun lipo -archs $bin | tee $out/archs.txt; grep -qx 'arm64e' $out/archs.txt
           xcrun vtool -show-build $bin | tee $out/build-version.txt; grep -q 'minos 27.0' $out/build-version.txt
           xcrun otool -L $bin | tee $out/otool-L.txt
