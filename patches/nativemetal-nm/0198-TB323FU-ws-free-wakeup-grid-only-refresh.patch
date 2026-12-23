@@ -1,0 +1,53 @@
+From c7e76789ae829461a5f2f0f78edb31c9ba01f112 Mon Sep 17 00:00:00 2001
+From: li-yiyang <li-yiyang@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 17:06:08 +0800
+Subject: [PATCH] TB323FU: use wakeup grid refresh, ignore stagnant CA rate
+ getters
+
+---
+ .../NativeAdrenoMetalV2.mm                    | 22 ++++---------------
+ 1 file changed, 4 insertions(+), 18 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 1be8d65..8b8dee7 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3785,12 +3785,10 @@ static void nm_v2_ca_grid_observe(double grid, double nowSec, uint64_t nowNs) {
+         gNmCaGridWindowMax = delay;
+     }
+ }
+-static double nm_v2_ca_rate_period(float hz) {
+-    return (hz >= 30.0f && hz <= 240.0f) ? (1.0 / (double)hz) : 0.0;
+-}
+-// Live refresh period for the display behind selfObj. macOS 27's CAWindowServerDisplay exposes minimumFrameTime but
+-// returns 0 here (maximumRefreshRate is a FLT_MAX stub), so the minimumFrameTime / rate getters are probed and logged
+-// for other systems while the grid delay peak above is the working source. Boot-line vsync=<Hz> stays the final fallback.
++// Live refresh period for the display behind selfObj. On macOS 27.3 CAWindowServerDisplay's rate getters do not follow
++// the active timing (minimumFrameTime=0, idealRefreshRate=60.000 while the panel runs 164 Hz, minimumRefreshRate=0,
++// maximumRefreshRate=FLT_MAX), so they are probed and logged for other systems while the wakeup grid delay peak above
++// is the working source. Boot-line vsync=<Hz> stays the final fallback.
+ static double nm_v2_ca_live_refresh(id selfObj, uint64_t nowNs, double fallback, double grid, double nowSec) {
+     nm_v2_ca_grid_observe(grid, nowSec, nowNs);
+     const uint64_t sampled = gNmCaRefreshSampledNs.load(std::memory_order_relaxed);
+@@ -3813,18 +3811,6 @@ static double nm_v2_ca_live_refresh(id selfObj, uint64_t nowNs, double fallback,
+                 caPeriod = nm_v2_ca_refresh_of(frame, (double)nm_v2_ca_ticks_per_second());
+                 if (caPeriod > 0.0) caSource = 1;
+             }
+-            if (!(caPeriod > 0.0) && gNmCaIdealRateSel) {
+-                caPeriod = nm_v2_ca_rate_period(ideal);
+-                if (caPeriod > 0.0) caSource = 2;
+-            }
+-            if (!(caPeriod > 0.0) && gNmCaMinRateSel) {
+-                caPeriod = nm_v2_ca_rate_period(minRate);
+-                if (caPeriod > 0.0) caSource = 3;
+-            }
+-            if (!(caPeriod > 0.0) && gNmCaMaxRateSel) {
+-                caPeriod = nm_v2_ca_rate_period(maxRate);
+-                if (caPeriod > 0.0) caSource = 4;
+-            }
+             gNmCaCASec.store(caPeriod, std::memory_order_relaxed);
+             gNmCaCASource.store(caSource, std::memory_order_relaxed);
+             const uint32_t rateBits[3] = {nm_v2_ca_fbits(ideal), nm_v2_ca_fbits(minRate), nm_v2_ca_fbits(maxRate)};
+-- 
+2.53.0
+
