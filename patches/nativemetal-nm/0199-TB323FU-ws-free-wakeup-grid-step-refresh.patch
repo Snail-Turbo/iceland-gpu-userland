@@ -1,0 +1,152 @@
+From 2970c0ffddc2209e0edcf8016df2b412d9f47c8e Mon Sep 17 00:00:00 2001
+From: li-yiyang <li-yiyang@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 17:46:12 +0800
+Subject: [PATCH] TB323FU: measure live refresh from grid advance step
+
+nextWakeupTime's absolute grid advances by one display period, so track the smallest positive step in a window instead of only the grid-now delay peak, which stays phase-locked below the period. Log step and grid values.
+---
+ .../NativeAdrenoMetalV2.mm                    | 76 ++++++++++++++-----
+ 1 file changed, 56 insertions(+), 20 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 8b8dee7..68ef76a 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3721,6 +3721,7 @@ static std::atomic<bool> gNmCaWakeInstalled{false};
+ static std::atomic<double> gNmCaCASec{0.0};
+ static std::atomic<int> gNmCaCASource{0};
+ static std::atomic<double> gNmCaGridPublishedSec{0.0};
++static std::atomic<double> gNmCaGridStepPublishedSec{0.0};
+ static std::atomic<uint64_t> gNmCaRefreshSampledNs{0};
+ static uint64_t gNmCaLastRawFrame{~0ull};
+ static uint32_t gNmCaLastRawRateBits[3] = {0, 0, 0};
+@@ -3728,6 +3729,9 @@ static bool gNmCaDiagLogged{false};
+ static double gNmCaLastLoggedChosen{0.0};
+ static uint64_t gNmCaGridWindowStartNs{0};
+ static double gNmCaGridWindowMax{0.0};
++static uint64_t gNmCaGridStepWindowStartNs{0};
++static double gNmCaGridStepWindowMin{0.0};
++static double gNmCaGridLastSec{0.0};
+ static bool gNmCaHasMinFrameTime{false};
+ static bool gNmCaHasIdealRate{false};
+ static bool gNmCaHasMinRate{false};
+@@ -3743,7 +3747,8 @@ static const char *nm_v2_ca_source_name(int source) {
+     case 2: return "idealRefreshRate";
+     case 3: return "minimumRefreshRate";
+     case 4: return "maximumRefreshRate";
+-    case 5: return "nextWakeupGrid";
++    case 5: return "nextWakeupGridStep";
++    case 6: return "nextWakeupGridDelay";
+     default: return "vsync-fallback";
+     }
+ }
+@@ -3768,27 +3773,52 @@ static double nm_v2_ca_refresh_of(uint64_t frame, double ticksPerSecond) {
+     if (period <= 0.0) period = nm_v2_ca_period_for_unit(frame, 1e9);
+     return period;
+ }
+-// The original nextWakeupTime returns "last VBL + one frame" in CA time, so grid - now approaches the active refresh
+-// period from below. WindowServer asks it many times per frame; the maximum over a short window is the period within
+-// tens of microseconds (measured 8.330 ms at 120 Hz and 6.090 ms at 164 Hz). This needs no private rate getter.
++// The original nextWakeupTime returns "last VBL + one frame" in CA time. The absolute grid advances by exactly one
++// active refresh period whenever it changes, so the smallest positive grid advance over a window is the period
++// regardless of wake phase. grid - now is still tracked as a fallback because it approaches the period from below
++// when updates wake late (it can stay phase-locked below the period, e.g. 7.78 ms at 120 Hz). This needs no private
++// rate getter.
+ static void nm_v2_ca_grid_observe(double grid, double nowSec, uint64_t nowNs) {
+-    if (!(grid > 0.0) || !(nowSec > 0.0) || grid <= nowSec) return;
+-    const double delay = grid - nowSec;
+-    if (delay < 1.0 / 241.0 || delay > 1.0 / 25.0) return;
+-    const uint64_t start = gNmCaGridWindowStartNs;
+-    if (!start || nowNs < start || (nowNs - start) >= 150000000ULL) {
+-        if (gNmCaGridWindowMax > 0.0)
+-            gNmCaGridPublishedSec.store(gNmCaGridWindowMax, std::memory_order_relaxed);
+-        gNmCaGridWindowStartNs = nowNs;
+-        gNmCaGridWindowMax = delay;
+-    } else if (delay > gNmCaGridWindowMax) {
+-        gNmCaGridWindowMax = delay;
++    if (!(grid > 0.0) || !(nowSec > 0.0)) return;
++    if (grid > nowSec) {
++        const double delay = grid - nowSec;
++        if (delay >= 1.0 / 241.0 && delay <= 1.0 / 25.0) {
++            const uint64_t start = gNmCaGridWindowStartNs;
++            if (!start || nowNs < start || (nowNs - start) >= 150000000ULL) {
++                if (gNmCaGridWindowMax > 0.0)
++                    gNmCaGridPublishedSec.store(gNmCaGridWindowMax, std::memory_order_relaxed);
++                gNmCaGridWindowStartNs = nowNs;
++                gNmCaGridWindowMax = delay;
++            } else if (delay > gNmCaGridWindowMax) {
++                gNmCaGridWindowMax = delay;
++            }
++        }
++    }
++    if (!(gNmCaGridLastSec > 0.0)) {
++        gNmCaGridLastSec = grid;
++        return;
++    }
++    if (grid <= gNmCaGridLastSec) {
++        if (grid < gNmCaGridLastSec - 0.001) gNmCaGridLastSec = grid;
++        return;
++    }
++    const double step = grid - gNmCaGridLastSec;
++    gNmCaGridLastSec = grid;
++    if (step < 1.0 / 241.0 || step > 1.0 / 25.0) return;
++    const uint64_t start = gNmCaGridStepWindowStartNs;
++    if (!start || nowNs < start || (nowNs - start) >= 500000000ULL) {
++        if (gNmCaGridStepWindowMin > 0.0)
++            gNmCaGridStepPublishedSec.store(gNmCaGridStepWindowMin, std::memory_order_relaxed);
++        gNmCaGridStepWindowStartNs = nowNs;
++        gNmCaGridStepWindowMin = step;
++    } else if (!(gNmCaGridStepWindowMin > 0.0) || step < gNmCaGridStepWindowMin) {
++        gNmCaGridStepWindowMin = step;
+     }
+ }
+ // Live refresh period for the display behind selfObj. On macOS 27.3 CAWindowServerDisplay's rate getters do not follow
+ // the active timing (minimumFrameTime=0, idealRefreshRate=60.000 while the panel runs 164 Hz, minimumRefreshRate=0,
+-// maximumRefreshRate=FLT_MAX), so they are probed and logged for other systems while the wakeup grid delay peak above
+-// is the working source. Boot-line vsync=<Hz> stays the final fallback.
++// maximumRefreshRate=FLT_MAX), so they are probed and logged for other systems while the wakeup grid step above is the
++// working source (grid delay peak, then boot-line vsync=<Hz>, stay as fallbacks).
+ static double nm_v2_ca_live_refresh(id selfObj, uint64_t nowNs, double fallback, double grid, double nowSec) {
+     nm_v2_ca_grid_observe(grid, nowSec, nowNs);
+     const uint64_t sampled = gNmCaRefreshSampledNs.load(std::memory_order_relaxed);
+@@ -3822,9 +3852,10 @@ static double nm_v2_ca_live_refresh(id selfObj, uint64_t nowNs, double fallback,
+                 gNmCaLastRawFrame = frame;
+                 memcpy(gNmCaLastRawRateBits, rateBits, sizeof rateBits);
+                 os_log(nm_v2_os_log(),
+-                       "nmv2-ca-pacing probe frame=%llu ideal=%.3f min=%.3f max=%.3f ca=%.3f ms (%{public}s) grid=%.3f ms",
++                       "nmv2-ca-pacing probe frame=%llu ideal=%.3f min=%.3f max=%.3f ca=%.3f ms (%{public}s) step=%.3f ms grid=%.3f ms",
+                        (unsigned long long)frame, (double)ideal, (double)minRate, (double)maxRate,
+                        caPeriod * 1e3, nm_v2_ca_source_name(caSource),
++                       gNmCaGridStepPublishedSec.load(std::memory_order_relaxed) * 1e3,
+                        gNmCaGridPublishedSec.load(std::memory_order_relaxed) * 1e3);
+             }
+         }
+@@ -3832,9 +3863,13 @@ static double nm_v2_ca_live_refresh(id selfObj, uint64_t nowNs, double fallback,
+     double period = gNmCaCASec.load(std::memory_order_relaxed);
+     int source = gNmCaCASource.load(std::memory_order_relaxed);
+     if (!(period > 0.0)) {
+-        period = gNmCaGridPublishedSec.load(std::memory_order_relaxed);
++        period = gNmCaGridStepPublishedSec.load(std::memory_order_relaxed);
+         source = period > 0.0 ? 5 : 0;
+     }
++    if (!(period > 0.0)) {
++        period = gNmCaGridPublishedSec.load(std::memory_order_relaxed);
++        source = period > 0.0 ? 6 : 0;
++    }
+     if (!(period > 0.0)) {
+         period = fallback;
+         source = 0;
+@@ -3844,8 +3879,9 @@ static double nm_v2_ca_live_refresh(id selfObj, uint64_t nowNs, double fallback,
+     if (gNmCaLastLoggedChosen <= 0.0 || diff > gNmCaLastLoggedChosen * 0.02) {
+         gNmCaLastLoggedChosen = period;
+         os_log(nm_v2_os_log(),
+-               "nmv2-ca-pacing refresh %.3f ms (%{public}s) grid=%.3f ms ca=%.3f ms",
++               "nmv2-ca-pacing refresh %.3f ms (%{public}s) step=%.3f ms grid=%.3f ms ca=%.3f ms",
+                period * 1e3, nm_v2_ca_source_name(source),
++               gNmCaGridStepPublishedSec.load(std::memory_order_relaxed) * 1e3,
+                gNmCaGridPublishedSec.load(std::memory_order_relaxed) * 1e3,
+                gNmCaCASec.load(std::memory_order_relaxed) * 1e3);
+     }
+-- 
+2.53.0
+
