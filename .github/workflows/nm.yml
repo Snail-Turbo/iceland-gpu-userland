@@ -65,6 +65,8 @@ jobs:
       MESA_URL: https://chromium.googlesource.com/external/gitlab.freedesktop.org/mesa/mesa
       MESA_BASE: 85fda3b36405bcaea8bffc64aa4f2651dc90770d
       MESA_TREE: b72ff1eb2138026ed6aba524770899faabf7d7c8
+      # Bump when the CI-only Mesa build adjustment changes (part of the Mesa cache key).
+      MESA_BUILD_FIX: full-nir-v1
       TARGET: arm64e-apple-macos27.0
       RUST: 1.98.0
       # Mesa: compiler / ISA / util static libraries only; no Vulkan, no Gallium, no LLVM.
@@ -105,6 +107,16 @@ jobs:
           git init -q mesa && git -C mesa fetch -q --depth 1 "$MESA_URL" "$MESA_BASE" && git -C mesa checkout -q FETCH_HEAD
           [ "$(git -C mesa rev-parse HEAD)" = "$MESA_BASE" ]
           [ "$(git -C mesa rev-parse 'HEAD^{tree}')" = "$MESA_TREE" ] || { echo "::error::Mesa tree mismatch: $(git -C mesa rev-parse 'HEAD^{tree}')"; exit 1; }
+          # Mesa stubs out NIR (src/compiler/nir/nir_stub.c) when no GL/Vulkan/CLC driver is enabled, but this
+          # job links libair_to_nir against libnir.a with no drivers. Force the full NIR library to be built.
+          python3 - <<'PY_MESA_NIR'
+          from pathlib import Path
+          p = Path('mesa/meson.build')
+          s = p.read_text()
+          old = "with_gfx_compute = [\n  with_any_opengl,\n  with_any_vk,\n  with_clc,\n  with_gallium_va and with_video_encode,\n  with_gallium_mediafoundation and with_video_encode,\n].contains(true)"
+          assert old in s, 'Mesa with_gfx_compute block not found'
+          p.write_text(s.replace(old, 'with_gfx_compute = true', 1))
+          PY_MESA_NIR
           echo "MESA_COMMIT=$MESA_TREE" >> "$GITHUB_ENV"
           nm_head=$(git -C nm rev-parse HEAD)
           tag=$(python3 -c "import hashlib,sys;print(hashlib.sha256((sys.argv[1]+sys.argv[2]).encode()).hexdigest()[:12])" "$nm_head" "$MESA_BASE")
@@ -117,7 +129,7 @@ jobs:
         id: mesa-key
         run: |
           set -euo pipefail
-          sum=$(echo "$MESA_BASE $MESA_TREE $MESA_OPTS $MESA_LIBS $TARGET" | shasum -a 256 | cut -c1-16)
+          sum=$(echo "$MESA_BASE $MESA_TREE $MESA_OPTS $MESA_LIBS $MESA_BUILD_FIX $TARGET" | shasum -a 256 | cut -c1-16)
           xc=$(xcodebuild -version | tr -d '\n ' )
           echo "key=nm-mesa-static-${MESA_COMMIT:0:12}-$sum-$xc-${SDK_VERSION// /}" | tr -d '()' >> "$GITHUB_OUTPUT"
 
