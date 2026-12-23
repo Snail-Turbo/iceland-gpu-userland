@@ -9063,7 +9063,7 @@ void test_vfd_dest_cntl_shader_compmask() {
         nm::pm4::IbWriter w(nm::pm4::IbLimits{});
         assert(w.ensure_budget(256u, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
         assert(w.begin_pass(1, true) == NM_EMIT_OK);
-        assert(nm::pm4::emit_vertex_input_state(w, vi_int) == NM_EMIT_OK);
+        assert(nm::pm4::emit_vertex_input_state(w, vi_int, 0u) == NM_EMIT_OK);
         assert(w.end_pass(1) == NM_EMIT_OK);
         nm::pm4::SegmentedBatch batch{};
         assert(w.finish(batch) == NM_EMIT_OK);

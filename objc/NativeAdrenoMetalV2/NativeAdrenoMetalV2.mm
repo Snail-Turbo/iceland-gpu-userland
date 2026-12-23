@@ -22979,6 +22979,8 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
         fn->_hasAirCompiled = YES;
         fn->_airCompiledOwner = src->_airCompiledOwner ?: src;
     }
+    fn->_binningVariant = src->_binningVariant;
+    fn->_binningVariantAttempted = src->_binningVariantAttempted;
 #endif
     return fn;
 }
@@ -45745,6 +45747,12 @@ static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src) {
     fn->_idivUboCount = src->_idivUboCount;
     memcpy(fn->_idivUboSlots, src->_idivUboSlots, sizeof(fn->_idivUboSlots));
     memcpy(fn->_idivUboOffsets, src->_idivUboOffsets, sizeof(fn->_idivUboOffsets));
+    fn->_uboSpecCount = src->_uboSpecCount;
+    memcpy(fn->_uboSpecSlots, src->_uboSpecSlots, sizeof(fn->_uboSpecSlots));
+    memcpy(fn->_uboSpecOffsets, src->_uboSpecOffsets, sizeof(fn->_uboSpecOffsets));
+    memcpy(fn->_uboSpecValues, src->_uboSpecValues, sizeof(fn->_uboSpecValues));
+    fn->_binningVariant = src->_binningVariant;
+    fn->_binningVariantAttempted = src->_binningVariantAttempted;
     return fn;
 }
 #endif
