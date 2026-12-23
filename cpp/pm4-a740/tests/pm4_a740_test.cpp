@@ -172,6 +172,40 @@ static void check_a830_gmem_carveouts(const uint32_t *words, uint32_t word_count
     assert(reg_writes(words, word_count, 0x8e07u).empty());
 }
 
+// A840 GMEM/SYSMEM carve-outs (chip_gmem.hpp): 18 MiB GMEM, 0xFCC000 usable in GMEM mode, and the
+// 192 KiB THREE_QUARTER SYSMEM depth CCU.
+static void check_a840_gmem_carveouts(const uint32_t *words, uint32_t word_count, bool expect_gmem) {
+    const nm::pm4::GmemCacheConfig &sys = nm::pm4::kA840SysmemCache;
+    const nm::pm4::GmemCacheConfig &gm = nm::pm4::kA840GmemCache;
+    const uint32_t ccu_sys =
+        static_cast<uint32_t>(nm::pm4::rb_ccu_cache_cntl<A8XX>(false, 0u, CCU_CACHE_SIZE_FULL,
+                                                               NM_ADRENO840_CHIP_ID).value);
+    const uint32_t ccu_gmem =
+        static_cast<uint32_t>(nm::pm4::rb_ccu_cache_cntl<A8XX>(true, 0u, CCU_CACHE_SIZE_FULL,
+                                                               NM_ADRENO840_CHIP_ID).value);
+    assert(ccu_sys == ((0x00ed0000u >> 12u << 16u) | (0x00ff0000u >> 12u) |
+                       (static_cast<uint32_t>(CCU_CACHE_SIZE_THREE_QUARTER) << 30u)));
+    assert(ccu_gmem == ((0x00fcc000u >> 12u << 16u) | (0x0114c000u >> 12u) |
+                        (static_cast<uint32_t>(CCU_CACHE_SIZE_EIGHTH) << 14u)));
+    const auto check = [&](uint32_t reg, uint32_t sys_v, uint32_t gmem_v) {
+        const std::vector<uint32_t> w = reg_writes(words, word_count, reg);
+        assert(!w.empty());
+        bool saw_gmem = false;
+        for (const uint32_t v : w) {
+            assert(v == sys_v || v == gmem_v);
+            saw_gmem |= v == gmem_v && v != sys_v;
+        }
+        assert(saw_gmem == expect_gmem);
+        assert(w.back() == sys_v);
+    };
+    check(RB_CCU_CACHE_CNTL(A8XX).reg, ccu_sys, ccu_gmem);
+    check(VPC_ATTR_BUF_GMEM_BASE(A8XX).reg, sys.vpc_attr_buf_offset, gm.vpc_attr_buf_offset);
+    check(VPC_ATTR_BUF_GMEM_SIZE(A8XX).reg, sys.vpc_attr_buf_size, gm.vpc_attr_buf_size);
+    check(VPC_POS_BUF_GMEM_BASE(A8XX).reg, sys.vpc_pos_buf_offset, gm.vpc_pos_buf_offset);
+    check(PC_POS_BUF_GMEM_SIZE(A8XX).reg, sys.vpc_pos_buf_size, gm.vpc_pos_buf_size);
+    assert(reg_writes(words, word_count, 0x8e07u).empty());
+}
+
 // Gen8-only draw state (Turnip A8XX branches): SP_MRT_BLEND_CNTL mirrors every RB_MRT_CONTROL's blend
 // enables and write mask, GRAS_RAST_CNTL every PC_DGEN_RAST_CNTL, RB_LB_PARAM_LIMIT every
 // SP_LB_PARAM_LIMIT, PC_VS_INPUT_CNTL every VFD_CNTL_0 decode count; RB_PS_CNTL is written, and
@@ -1443,6 +1477,16 @@ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
         check_a830_bin_size_regs(r8.words, r8.word_count, false);
         check_a830_gmem_carveouts(r8.words, r8.word_count, false);
         check_a830_draw_state_regs(r8.words, r8.word_count);
+        // The same SYSMEM 3D batch for Adreno 840 uses the gen8 register layout with A840 carve-outs.
+        {
+            NmPm4SegmentedResult r840{};
+            NmPm4EmitConfig cfg840{4096, 256, 1024, 128, NM_ADRENO840_CHIP_ID};
+            assert(nm_pm4_a740_emit_batch(batch.data(), batch.size(), as_gen, &cfg840, &r840) == NM_EMIT_OK);
+            check_a830_bin_size_regs(r840.words, r840.word_count, false);
+            check_a840_gmem_carveouts(r840.words, r840.word_count, false);
+            check_a830_draw_state_regs(r840.words, r840.word_count);
+            nm_pm4_a740_result_free(&r840);
+        }
         // Adreno 830 inherits a7xx_gen3 has_generic_clear: eligible SYSMEM clears emit
         // BLIT_EVENT_CLEAR via RB_RESOLVE_OPERATION instead of A2D CP_BLIT.
         {
