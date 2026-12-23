@@ -4552,8 +4552,9 @@ bool test_r5_fs_primid_vpc_and_pack_pread(struct ir3_compiler *ir3) {
                     res.reflection.fs_primid_loc);
     }
 
-    // Part B: Unsupported Adreno FP atomic (air.atomic.global.add.f.f32) must fail closed
-    // with NM_AIR_ERR_UNSUPPORTED_INTRINSIC instead of triggering ir3_a6xx.c UNREACHABLE("boo").
+    // Part B: Metal 3.0 32-bit FP atomic (AtomicRmw FAdd f32) lowers cleanly via CAS loop,
+    // while unsupported 16-bit FP atomic (half) still fails closed with
+    // NM_AIR_ERR_UNSUPPORTED_INTRINSIC instead of triggering ir3_a6xx.c UNREACHABLE("boo").
     {
         ModBuilder mb;
         const uint32_t tv = mb.t_void();
@@ -4582,12 +4583,368 @@ bool test_r5_fs_primid_vpc_and_pack_pread(struct ir3_compiler *ir3) {
 
         LoweringOptions opts{};
         LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
-        if (res.status != NM_AIR_ERR_UNSUPPORTED_INTRINSIC) {
-            std::fprintf(stderr, "[FAIL] r5_fp_atomic_cs expected NM_AIR_ERR_UNSUPPORTED_INTRINSIC, got st=%d err=%s\n",
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+            std::fprintf(stderr, "[FAIL] r5_fp_atomic_cs expected NM_AIR_OK (32-bit float CAS lowering), got st=%d err=%s\n",
                          res.status, res.error_detail.c_str());
             return false;
         }
-        std::printf("[PASS] r5_fp_atomic_cs: Adreno FP atomic fails closed (%s)\n", res.error_detail.c_str());
+        std::printf("[PASS] r5_fp_atomic_cs: 32-bit FP atomic lowered to CAS loop (%zu bytes)\n",
+                    res.ir3_bytes.size());
+    }
+    // Verify global + threadgroup 32-bit atomic_float (fadd/fsub/fmin/fmax) CAS lowering emits
+    // both global/SSBO and local/shared cmpxchg instructions in IR3 disassembly.
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tp_dev = mb.t_ptr(tf32, 1);
+        const uint32_t tp_tg = mb.t_ptr(tf32, 3);
+        const uint32_t fn_add_g = mb.add_func("air.atomic.global.add.f.f32", mb.t_fn(tf32, {tp_dev, tf32}), true);
+        const uint32_t fn_sub_g = mb.add_func("air.atomic.global.sub.f.f32", mb.t_fn(tf32, {tp_dev, tf32}), true);
+        const uint32_t fn_min_g = mb.add_func("air.atomic.global.min.f.f32", mb.t_fn(tf32, {tp_dev, tf32}), true);
+        const uint32_t fn_max_g = mb.add_func("air.atomic.global.max.f.f32", mb.t_fn(tf32, {tp_dev, tf32}), true);
+        const uint32_t fn_add_l = mb.add_func("air.atomic.local.add.f.f32", mb.t_fn(tf32, {tp_tg, tf32}), true);
+        const uint32_t fn_min_l = mb.add_func("air.atomic.local.min.f.f32", mb.t_fn(tf32, {tp_tg, tf32}), true);
+        const uint32_t fn_max_l = mb.add_func("air.atomic.local.max.f.f32", mb.t_fn(tf32, {tp_tg, tf32}), true);
+
+        const uint32_t fn_t = mb.t_fn(tv, {tp_dev, tp_dev, tp_tg, ti32});
+        const uint32_t fn_id = mb.add_func("r5_fp_atomic_global_shared_cas_cs", fn_t, false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1 = mb.add_const_int(ti32, 1);
+        const uint32_t c2 = mb.add_const_int(ti32, 2);
+        const uint32_t c3 = mb.add_const_int(ti32, 3);
+        const uint32_t cf15 = mb.add_const_float(tf32, 1.5f);
+        const uint32_t cf05 = mb.add_const_float(tf32, 0.5f);
+
+        mb.begin_func_body(fn_id, 1);
+        const auto &args = mb.mod.functions[fn_id].arg_value_ids;
+        auto gep = [&](uint32_t base, uint32_t idx, uint32_t ptr_t) -> uint32_t {
+            AirInst g{};
+            g.kind = InstKind::Gep; g.type_id = ptr_t; g.aux_type_id = tf32;
+            g.operands = {base, idx};
+            return mb.emit(fn_id, 0, g);
+        };
+        auto call2 = [&](uint32_t callee_fidx, uint32_t a0, uint32_t a1) -> uint32_t {
+            AirInst c{};
+            c.kind = InstKind::Call; c.type_id = tf32;
+            c.callee_val_id = mb.mod.functions[callee_fidx].value_id;
+            c.operands = {a0, a1};
+            return mb.emit(fn_id, 0, c);
+        };
+        const uint32_t r0 = call2(fn_add_g, gep(args[0], c0, tp_dev), cf15);
+        const uint32_t r1 = call2(fn_sub_g, gep(args[0], c1, tp_dev), cf05);
+        const uint32_t r2 = call2(fn_min_g, gep(args[0], c2, tp_dev), cf05);
+        const uint32_t r3 = call2(fn_max_g, gep(args[0], c3, tp_dev), cf15);
+        const uint32_t t0 = call2(fn_add_l, gep(args[2], c0, tp_tg), cf15);
+        const uint32_t t1 = call2(fn_min_l, gep(args[2], c1, tp_tg), cf05);
+        const uint32_t t2 = call2(fn_max_l, gep(args[2], c2, tp_tg), cf15);
+        auto fadd = [&](uint32_t x, uint32_t y) -> uint32_t {
+            AirInst a{};
+            a.kind = InstKind::BinOp; a.opcode = 0; a.type_id = tf32; a.operands = {x, y};
+            return mb.emit(fn_id, 0, a);
+        };
+        const uint32_t sum = fadd(fadd(fadd(r0, r1), fadd(r2, r3)), fadd(fadd(t0, t1), t2));
+        AirInst st{}; st.kind = InstKind::Store; st.type_id = tv; st.operands = {gep(args[1], args[3], tp_dev), sum};
+        mb.emit(fn_id, 0, st, false);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fn_id, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fn_id].value_id;
+        ep.func_name = "r5_fp_atomic_global_shared_cas_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        ep.inputs = {
+            make_buf_arg(0, 0, 1),
+            make_buf_arg(1, 1, 1),
+            make_buf_arg(2, 0, 3, 256, 4),
+            make_sys_arg(3, AirArgKind::ThreadPosInGrid),
+        };
+
+        LoweringOptions opts{};
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty()) {
+            std::fprintf(stderr, "[FAIL] r5_fp_atomic_global_shared_cas_cs failed: st=%d err=%s\n",
+                         res.status, res.error_detail.c_str());
+            return false;
+        }
+        const bool has_global_cas =
+            (res.disasm_text.find("atomic.b.cmpxchg") != std::string::npos ||
+             res.disasm_text.find("atomic.g.cmpxchg") != std::string::npos);
+        const bool has_local_cas =
+            (res.disasm_text.find("atomic.cmpxchg") != std::string::npos ||
+             res.disasm_text.find("cmpxchg.l") != std::string::npos);
+        if (!has_global_cas || !has_local_cas) {
+            std::fprintf(stderr, "[FAIL] r5_fp_atomic_global_shared_cas_cs missing cmpxchg in IR3 disasm:\n%s\n",
+                         res.disasm_text.c_str());
+            return false;
+        }
+        std::printf("[PASS] r5_fp_atomic_global_shared_cas_cs: global+shared fadd/fsub/fmin/fmax CAS (%zu bytes)\n",
+                    res.ir3_bytes.size());
+    }
+    {
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf16 = mb.t_half();
+        const uint32_t tp_dev = mb.t_ptr(tf16, 1);
+        const uint32_t fn_t = mb.t_fn(tv, {tp_dev, ti32});
+        const uint32_t fn_id = mb.add_func("r5_fp16_atomic_cs", fn_t, false);
+        const uint32_t c1h = mb.add_const_float(tf16, 1.0f);
+        mb.begin_func_body(fn_id, 1);
+        const auto &args = mb.mod.functions[fn_id].arg_value_ids;
+        AirInst gep{}; gep.kind = InstKind::Gep; gep.type_id = tp_dev; gep.aux_type_id = tf16; gep.operands = {args[0], args[1]};
+        const uint32_t ptr = mb.emit(fn_id, 0, gep);
+        AirInst armw{}; armw.kind = InstKind::AtomicRmw; armw.opcode = 11; /* FAdd f16 -> unsupported */
+        armw.type_id = tf16; armw.operands = {ptr, c1h};
+        (void)mb.emit(fn_id, 0, armw);
+        AirInst ret{}; ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fn_id, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fn_id].value_id;
+        ep.func_name = "r5_fp16_atomic_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        ep.inputs = {make_buf_arg(0, 0, 1), make_sys_arg(1, AirArgKind::ThreadPosInGrid)};
+
+        LoweringOptions opts{};
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
+        if (res.status != NM_AIR_ERR_UNSUPPORTED_INTRINSIC) {
+            std::fprintf(stderr, "[FAIL] r5_fp16_atomic_cs expected NM_AIR_ERR_UNSUPPORTED_INTRINSIC, got st=%d err=%s\n",
+                         res.status, res.error_detail.c_str());
+            return false;
+        }
+        std::printf("[PASS] r5_fp16_atomic_cs: unsupported 16-bit FP atomic fails closed (%s)\n",
+                    res.error_detail.c_str());
+    }
+    // Verify texture/image 32-bit atomic_fetch_sub uses float negation (nir_fneg), never integer
+    // two's-complement negation (nir_ineg), for both constant 1.0f (-1.0f = 0xbf800000, never
+    // -0x3f800000 = 0xc0800000 = -4.0f) and dynamic float operands, while f16 texture atomics fail closed.
+    {
+        // Part 1: Constant 1.0f texture atomic_fetch_sub (.f32)
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tv2i = mb.t_vec(ti32, 2);
+        const uint32_t tv4f = mb.t_vec(tf32, 4);
+        const uint32_t ttex_op = mb.t_opaque("struct._texture2d_t");
+        const uint32_t tp_tex = mb.t_ptr(ttex_op, 1);
+        const uint32_t tp_dev = mb.t_ptr(tf32, 1);
+        const uint32_t fn_tex_sub = mb.add_func(
+            "air.atomic_fetch_sub_explicit_texture_2d.f32",
+            mb.t_fn(tv4f, {tp_tex, tv2i, tv4f}), true);
+        const uint32_t fn_id = mb.add_func(
+            "r5_fp_atomic_tex_sub_const_cs",
+            mb.t_fn(tv, {tp_tex, tp_dev, tv2i}), false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t cf1 = mb.add_const_float(tf32, 1.0f);
+        const uint32_t cz4 = mb.add_const_null(tv4f);
+        mb.begin_func_body(fn_id, 1);
+        const auto &args = mb.mod.functions[fn_id].arg_value_ids;
+        AirInst ins{};
+        ins.kind = InstKind::InsertElement; ins.type_id = tv4f;
+        ins.operands = {cz4, cf1, c0};
+        const uint32_t v1 = mb.emit(fn_id, 0, ins);
+        AirInst call{};
+        call.kind = InstKind::Call; call.type_id = tv4f;
+        call.callee_val_id = mb.mod.functions[fn_tex_sub].value_id;
+        call.operands = {args[0], args[2], v1};
+        const uint32_t old4 = mb.emit(fn_id, 0, call);
+        AirInst ext{};
+        ext.kind = InstKind::ExtractElement; ext.type_id = tf32;
+        ext.operands = {old4, c0};
+        const uint32_t old0 = mb.emit(fn_id, 0, ext);
+        AirInst gid_x{};
+        gid_x.kind = InstKind::ExtractElement; gid_x.type_id = ti32;
+        gid_x.operands = {args[2], c0};
+        const uint32_t gx = mb.emit(fn_id, 0, gid_x);
+        AirInst gep{};
+        gep.kind = InstKind::Gep; gep.type_id = tp_dev; gep.aux_type_id = tf32;
+        gep.operands = {args[1], gx};
+        const uint32_t dst = mb.emit(fn_id, 0, gep);
+        AirInst st{};
+        st.kind = InstKind::Store; st.type_id = tv; st.operands = {dst, old0};
+        mb.emit(fn_id, 0, st, false);
+        AirInst ret{};
+        ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fn_id, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fn_id].value_id;
+        ep.func_name = "r5_fp_atomic_tex_sub_const_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        AirArgMeta ta{};
+        ta.arg_index = 0; ta.kind = AirArgKind::Texture;
+        ta.location_index = 0; ta.has_location_index = true;
+        ta.tex_dim = 2; ta.access = NM_AIR_ACCESS_READ | NM_AIR_ACCESS_WRITE;
+        ep.inputs = {ta, make_buf_arg(1, 0, 1), make_sys_arg(2, AirArgKind::ThreadPosInGrid)};
+
+        LoweringOptions opts{};
+        opts.capture_nir = true;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
+        const bool has_neg1 = (res.nir_text.find("0xbf800000") != std::string::npos ||
+                               res.nir_text.find("-1.0") != std::string::npos);
+        const bool has_bad_ineg = (res.nir_text.find("0xc0800000") != std::string::npos ||
+                                   res.nir_text.find("ineg") != std::string::npos);
+        const bool has_cas_nir = (res.nir_text.find("cmpxchg") != std::string::npos);
+        const bool has_cas_dis = (res.disasm_text.find("cmpxchg") != std::string::npos &&
+                                  res.disasm_text.find("add.f") != std::string::npos);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
+            !has_neg1 || has_bad_ineg || !has_cas_nir || !has_cas_dis) {
+            std::fprintf(stderr,
+                         "[FAIL] r5_fp_atomic_tex_sub_const_cs: st=%d err=%s has_neg1=%d bad_ineg=%d cas_nir=%d cas_dis=%d\nNIR:\n%s\nDISASM:\n%s\n",
+                         res.status, res.error_detail.c_str(), (int)has_neg1, (int)has_bad_ineg,
+                         (int)has_cas_nir, (int)has_cas_dis, res.nir_text.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+        std::printf("[PASS] r5_fp_atomic_tex_sub_const_cs: texture f32 atomic_fetch_sub(1.0f) uses -1.0f (0xbf800000), not nir_ineg (-4.0f)\n");
+    }
+    {
+        // Part 2: Dynamic float operand texture atomic_fetch_sub (.v4f32 spelling)
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf32 = mb.t_float();
+        const uint32_t tv2i = mb.t_vec(ti32, 2);
+        const uint32_t tv4f = mb.t_vec(tf32, 4);
+        const uint32_t ttex_op = mb.t_opaque("struct._texture2d_t");
+        const uint32_t tp_tex = mb.t_ptr(ttex_op, 1);
+        const uint32_t tp_dev = mb.t_ptr(tf32, 1);
+        const uint32_t fn_tex_sub = mb.add_func(
+            "air.atomic_fetch_sub_explicit_texture_2d.v4f32",
+            mb.t_fn(tv4f, {tp_tex, tv2i, tv4f}), true);
+        const uint32_t fn_id = mb.add_func(
+            "r5_fp_atomic_tex_sub_dyn_cs",
+            mb.t_fn(tv, {tp_tex, tp_dev, tp_dev, tv2i}), false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t cz4 = mb.add_const_null(tv4f);
+        mb.begin_func_body(fn_id, 1);
+        const auto &args = mb.mod.functions[fn_id].arg_value_ids;
+        AirInst gid_x{};
+        gid_x.kind = InstKind::ExtractElement; gid_x.type_id = ti32;
+        gid_x.operands = {args[3], c0};
+        const uint32_t gx = mb.emit(fn_id, 0, gid_x);
+        AirInst gep_in{};
+        gep_in.kind = InstKind::Gep; gep_in.type_id = tp_dev; gep_in.aux_type_id = tf32;
+        gep_in.operands = {args[1], gx};
+        const uint32_t src_p = mb.emit(fn_id, 0, gep_in);
+        AirInst ld{};
+        ld.kind = InstKind::Load; ld.type_id = tf32; ld.operands = {src_p}; ld.alignment = 4;
+        const uint32_t dyn_f = mb.emit(fn_id, 0, ld);
+        AirInst ins{};
+        ins.kind = InstKind::InsertElement; ins.type_id = tv4f;
+        ins.operands = {cz4, dyn_f, c0};
+        const uint32_t v_dyn = mb.emit(fn_id, 0, ins);
+        AirInst call{};
+        call.kind = InstKind::Call; call.type_id = tv4f;
+        call.callee_val_id = mb.mod.functions[fn_tex_sub].value_id;
+        call.operands = {args[0], args[3], v_dyn};
+        const uint32_t old4 = mb.emit(fn_id, 0, call);
+        AirInst ext{};
+        ext.kind = InstKind::ExtractElement; ext.type_id = tf32;
+        ext.operands = {old4, c0};
+        const uint32_t old0 = mb.emit(fn_id, 0, ext);
+        AirInst gep_out{};
+        gep_out.kind = InstKind::Gep; gep_out.type_id = tp_dev; gep_out.aux_type_id = tf32;
+        gep_out.operands = {args[2], gx};
+        const uint32_t dst_p = mb.emit(fn_id, 0, gep_out);
+        AirInst st{};
+        st.kind = InstKind::Store; st.type_id = tv; st.operands = {dst_p, old0};
+        mb.emit(fn_id, 0, st, false);
+        AirInst ret{};
+        ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fn_id, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fn_id].value_id;
+        ep.func_name = "r5_fp_atomic_tex_sub_dyn_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        AirArgMeta ta{};
+        ta.arg_index = 0; ta.kind = AirArgKind::Texture;
+        ta.location_index = 0; ta.has_location_index = true;
+        ta.tex_dim = 2; ta.access = NM_AIR_ACCESS_READ | NM_AIR_ACCESS_WRITE;
+        ep.inputs = {ta, make_buf_arg(1, 0, 1), make_buf_arg(2, 1, 1), make_sys_arg(3, AirArgKind::ThreadPosInGrid)};
+
+        LoweringOptions opts{};
+        opts.capture_nir = true;
+        opts.capture_disasm = true;
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
+        const bool has_fneg = (res.nir_text.find("fneg") != std::string::npos);
+        const bool has_ineg = (res.nir_text.find("ineg") != std::string::npos);
+        const bool has_cas_nir = (res.nir_text.find("cmpxchg") != std::string::npos);
+        const bool has_cas_dis = (res.disasm_text.find("cmpxchg") != std::string::npos &&
+                                  res.disasm_text.find("add.f") != std::string::npos);
+        if (res.status != NM_AIR_OK || res.ir3_bytes.empty() ||
+            !has_fneg || has_ineg || !has_cas_nir || !has_cas_dis) {
+            std::fprintf(stderr,
+                         "[FAIL] r5_fp_atomic_tex_sub_dyn_cs: st=%d err=%s has_fneg=%d has_ineg=%d cas_nir=%d cas_dis=%d\nNIR:\n%s\nDISASM:\n%s\n",
+                         res.status, res.error_detail.c_str(), (int)has_fneg, (int)has_ineg,
+                         (int)has_cas_nir, (int)has_cas_dis, res.nir_text.c_str(), res.disasm_text.c_str());
+            return false;
+        }
+        std::printf("[PASS] r5_fp_atomic_tex_sub_dyn_cs: dynamic texture f32 atomic_fetch_sub uses nir_fneg + cmpxchg CAS\n");
+    }
+    {
+        // Part 3: Texture f16 atomic_fetch_sub must stay R5 fail-closed
+        ModBuilder mb;
+        const uint32_t tv = mb.t_void();
+        const uint32_t ti32 = mb.t_int(32);
+        const uint32_t tf16 = mb.t_half();
+        const uint32_t tv2i = mb.t_vec(ti32, 2);
+        const uint32_t tv4h = mb.t_vec(tf16, 4);
+        const uint32_t ttex_op = mb.t_opaque("struct._texture2d_t");
+        const uint32_t tp_tex = mb.t_ptr(ttex_op, 1);
+        const uint32_t fn_tex_sub16 = mb.add_func(
+            "air.atomic_fetch_sub_explicit_texture_2d.f16",
+            mb.t_fn(tv4h, {tp_tex, tv2i, tv4h}), true);
+        const uint32_t fn_id = mb.add_func(
+            "r5_fp16_atomic_tex_sub_cs",
+            mb.t_fn(tv, {tp_tex, tv2i}), false);
+        const uint32_t c0 = mb.add_const_int(ti32, 0);
+        const uint32_t c1h = mb.add_const_half_bits(tf16, 0x3C00u);
+        const uint32_t cz4 = mb.add_const_null(tv4h);
+        mb.begin_func_body(fn_id, 1);
+        const auto &args = mb.mod.functions[fn_id].arg_value_ids;
+        AirInst ins{};
+        ins.kind = InstKind::InsertElement; ins.type_id = tv4h;
+        ins.operands = {cz4, c1h, c0};
+        const uint32_t v1h = mb.emit(fn_id, 0, ins);
+        AirInst call{};
+        call.kind = InstKind::Call; call.type_id = tv4h;
+        call.callee_val_id = mb.mod.functions[fn_tex_sub16].value_id;
+        call.operands = {args[0], args[1], v1h};
+        (void)mb.emit(fn_id, 0, call);
+        AirInst ret{};
+        ret.kind = InstKind::Ret; ret.type_id = tv;
+        mb.emit(fn_id, 0, ret, false);
+
+        AirEntryPointMeta ep{};
+        ep.stage = AirStage::Compute;
+        ep.func_val_id = mb.mod.functions[fn_id].value_id;
+        ep.func_name = "r5_fp16_atomic_tex_sub_cs";
+        ep.reqd_workgroup_size[0] = 64; ep.reqd_workgroup_size[1] = 1; ep.reqd_workgroup_size[2] = 1;
+        AirArgMeta ta{};
+        ta.arg_index = 0; ta.kind = AirArgKind::Texture;
+        ta.location_index = 0; ta.has_location_index = true;
+        ta.tex_dim = 2; ta.access = NM_AIR_ACCESS_READ | NM_AIR_ACCESS_WRITE;
+        ep.inputs = {ta, make_sys_arg(1, AirArgKind::ThreadPosInGrid)};
+
+        LoweringOptions opts{};
+        LoweringResult res = compile_air_entry_to_ir3(ir3, g_test_chip, mb.mod, ep, opts);
+        if (res.status != NM_AIR_ERR_UNSUPPORTED_INTRINSIC) {
+            std::fprintf(stderr, "[FAIL] r5_fp16_atomic_tex_sub_cs expected NM_AIR_ERR_UNSUPPORTED_INTRINSIC, got st=%d err=%s\n",
+                         res.status, res.error_detail.c_str());
+            return false;
+        }
+        std::printf("[PASS] r5_fp16_atomic_tex_sub_cs: unsupported 16-bit texture FP atomic fails closed (%s)\n",
+                    res.error_detail.c_str());
     }
 
     // Part C: air_cache.cpp pack pread (allow_mmap=0) HIT, MISS, and post-open truncate CORRUPT.
