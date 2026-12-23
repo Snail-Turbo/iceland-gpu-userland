@@ -1,0 +1,246 @@
+From 83d02f28328076971c0ae4fe047dab72da2976a9 Mon Sep 17 00:00:00 2001
+From: li-yiyang <li-yiyang@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 14:32:48 +0800
+Subject: [PATCH] TB323FU: WindowServer wake and between-update wall timing in
+ the nmv2-cpuprof dump
+
+---
+ .../NativeAdrenoMetalV2.mm                    | 140 ++++++++++++++----
+ 1 file changed, 114 insertions(+), 26 deletions(-)
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index a63e198..6b54d45 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2636,22 +2636,43 @@ struct NMV2WsTimingState {
+     std::atomic<uint64_t> updNs{0}, updCalls{0}, updMax{0};
+     std::atomic<uint64_t> gapNs{0}, gapCalls{0}, gapMax{0};
+     std::atomic<uint64_t> finishNs{0}, finishCalls{0}, finishMax{0};
++    std::atomic<uint64_t> betweenNs{0}, betweenCalls{0}, betweenMax{0};
++    std::atomic<uint64_t> wakeAskNs{0}, wakeAskCalls{0}, wakeAskMax{0};
++    std::atomic<uint64_t> wakeRetNs{0}, wakeRetMax{0};
++    std::atomic<uint64_t> wakeGridNs{0}, wakeGridMax{0};
++    std::atomic<uint64_t> wakeEarlyDue{0}, wakeEarlyGrid{0}, wakeLate{0}, wakeOff{0};
+     std::atomic<uint64_t> capNs{0}, capCalls{0};
+     std::atomic<uint64_t> newTexNs{0}, newTexCalls{0}, newTexMax{0};
+     std::atomic<uint64_t> rootNs{0}, rootCalls{0}, rootMax{0};
+     std::atomic<uint64_t> allocNs{0}, allocCalls{0}, allocMax{0};
+-    std::atomic<uint64_t> lastFinishNs{0};
++    std::atomic<uint64_t> lastFinishNs{0}, lastFinishEndNs{0};
+     void reset() {
+         for (std::atomic<uint64_t> *a : {&commitNs, &commitCalls, &submitNs, &submitCalls, &submitMax,
+                                          &waitNs, &waitCalls, &waitMax, &physNs, &physCalls, &physMax,
+                                          &updNs, &updCalls, &updMax, &gapNs, &gapCalls, &gapMax,
+-                                         &finishNs, &finishCalls, &finishMax, &capNs, &capCalls,
++                                         &finishNs, &finishCalls, &finishMax,
++                                         &betweenNs, &betweenCalls, &betweenMax,
++                                         &wakeAskNs, &wakeAskCalls, &wakeAskMax, &wakeRetNs, &wakeRetMax,
++                                         &wakeGridNs, &wakeGridMax, &wakeEarlyDue, &wakeEarlyGrid,
++                                         &wakeLate, &wakeOff,
++                                         &capNs, &capCalls,
+                                          &newTexNs, &newTexCalls, &newTexMax, &rootNs, &rootCalls, &rootMax,
+-                                         &allocNs, &allocCalls, &allocMax, &lastFinishNs})
++                                         &allocNs, &allocCalls, &allocMax, &lastFinishNs, &lastFinishEndNs})
+             a->store(0, std::memory_order_relaxed);
+     }
+ };
+ static NMV2WsTimingState gNmWsT;
++static std::atomic<bool> gNmWsTArmed{false};
++static std::atomic<uint64_t> gNmWsTTid{0};
++static inline uint64_t nm_ws_t_tid(void) {
++    uint64_t t = 0;
++    pthread_threadid_np(nullptr, &t);
++    return t;
++}
++static inline bool nm_ws_t_on(void) {
++    return gNmWsTArmed.load(std::memory_order_relaxed) && nm_v2_is_window_server_proc() &&
++           nm_ws_t_tid() == gNmWsTTid.load(std::memory_order_relaxed);
++}
+ static inline void nm_ws_t_add(std::atomic<uint64_t> &total, std::atomic<uint64_t> &calls,
+                                std::atomic<uint64_t> *mx, uint64_t dt) {
+     total.fetch_add(dt, std::memory_order_relaxed);
+@@ -2668,7 +2689,7 @@ struct NmWsTScope {
+     bool armed;
+     uint64_t t0;
+     explicit NmWsTScope(int k)
+-        : kind(k), armed(nm_v2_is_window_server_proc() && pthread_main_np() != 0),
++        : kind(k), armed(nm_ws_t_on()),
+           t0(armed ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0) {}
+     ~NmWsTScope() {
+         if (!armed) return;
+@@ -2751,7 +2772,7 @@ static inline NMV2PhysRange nm_v2_make_phys_range(uint32_t iosurfaceId,
+     pr.relOffset = relOffset;
+     pr.byteExtent = byteExtent;
+     if (cpuBaseAddr != 0ULL && byteExtent > 0ULL) {
+-        const bool trackPhys = nm_v2_is_window_server_proc() && pthread_main_np() != 0;
++        const bool trackPhys = nm_ws_t_on();
+         const uint64_t physT0 = trackPhys ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+         (void)nm_v2_query_vm_object_identity(cpuBaseAddr, byteExtent, &pr.vmObjectId, &pr.vmObjectOffset);
+         if (trackPhys) {
+@@ -3533,7 +3554,10 @@ static void nm_v2_cpuprof_on_commit(void) {
+             gNmCpuProf.lastWaitFlags.store(0, std::memory_order_relaxed);
+             gNmWsT.reset();
+             snprintf(gNmCpuProf.dir, sizeof(gNmCpuProf.dir), "%s", kDirs[d]);
+-            gNmCpuProf.mainTidNp.store(nm_v2_cpuprof_tid(), std::memory_order_relaxed);
++            const uint64_t profTid = nm_v2_cpuprof_tid();
++            gNmCpuProf.mainTidNp.store(profTid, std::memory_order_relaxed);
++            gNmWsTTid.store(profTid, std::memory_order_relaxed);
++            gNmWsTArmed.store(true, std::memory_order_release);
+             gNmCpuProf.startWallNs.store(clock_gettime_nsec_np(CLOCK_UPTIME_RAW), std::memory_order_relaxed);
+             gNmCpuProf.startCpuNs.store(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID), std::memory_order_relaxed);
+             gNmCpuProf.active.store(true, std::memory_order_release);
+@@ -3546,6 +3570,7 @@ static void nm_v2_cpuprof_on_commit(void) {
+     const uint64_t c = gNmCpuProf.commits.fetch_add(1u, std::memory_order_relaxed) + 1u;
+     if (c < 90u) return;
+     gNmCpuProf.active.store(false, std::memory_order_release);
++    gNmWsTArmed.store(false, std::memory_order_release);
+     const uint64_t totWallNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - gNmCpuProf.startWallNs.load(std::memory_order_relaxed);
+     const uint64_t totCpuNs = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - gNmCpuProf.startCpuNs.load(std::memory_order_relaxed);
+     const uint64_t wsFrames = gNmCpuProf.wsFrames.load(std::memory_order_relaxed);
+@@ -3630,6 +3655,25 @@ static void nm_v2_cpuprof_on_commit(void) {
+                 (gNmWsT.allocNs.load(std::memory_order_relaxed) / 1e3) / denom,
+                 (gNmWsT.allocMax.load(std::memory_order_relaxed) / 1e3),
+                 gNmWsT.allocCalls.load(std::memory_order_relaxed) / denom);
++        const uint64_t wakeN = gNmWsT.wakeAskCalls.load(std::memory_order_relaxed);
++        const double wakeD = wakeN > 0 ? (double)wakeN : 1.0;
++        fprintf(fp, "  WS_WAKE between_us/f=%.1f(max %.1f,calls/f %.1f) wake_ask_us=%.1f(max %.1f,calls/f %.1f) "
++                    "wake_ret_us=%.1f(max %.1f) wake_grid_us=%.1f(max %.1f) modes early_due=%llu early_grid=%llu "
++                    "late=%llu off=%llu\n",
++                (gNmWsT.betweenNs.load(std::memory_order_relaxed) / 1e3) / denom,
++                (gNmWsT.betweenMax.load(std::memory_order_relaxed) / 1e3),
++                gNmWsT.betweenCalls.load(std::memory_order_relaxed) / denom,
++                (gNmWsT.wakeAskNs.load(std::memory_order_relaxed) / 1e3) / wakeD,
++                (gNmWsT.wakeAskMax.load(std::memory_order_relaxed) / 1e3),
++                wakeN / denom,
++                (gNmWsT.wakeRetNs.load(std::memory_order_relaxed) / 1e3) / wakeD,
++                (gNmWsT.wakeRetMax.load(std::memory_order_relaxed) / 1e3),
++                (gNmWsT.wakeGridNs.load(std::memory_order_relaxed) / 1e3) / wakeD,
++                (gNmWsT.wakeGridMax.load(std::memory_order_relaxed) / 1e3),
++                (unsigned long long)gNmWsT.wakeEarlyDue.load(std::memory_order_relaxed),
++                (unsigned long long)gNmWsT.wakeEarlyGrid.load(std::memory_order_relaxed),
++                (unsigned long long)gNmWsT.wakeLate.load(std::memory_order_relaxed),
++                (unsigned long long)gNmWsT.wakeOff.load(std::memory_order_relaxed));
+         fclose(fp);
+     }
+     unlink(trig);
+@@ -3720,16 +3764,48 @@ static bool nm_v2_ca_install_free_wakeup_locked(unsigned hz) {
+         const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+         gNmCaLastAskNs.store(nowNs, std::memory_order_relaxed);
+         nm_v2_ca_refresh_live_toggles(nowNs);
+-        if (gNmCaFreeWakeupDisabled.load(std::memory_order_relaxed)) return grid;
++        const bool track = nm_ws_t_on();
+         const uint64_t beganNs = gNmCaUpdateBeganNs.load(std::memory_order_relaxed);
+-        if (grid <= 0.0 || !beganNs) return grid;
+-        const double now = (double)nowNs * 1e-9;
+-        const double start = (double)beganNs * 1e-9;
+-        if (now - start > 1.0) return grid;
+-        const double due = start + refresh - 0.0005;
+-        const double ahead = start + 1.25 * refresh + 0.001;
+-        if (now < due) return due < grid ? due : grid;
+-        return now > ahead ? now : ahead;
++        double ret = grid;
++        uint64_t mode = 3;
++        if (!gNmCaFreeWakeupDisabled.load(std::memory_order_relaxed) && grid > 0.0 && beganNs) {
++            const double now = (double)nowNs * 1e-9;
++            const double start = (double)beganNs * 1e-9;
++            if (now - start <= 1.0) {
++                const double due = start + refresh - 0.0005;
++                const double ahead = start + 1.25 * refresh + 0.001;
++                if (now < due) {
++                    if (due < grid) { ret = due; mode = 0; }
++                    else { ret = grid; mode = 1; }
++                } else {
++                    ret = now > ahead ? now : ahead;
++                    mode = 2;
++                }
++            }
++        }
++        if (track) {
++            const uint64_t askRel = (beganNs && nowNs > beganNs) ? (nowNs - beganNs) : 0;
++            nm_ws_t_add(gNmWsT.wakeAskNs, gNmWsT.wakeAskCalls, &gNmWsT.wakeAskMax, askRel);
++            const uint64_t retNs = ret > 0.0 ? (uint64_t)(ret * 1e9) : 0;
++            const uint64_t retDelay = retNs > nowNs ? (retNs - nowNs) : 0;
++            gNmWsT.wakeRetNs.fetch_add(retDelay, std::memory_order_relaxed);
++            uint64_t cur = gNmWsT.wakeRetMax.load(std::memory_order_relaxed);
++            while (retDelay > cur &&
++                   !gNmWsT.wakeRetMax.compare_exchange_weak(cur, retDelay, std::memory_order_relaxed)) {
++            }
++            const double nowSec = (double)nowNs * 1e-9;
++            const uint64_t gridDelay = grid > nowSec ? (uint64_t)((grid - nowSec) * 1e9) : 0;
++            gNmWsT.wakeGridNs.fetch_add(gridDelay, std::memory_order_relaxed);
++            cur = gNmWsT.wakeGridMax.load(std::memory_order_relaxed);
++            while (gridDelay > cur &&
++                   !gNmWsT.wakeGridMax.compare_exchange_weak(cur, gridDelay, std::memory_order_relaxed)) {
++            }
++            if (mode == 0) gNmWsT.wakeEarlyDue.fetch_add(1u, std::memory_order_relaxed);
++            else if (mode == 1) gNmWsT.wakeEarlyGrid.fetch_add(1u, std::memory_order_relaxed);
++            else if (mode == 2) gNmWsT.wakeLate.fetch_add(1u, std::memory_order_relaxed);
++            else gNmWsT.wakeOff.fetch_add(1u, std::memory_order_relaxed);
++        }
++        return ret;
+     }));
+     gNmCaWakeInstalled.store(true, std::memory_order_release);
+     os_log(nm_v2_os_log(), "nmv2-ca-pacing free-wakeup on (%.2f ms, hz=%u)", refresh * 1e3, hz);
+@@ -22813,7 +22889,13 @@ static void nm_v2_ws_offload_install_locked(void) {
+     static auto finishOriginal =
+         reinterpret_cast<BOOL (*)(id, SEL, void *, uint64_t, uint64_t)>(method_getImplementation(finish));
+     method_setImplementation(begin, imp_implementationWithBlock(^uint64_t(id selfObj, void *update, uint64_t software) {
+-        gNmWsExternalUpdateStartNs.store(clock_gettime_nsec_np(CLOCK_UPTIME_RAW), std::memory_order_relaxed);
++        const uint64_t beginNow = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        if (nm_ws_t_on()) {
++            const uint64_t prevEnd = gNmWsT.lastFinishEndNs.load(std::memory_order_relaxed);
++            if (prevEnd && beginNow > prevEnd)
++                nm_ws_t_add(gNmWsT.betweenNs, gNmWsT.betweenCalls, &gNmWsT.betweenMax, beginNow - prevEnd);
++        }
++        gNmWsExternalUpdateStartNs.store(beginNow, std::memory_order_relaxed);
+         gNmWsInExternalUpdate.store(true, std::memory_order_release);
+         gNmWsUpdatesBegun.fetch_add(1u, std::memory_order_relaxed);
+         return beginOriginal(selfObj, beginSel, update, software);
+@@ -22821,20 +22903,26 @@ static void nm_v2_ws_offload_install_locked(void) {
+     method_setImplementation(finish, imp_implementationWithBlock(^BOOL(id selfObj, void *update, uint64_t flags,
+                                                                        uint64_t debugInfo) {
+         const uint64_t finNow = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+-        const uint64_t updStart = gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed);
+-        if (finNow > updStart)
+-            nm_ws_t_add(gNmWsT.updNs, gNmWsT.updCalls, &gNmWsT.updMax, finNow - updStart);
+-        const uint64_t prevFin = gNmWsT.lastFinishNs.exchange(finNow, std::memory_order_relaxed);
+-        if (prevFin && finNow > prevFin)
+-            nm_ws_t_add(gNmWsT.gapNs, gNmWsT.gapCalls, &gNmWsT.gapMax, finNow - prevFin);
++        const bool wsTArmed = nm_ws_t_on();
++        if (wsTArmed) {
++            const uint64_t updStart = gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed);
++            if (finNow > updStart)
++                nm_ws_t_add(gNmWsT.updNs, gNmWsT.updCalls, &gNmWsT.updMax, finNow - updStart);
++            const uint64_t prevFin = gNmWsT.lastFinishNs.exchange(finNow, std::memory_order_relaxed);
++            if (prevFin && finNow > prevFin)
++                nm_ws_t_add(gNmWsT.gapNs, gNmWsT.gapCalls, &gNmWsT.gapMax, finNow - prevFin);
++        }
+         if (nm_v2_ws_offload_on()) nm_v2_ws_drain_pending_submits();
+         gNmWsInExternalUpdate.store(false, std::memory_order_release);
+         gNmWsUpdatesFinished.fetch_add(1u, std::memory_order_relaxed);
+         nm_v2_wscap_log_maybe(finNow);
+-        const uint64_t finT0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        const uint64_t finT0 = wsTArmed ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+         const BOOL finRc = finishOriginal(selfObj, finishSel, update, flags, debugInfo);
+-        const uint64_t finT1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+-        nm_ws_t_add(gNmWsT.finishNs, gNmWsT.finishCalls, &gNmWsT.finishMax, finT1 > finT0 ? finT1 - finT0 : 0);
++        if (wsTArmed) {
++            const uint64_t finT1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++            nm_ws_t_add(gNmWsT.finishNs, gNmWsT.finishCalls, &gNmWsT.finishMax, finT1 > finT0 ? finT1 - finT0 : 0);
++            gNmWsT.lastFinishEndNs.store(finT1, std::memory_order_relaxed);
++        }
+         return finRc;
+     }));
+     os_unfair_lock_unlock(&gNmCaBeginHookLock);
+@@ -25246,7 +25334,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+             const uint64_t capWaitT1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+             if (capWaitRc != NM_V2_OK) gNmWsCapWaitFailed.fetch_add(1u, std::memory_order_relaxed);
+             const uint64_t capWaitNs = capWaitT1 - capWaitT0;
+-            if (nm_v2_is_window_server_proc() && pthread_main_np() != 0)
++            if (nm_ws_t_on())
+                 nm_ws_t_add(gNmWsT.capNs, gNmWsT.capCalls, nullptr, capWaitNs);
+             uint64_t capMax = gNmWsCapWaitMaxNs.load(std::memory_order_relaxed);
+             while (capWaitNs > capMax &&
+-- 
+2.53.0
+
