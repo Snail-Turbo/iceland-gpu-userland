@@ -224,7 +224,7 @@ fn emit_failure_detail(
     }
     d.extend_from_slice(batch);
     let name = format!("emit-fail-{}-{}.bin", std::process::id(), n);
-    for dir in [std::path::PathBuf::from("/private/var/tmp/NativeAdrenoMetal.cache"), std::env::temp_dir()] {
+    for dir in [std::path::PathBuf::from("/private/var/tmp/NMAdrenoMetal.cache"), std::env::temp_dir()] {
         let path = dir.join(&name);
         if std::fs::File::create(&path).and_then(|mut f| f.write_all(&d)).is_ok() {
             out.push_str(&format!(" dump={}", path.display()));

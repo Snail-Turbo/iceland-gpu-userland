@@ -131,6 +131,7 @@ static inline kern_return_t nm_v2_mach_vm_region_recurse(vm_map_read_t target_ta
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <map>
@@ -3080,7 +3081,7 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
             if (effRefresh <= 0.0) return grid;
             if (source != nullptr && strcmp(source, "panel-hz-sysctl") != 0 &&
                 (gNmCaLastLoggedPanelHz != effHz ||
-                 fabs(effRefresh - gNmCaLastLoggedPeriodSec) > gNmCaLastLoggedPeriodSec * 0.02)) {
+                 std::fabs(effRefresh - gNmCaLastLoggedPeriodSec) > gNmCaLastLoggedPeriodSec * 0.02)) {
                 gNmCaLastLoggedPanelHz = effHz;
                 gNmCaLastLoggedPeriodSec = effRefresh;
                 os_log(OS_LOG_DEFAULT,
