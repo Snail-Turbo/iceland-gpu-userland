@@ -9912,8 +9912,14 @@ nmv2_ios_root_unlocked:
     if (_tier2TexHeap.token_id == 0) {
         const uint64_t texBytes = (uint64_t)kTier2MaxTexSlots * 64ULL;
         if (nm_v2_resource_alloc(_dev, NM_RES_DESCRIPTOR_POOL, texBytes, 4096, NM_FMT_NONE,
-                                 (uint32_t)texBytes, 1, (uint32_t)texBytes, 0, &_tier2TexHeap) != NM_V2_OK ||
-            !_tier2TexHeap.cpu_ptr) {
+                                 (uint32_t)texBytes, 1, (uint32_t)texBytes, 0, &_tier2TexHeap) != NM_V2_OK) {
+            _tier2TexHeap = NmV2ResourceInfo{};
+            return NO;
+        }
+        if (!_tier2TexHeap.cpu_ptr) {
+            nm_v2_resource_destroy(_dev, _tier2TexHeap.token_id, _tier2TexHeap.token_generation,
+                                   _tier2TexHeap.token_kind, _tier2TexHeap.token_flags);
+            _tier2TexHeap = NmV2ResourceInfo{};
             return NO;
         }
         // Fill all slots (especially permanently reserved slot 0) with a valid Mesa Turnip
@@ -9933,8 +9939,14 @@ nmv2_ios_root_unlocked:
     if (_tier2SmpHeap.token_id == 0) {
         const uint64_t smpBytes = (uint64_t)kTier2MaxSmpSlots * 64ULL;
         if (nm_v2_resource_alloc(_dev, NM_RES_DESCRIPTOR_POOL, smpBytes, 4096, NM_FMT_NONE,
-                                 (uint32_t)smpBytes, 1, (uint32_t)smpBytes, 0, &_tier2SmpHeap) != NM_V2_OK ||
-            !_tier2SmpHeap.cpu_ptr) {
+                                 (uint32_t)smpBytes, 1, (uint32_t)smpBytes, 0, &_tier2SmpHeap) != NM_V2_OK) {
+            _tier2SmpHeap = NmV2ResourceInfo{};
+            return NO;
+        }
+        if (!_tier2SmpHeap.cpu_ptr) {
+            nm_v2_resource_destroy(_dev, _tier2SmpHeap.token_id, _tier2SmpHeap.token_generation,
+                                   _tier2SmpHeap.token_kind, _tier2SmpHeap.token_flags);
+            _tier2SmpHeap = NmV2ResourceInfo{};
             return NO;
         }
         // Fill all sampler slots (especially reserved slot 0) with a valid default A740 sampler
@@ -10079,7 +10091,16 @@ nmv2_ios_root_unlocked:
     }
 }
 - (BOOL)_getTier2HeapTokensTex:(NmV2ResourceInfo *)outTex smp:(NmV2ResourceInfo *)outSmp {
-    if (!_tier2HeapsReady.load(std::memory_order_acquire)) {
+    if (__builtin_expect(!_tier2HeapsReady.load(std::memory_order_acquire), 0)) {
+        NMV2_LOCK_RAW(_tier2HeapLock) {
+            if (!_tier2HeapsReady.load(std::memory_order_relaxed)) {
+                if (![self _ensureTier2HeapsLocked]) {
+                    return NO;
+                }
+            }
+        }
+    }
+    if (_tier2TexHeap.token_id == 0 || _tier2SmpHeap.token_id == 0) {
         return NO;
     }
     if (outTex) *outTex = _tier2TexHeap;
@@ -15741,11 +15762,9 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
         }
     }
     if (slot != 0u) return MTLResourceID{(uint64_t)slot};
-    uint64_t fallbackTok = 0ULL;
-    NMV2_LOCK_RAW(_purgeLock) {
-        fallbackTok = _backingPurged ? 0ULL : _res.token_id;
-    }
-    return MTLResourceID{fallbackTok ? fallbackTok : _globalTraceObjectID};
+    // Return 0 (reserved all-zero safe null descriptor at slot 0 of _tier2TexHeap) on any pack or
+    // slot-allocation failure — never a BO token or trace ID that could index past the 4 MiB heap.
+    return MTLResourceID{(uint64_t)slot};
 }
 - (uint64_t)allocationID {
     NMV2_LOCK_RAW(_purgeLock) { return _backingPurged ? 0ULL : _res.token_id; }
@@ -24120,7 +24139,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
             }
         }
     }
-    return MTLResourceID{slot ? (uint64_t)slot : _globalTraceObjectID};
+    return MTLResourceID{(uint64_t)slot};
 }
 - (uint64_t)gpuHandle { return [self gpuResourceID]._impl; }
 - (uint64_t)gpuAddress { return 0; }
