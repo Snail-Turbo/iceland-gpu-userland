@@ -44,6 +44,14 @@ extern "C" {
 #define NM_A830_GMEM_USABLE_BYTES       UINT32_C(0x009CC000)
 #define NM_A830_TILE_MAX_W              UINT32_C(16416)
 #define NM_A830_TILE_MAX_H              UINT32_C(16384)
+/* Adreno 840 (0x44050a31, FD840, a8xx_gen2, 18 MiB GMEM, num_ccu=6, UBWC v6):
+ *   - GMEM carve-outs stacked down from 0x01200000: BV pos 0x011D0000, attr 0x01188000,
+ *     pos 0x01164000, color CCU 0x0114C000, depth CCU 0x00FCC000 (usable=0xFCC000).
+ *   - tile_align_w=96, tile_align_h=32, tile_max 16416x16384 (same gen8 geometry). */
+#define NM_A840_GMEM_TOTAL_BYTES        UINT32_C(0x01200000) /* 18 MiB */
+#define NM_A840_GMEM_USABLE_BYTES       UINT32_C(0x00FCC000)
+#define NM_A840_TILE_MAX_W              UINT32_C(16416)
+#define NM_A840_TILE_MAX_H              UINT32_C(16384)
 #define NM_A740_TILE_ALIGN_W            UINT32_C(96)
 #define NM_A740_TILE_ALIGN_H            UINT32_C(32)
 #define NM_A740_TILE_MAX_W              UINT32_C(2016)

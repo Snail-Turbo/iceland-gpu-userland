@@ -1631,7 +1631,7 @@ NM_DESC_INSTANTIATE(A8XX)
 #define NM_DESC_FOR_CHIP(chip_id, fn, ...)                                                          \
     (((chip_id) == NM_ADRENO740_CHIP_ID || (chip_id) == NM_ADRENO750_CHIP_ID)                      \
          ? nm::pm4::fn<A7XX>(__VA_ARGS__)                                                          \
-     : ((chip_id) == NM_ADRENO830_CHIP_ID) ? nm::pm4::fn<A8XX>(__VA_ARGS__)                         \
+     : NM_ADRENO_IS_A8XX(chip_id) ? nm::pm4::fn<A8XX>(__VA_ARGS__)                                  \
                                            : NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE))
 #else
 #define NM_DESC_FOR_CHIP(chip_id, fn, ...)                                                          \

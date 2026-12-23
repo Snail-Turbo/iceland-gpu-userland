@@ -1134,19 +1134,22 @@ static inline BOOL nm_v2_disable_multi_draw(void) {
 // Per-chip identity & gen3+ coherency helpers (mirrors pm4 IbWriter::has_ubwc_coherency_quirk:
 // Mesa FD830 inherits a7xx_gen3 properties alongside A750).
 static inline BOOL nm_v2_chip_has_ubwc_coherency_quirk(uint32_t chipId) {
-    return (chipId == NM_ADRENO750_CHIP_ID || chipId == NM_ADRENO830_CHIP_ID) ? YES : NO;
+    return (chipId == NM_ADRENO750_CHIP_ID || NM_ADRENO_IS_A8XX(chipId)) ? YES : NO;
 }
 static inline NSString *nm_v2_chip_device_name(uint32_t chipId) {
+    if (chipId == NM_ADRENO840_CHIP_ID) return @"Qualcomm Adreno 840 (NativeMetal V2)";
     if (chipId == NM_ADRENO830_CHIP_ID) return @"Qualcomm Adreno 830 (NativeMetal V2)";
     if (chipId == NM_ADRENO750_CHIP_ID) return @"Qualcomm Adreno 750 (NativeMetal V2)";
     return @"Qualcomm Adreno 740 (NativeMetal V2)";
 }
 static inline NSString *nm_v2_chip_product_name(uint32_t chipId) {
+    if (chipId == NM_ADRENO840_CHIP_ID) return @"Qualcomm Adreno 840";
     if (chipId == NM_ADRENO830_CHIP_ID) return @"Qualcomm Adreno 830";
     if (chipId == NM_ADRENO750_CHIP_ID) return @"Qualcomm Adreno 750";
     return @"Qualcomm Adreno 740";
 }
 static inline NSString *nm_v2_chip_family_name(uint32_t chipId) {
+    if (chipId == NM_ADRENO840_CHIP_ID) return @"Adreno840";
     if (chipId == NM_ADRENO830_CHIP_ID) return @"Adreno830";
     if (chipId == NM_ADRENO750_CHIP_ID) return @"Adreno750";
     return @"Adreno740";
@@ -2842,6 +2845,57 @@ static std::atomic<bool> gNmCaFreeWakeupDisabled{false};
 static std::atomic<uint64_t> gNmCaToggleLastCheckNs{0};
 static std::atomic<uint64_t> gNmCaPanelSampleNs{0};
 static std::atomic<uint32_t> gNmCaPanelHz{0};
+// TB323FU: slide/frame pacing period measured from nextWakeupTime itself when the kernel exports no
+// panel rate sysctl. The absolute grid advances by exactly one active display period whenever it
+// changes, so the smallest positive step over a window is the period; the largest grid-now delay is
+// kept as a fallback because it approaches the period from below when updates wake late.
+static std::atomic<double> gNmCaGridStepPublishedSec{0.0};
+static std::atomic<double> gNmCaGridDelayPublishedSec{0.0};
+static uint64_t gNmCaGridStepWindowStartNs{0};
+static double gNmCaGridStepWindowMin{0.0};
+static uint64_t gNmCaGridDelayWindowStartNs{0};
+static double gNmCaGridDelayWindowMax{0.0};
+static double gNmCaGridLastSec{0.0};
+static double gNmCaLastLoggedPeriodSec{0.0};
+static uint32_t gNmCaLastLoggedPanelHz{0};
+
+static void nm_v2_ca_grid_observe(double grid, double nowSec, uint64_t nowNs) {
+    if (!(grid > 0.0) || !(nowSec > 0.0)) return;
+    if (grid > nowSec) {
+        const double delay = grid - nowSec;
+        if (delay >= 1.0 / 241.0 && delay <= 1.0 / 25.0) {
+            const uint64_t start = gNmCaGridDelayWindowStartNs;
+            if (!start || nowNs < start || (nowNs - start) >= 150000000ULL) {
+                if (gNmCaGridDelayWindowMax > 0.0)
+                    gNmCaGridDelayPublishedSec.store(gNmCaGridDelayWindowMax, std::memory_order_relaxed);
+                gNmCaGridDelayWindowStartNs = nowNs;
+                gNmCaGridDelayWindowMax = delay;
+            } else if (delay > gNmCaGridDelayWindowMax) {
+                gNmCaGridDelayWindowMax = delay;
+            }
+        }
+    }
+    if (!(gNmCaGridLastSec > 0.0)) {
+        gNmCaGridLastSec = grid;
+        return;
+    }
+    if (grid <= gNmCaGridLastSec) {
+        if (grid < gNmCaGridLastSec - 0.001) gNmCaGridLastSec = grid;
+        return;
+    }
+    const double step = grid - gNmCaGridLastSec;
+    gNmCaGridLastSec = grid;
+    if (step < 1.0 / 241.0 || step > 1.0 / 25.0) return;
+    const uint64_t start = gNmCaGridStepWindowStartNs;
+    if (!start || nowNs < start || (nowNs - start) >= 500000000ULL) {
+        if (gNmCaGridStepWindowMin > 0.0)
+            gNmCaGridStepPublishedSec.store(gNmCaGridStepWindowMin, std::memory_order_relaxed);
+        gNmCaGridStepWindowStartNs = nowNs;
+        gNmCaGridStepWindowMin = step;
+    } else if (!(gNmCaGridStepWindowMin > 0.0) || step < gNmCaGridStepWindowMin) {
+        gNmCaGridStepWindowMin = step;
+    }
+}
 
 static uint32_t nm_v2_ca_panel_hz(uint64_t nowNs) {
     uint64_t stamp = gNmCaPanelSampleNs.load(std::memory_order_relaxed);
@@ -2855,7 +2909,7 @@ static uint32_t nm_v2_ca_panel_hz(uint64_t nowNs) {
                 active = 0;
             }
         }
-        if (active >= 30 && active <= 144)
+        if (active >= 30 && active <= 240)
             gNmCaPanelHz.store(active, std::memory_order_relaxed);
     }
     return gNmCaPanelHz.load(std::memory_order_relaxed);
@@ -2991,18 +3045,48 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
             gNmCaLastAskNs.store(nowNs, std::memory_order_relaxed);
             nm_v2_ca_refresh_live_toggles(nowNs);
             if (gNmCaFreeWakeupDisabled.load(std::memory_order_relaxed)) return grid;
-            // Dynamically track live panel refresh rate (e.g. 144 Hz / 90 Hz / 60 Hz when boot-args
-            // specifies vsync=120) instead of disabling ca-free-wakeup on non-120 Hz modes. During
-            // ProMotion idle dips (< 60 Hz, e.g. 30/48/50 Hz), keep nominal `hz` so waking into a
-            // high-refresh animation never paces at 30 Hz during the 100 ms sysctl cache window.
-            const uint32_t panelHz = nm_v2_ca_panel_hz(nowNs);
-            const uint32_t effHz = (panelHz >= 60u && panelHz <= 240u) ? panelHz : hz;
-            const double effRefresh = 1.0 / (double)effHz;
+            // TB323FU: track the live display refresh period from the kernel panel sysctl when one
+            // exists, otherwise from the nextWakeupTime grid step (our TB323FU kernel exports neither
+            // hw.unixnu_panel_hz nor hw.opd2404_panel_hz, so the grid measurement is the working
+            // source). Boot-line vsync=<Hz> stays the final fallback, matching the prior behaviour
+            // when the panel is at its boot mode.
+            const double now = (double)nowNs * 1e-9;
             const uint64_t beganNs = gNmCaUpdateBeganNs.load(std::memory_order_relaxed);
             if (grid <= 0.0 || !beganNs) return grid;
-            const double now = (double)nowNs * 1e-9;
             const double start = (double)beganNs * 1e-9;
             if (now - start > 1.0) return grid;
+            nm_v2_ca_grid_observe(grid, now, nowNs);
+            const uint32_t panelHz = nm_v2_ca_panel_hz(nowNs);
+            double effRefresh = 0.0;
+            uint32_t effHz = 0u;
+            const char *source = "vsync-fallback";
+            if (panelHz >= 30u && panelHz <= 240u) {
+                effHz = panelHz;
+                effRefresh = 1.0 / (double)effHz;
+                source = "panel-hz-sysctl";
+            } else {
+                effRefresh = gNmCaGridStepPublishedSec.load(std::memory_order_relaxed);
+                if (effRefresh > 0.0 && effHz == 0u) source = "grid-step";
+                if (!(effRefresh > 0.0)) {
+                    effRefresh = gNmCaGridDelayPublishedSec.load(std::memory_order_relaxed);
+                    if (effRefresh > 0.0) source = "grid-delay";
+                }
+                if (!(effRefresh > 0.0)) {
+                    effRefresh = 1.0 / (double)hz;
+                    source = "vsync-fallback";
+                }
+                if (effRefresh > 0.0) effHz = (uint32_t)(1.0 / effRefresh + 0.5);
+            }
+            if (effRefresh <= 0.0) return grid;
+            if (source != nullptr && strcmp(source, "panel-hz-sysctl") != 0 &&
+                (gNmCaLastLoggedPanelHz != effHz ||
+                 fabs(effRefresh - gNmCaLastLoggedPeriodSec) > gNmCaLastLoggedPeriodSec * 0.02)) {
+                gNmCaLastLoggedPanelHz = effHz;
+                gNmCaLastLoggedPeriodSec = effRefresh;
+                os_log(OS_LOG_DEFAULT,
+                       "NativeAdrenoMetalV2: nmv2-ca-pacing live %.3f ms (%{public}s hz=%u)",
+                       effRefresh * 1e3, source, effHz);
+            }
             const double due = start + effRefresh - 0.0005;
             const double ahead = start + 1.25 * effRefresh + 0.001;
             if (now < due) return due < grid ? due : grid;
@@ -3050,7 +3134,7 @@ static inline BOOL nm_v2_large_bo_pool_enabled(void) {
 static inline uint64_t nm_v2_owned_pool_max_single_bytes(uint32_t chipId) {
     // Erhai staging copies share this pool with ordinary mapped buffers. Do not
     // retain full-screen upload/readback BOs just because RAM exceeds 12 GiB.
-    return chipId != NM_ADRENO830_CHIP_ID && nm_v2_large_bo_pool_enabled()
+    return !NM_ADRENO_IS_A8XX(chipId) && nm_v2_large_bo_pool_enabled()
         ? (128ULL * 1024ULL * 1024ULL) : kNMV2OwnedPoolMaxSingleBytes;
 }
 static inline uint64_t nm_v2_owned_pool_max_bytes(void) {
@@ -4286,7 +4370,7 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
 // and a default sampler). A8XX lays texture and sampler descriptors out differently, so A830 keeps
 // all-zero null slots, as it ran on hardware, until an A8XX null descriptor is validated there.
 static inline void nm_v2_pack_null_tex_desc(uint32_t chipId, uint32_t out[16]) {
-    if (chipId == NM_ADRENO830_CHIP_ID) {
+    if (NM_ADRENO_IS_A8XX(chipId)) {
         memset(out, 0, NM_A740_BINDLESS_DESC_BYTES);
         return;
     }
@@ -4294,7 +4378,7 @@ static inline void nm_v2_pack_null_tex_desc(uint32_t chipId, uint32_t out[16]) {
 }
 
 static inline void nm_v2_pack_null_smp_desc(uint32_t chipId, uint32_t out[16]) {
-    if (chipId == NM_ADRENO830_CHIP_ID) {
+    if (NM_ADRENO_IS_A8XX(chipId)) {
         memset(out, 0, NM_A740_BINDLESS_DESC_BYTES);
         return;
     }
@@ -15007,7 +15091,7 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
         ((bpr & 63u) != 0u) || (((parentRes.gpu_va + (uint64_t)offset) & 63ULL) != 0ULL);
     // Only a read-only client raster can use a shadow on Gen8. Writable buffer
     // views must alias the original bytes, including writes through other views.
-    if (needsAlignShadow && nm_v2_device_chip_id(_device, _backendBox) == NM_ADRENO830_CHIP_ID &&
+    if (needsAlignShadow && NM_ADRENO_IS_A8XX(nm_v2_device_chip_id(_device, _backendBox)) &&
         !(_isHostImport && _isGpuRo && parentRes.cpu_ptr &&
           !(desc.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)))) {
         nm_v2_oslog_err("buf.newLinearTex -> nil (A830 unaligned view needs a read-only client raster mtlFmt=%lu %lux%lu "
@@ -40536,7 +40620,7 @@ static inline Class nm_v2_device_superclass(void) {
     const uint64_t pageBase = ((uint64_t)addr) & ~pageMask;
     const uint64_t headSlack = (uint64_t)addr - pageBase;
     // Erhai accepts sub-page imports at halfword offsets; lengths remain byte-granular.
-    if ((addr & 1u) && nm_v2_state_chip_id(st) == NM_ADRENO830_CHIP_ID) return nil;
+    if ((addr & 1u) && NM_ADRENO_IS_A8XX(nm_v2_state_chip_id(st))) return nil;
     if ((uint64_t)length > UINT32_MAX - headSlack - pageMask) {
         return nil;
     }
@@ -45985,7 +46069,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     // (on A740 a7xx_gen2, full_regs > 12 MUST stay THREAD64 — never override to THREAD128!).
     // Adreno 830 (gen8) has no double threadsize and the pm4 emitter refuses a THREAD128 compute
     // pipeline there, so neither the reflection nor the full_regs <= 12 fallback applies.
-    pso->_threadsizeMode = (nm_v2_state_chip_id(st) == NM_ADRENO830_CHIP_ID) ? 0u
+    pso->_threadsizeMode = NM_ADRENO_IS_A8XX(nm_v2_state_chip_id(st)) ? 0u
         : isAirCompiled
         ? ((fn->_shaderFlags & (1u << 1)) ? 1u : 0u)
         : ((fn->_shaderFlags & (1u << 1)) ? 1u : (fn->_fullRegs <= 12u ? 1u : 0u));

@@ -1499,7 +1499,8 @@ static NmEmitStatus emit_sysmem_render_pass_begin_mrt_for(IbWriter &writer, cons
     // Canonical A740 Sysmem CCU layout (0x180000 FULL, matching Mesa tu_cmd_buffer.cc:660-678,
     // gmem_a740.cpp:1840, and 360/360 golden Sysmem captures — NEVER GMEM carveout 0x2f4000!);
     // A8XX uses the Adreno 830 sysmem carve-outs (chip_gmem.hpp).
-    const auto ccu_cache = nm::pm4::rb_ccu_cache_cntl<CHIP>(false, 0x180000u, CCU_CACHE_SIZE_FULL);
+    const auto ccu_cache = nm::pm4::rb_ccu_cache_cntl<CHIP>(false, 0x180000u, CCU_CACHE_SIZE_FULL,
+                                                            writer.chip_id());
     // All targets in SYSMEM (golden sub1:3077 RB_BUFFER_CNTL = 0x3ff).
     const auto buf_cntl = RB_BUFFER_CNTL(
         CHIP,

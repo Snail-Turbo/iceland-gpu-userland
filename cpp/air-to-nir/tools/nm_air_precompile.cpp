@@ -396,6 +396,8 @@ int main(int argc, char **argv) {
                 chip_id = NM_AIR_CHIP_ADRENO_750;
             } else if (std::strcmp(c, "a830") == 0 || std::strcmp(c, "A830") == 0 || std::strcmp(c, "830") == 0) {
                 chip_id = NM_AIR_CHIP_ADRENO_830;
+            } else if (std::strcmp(c, "a840") == 0 || std::strcmp(c, "A840") == 0 || std::strcmp(c, "840") == 0) {
+                chip_id = NM_AIR_CHIP_ADRENO_840;
             } else {
                 char *endp = nullptr;
                 const unsigned long parsed = std::strtoul(c, &endp, 0);

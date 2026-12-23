@@ -2914,9 +2914,11 @@ NmEmitStatus IbWriter::emit_a8xx_static_regs() {
 
     // 4. Sysmem GMEM carve-outs: emit_rb_ccu_cntl<A8XX>(sysmem) + emit_vpc_attr_buf<A8XX>(sysmem)
     //    (Adreno 830 offsets, chip_gmem.hpp).
-    st = emit_reg32(nm::pm4::rb_ccu_cache_cntl<CHIP>(false, 0u, CCU_CACHE_SIZE_FULL));
+    const uint32_t chip_id = limits_.chip_id;
+    st = emit_reg32(nm::pm4::rb_ccu_cache_cntl<CHIP>(false, 0u, CCU_CACHE_SIZE_FULL, chip_id));
     if (st != NM_EMIT_OK) return st;
-    const auto vpc_bufs = nm::pm4::vpc_gmem_buf_regs<CHIP>(nm::pm4::kA830SysmemCache);
+    const auto vpc_bufs = nm::pm4::vpc_gmem_buf_regs<CHIP>(
+        nm::pm4::gmem_cache_config_for_chip(chip_id, false));
     for (const auto &r : vpc_bufs) {
         st = emit_reg32(r);
         if (st != NM_EMIT_OK) return st;
@@ -2944,7 +2946,8 @@ NmEmitStatus IbWriter::emit_a750_vpc_attr_buf_for(bool gmem, bool already_both_t
     }
     if constexpr (CHIP >= A8XX) {
         // Attribute, position and BV position buffers, in Turnip's CRB order.
-        const auto regs = nm::pm4::vpc_gmem_buf_regs<CHIP>(nm::pm4::gmem_cache_config<CHIP>(gmem));
+        const auto regs = nm::pm4::vpc_gmem_buf_regs<CHIP>(
+            nm::pm4::gmem_cache_config_for_chip(limits_.chip_id, gmem));
         std::pair<uint32_t, uint32_t> bunch[nm::pm4::kVpcGmemBufRegCount];
         for (size_t i = 0; i < nm::pm4::kVpcGmemBufRegCount; i++) {
             bunch[i] = {regs[i].reg, static_cast<uint32_t>(regs[i].value)};

@@ -273,6 +273,7 @@ unsigned nm_air_expected_gen(uint32_t chip_id) {
     case NM_AIR_CHIP_ADRENO_750:
         return 7;
     case NM_AIR_CHIP_ADRENO_830:
+    case NM_AIR_CHIP_ADRENO_840:
         return 8;
     default:
         return 0;
@@ -444,7 +445,7 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         apply_gfx_const_partition(ctx->ir3_gfx);
         apply_gfx_const_partition(ctx->ir3_gfx_safe);
     }
-    if (chip_id == NM_AIR_CHIP_ADRENO_830) {
+    if (chip_id == NM_AIR_CHIP_ADRENO_830 || chip_id == NM_AIR_CHIP_ADRENO_840) {
         // IR3 budgets variable-size barrier kernels for the worst-case group.
         // Metal exposes a per-PSO limit, so allow the full r0..r47 file instead
         // of spilling to fit 16 waves. The no-SALU compiler only sees fixed 1x1x1.

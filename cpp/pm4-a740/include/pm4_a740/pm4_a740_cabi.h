@@ -31,7 +31,7 @@ extern "C" {
  * 3-slice gen8 LRZ layout at 3392x2400 ~716 KiB and 4096^2 ~1.16 MiB);
  * A740 uses 12 slots x 512 KiB = 6 MiB. */
 static inline uint32_t nm_pm4_lrz_active_slots(uint32_t chip_id) {
-    return (chip_id == NM_ADRENO750_CHIP_ID || chip_id == NM_ADRENO830_CHIP_ID) ? 8u : 12u;
+    return (chip_id == NM_ADRENO750_CHIP_ID || NM_ADRENO_IS_A8XX(chip_id)) ? 8u : 12u;
 }
 
 typedef struct NmPm4LrzSlot {

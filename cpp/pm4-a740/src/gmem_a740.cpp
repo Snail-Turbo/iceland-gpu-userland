@@ -1550,16 +1550,21 @@ NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
     const uint32_t tile_align_h = NM_A740_TILE_ALIGN_H;
     const uint32_t gmem_align = (1u << block_align_shift) * tile_align_w * tile_align_h;
     static_assert(nm::pm4::kA830GmemBytes == NM_A830_GMEM_TOTAL_BYTES &&
-                      nm::pm4::kA830GmemTileBytes == NM_A830_GMEM_USABLE_BYTES,
-                  "gmem_a740.h A830 GMEM constants must match chip_gmem.hpp carve-outs");
+                      nm::pm4::kA830GmemTileBytes == NM_A830_GMEM_USABLE_BYTES &&
+                      nm::pm4::kA840GmemBytes == NM_A840_GMEM_TOTAL_BYTES &&
+                      nm::pm4::kA840GmemTileBytes == NM_A840_GMEM_USABLE_BYTES,
+                  "gmem_a740.h A830/A840 GMEM constants must match chip_gmem.hpp carve-outs");
     const uint32_t usable_gmem_bytes =
-        (chip_id == NM_ADRENO830_CHIP_ID)   ? NM_A830_GMEM_USABLE_BYTES
+        (chip_id == NM_ADRENO840_CHIP_ID)   ? NM_A840_GMEM_USABLE_BYTES
+        : (chip_id == NM_ADRENO830_CHIP_ID) ? NM_A830_GMEM_USABLE_BYTES
         : (chip_id == NM_ADRENO750_CHIP_ID) ? NM_A750_GMEM_USABLE_BYTES
                                             : NM_A740_GMEM_USABLE_BYTES;
     const uint32_t tile_max_w =
-        (chip_id == NM_ADRENO830_CHIP_ID) ? NM_A830_TILE_MAX_W : NM_A740_TILE_MAX_W;
+        (chip_id == NM_ADRENO840_CHIP_ID)   ? NM_A840_TILE_MAX_W
+        : (chip_id == NM_ADRENO830_CHIP_ID) ? NM_A830_TILE_MAX_W : NM_A740_TILE_MAX_W;
     const uint32_t tile_max_h =
-        (chip_id == NM_ADRENO830_CHIP_ID) ? NM_A830_TILE_MAX_H : NM_A740_TILE_MAX_H;
+        (chip_id == NM_ADRENO840_CHIP_ID)   ? NM_A840_TILE_MAX_H
+        : (chip_id == NM_ADRENO830_CHIP_ID) ? NM_A830_TILE_MAX_H : NM_A740_TILE_MAX_H;
     uint32_t gmem_blocks = usable_gmem_bytes / gmem_align;
 
     uint32_t rem_cpp = cpp_total;
@@ -1822,7 +1827,8 @@ static NmEmitStatus emit_gmem_pass_preamble_for(IbWriter &writer,
         const uint32_t gmem_ccu_offset =
             writer.is_a750() ? NM_A750_GMEM_COLOR_CCU_OFFSET : NM_A740_GMEM_COLOR_CCU_OFFSET;
         const auto ccu_cache =
-            nm::pm4::rb_ccu_cache_cntl<CHIP>(true, gmem_ccu_offset, CCU_CACHE_SIZE_EIGHTH);
+            nm::pm4::rb_ccu_cache_cntl<CHIP>(true, gmem_ccu_offset, CCU_CACHE_SIZE_EIGHTH,
+                                             writer.chip_id());
         st = writer.emit_reg32(ccu_cache);
         if (st != NM_EMIT_OK) return st;
     }
@@ -2308,7 +2314,7 @@ bool plan_gmem_vsc_pipes(const NmA740GmemTilePlan &plan,
                          uint32_t vsc_bo_bytes,
                          uint32_t chip_id) {
     out_vsc = {};
-    const bool is_gen3_vsc = (chip_id == NM_ADRENO750_CHIP_ID || chip_id == NM_ADRENO830_CHIP_ID);
+    const bool is_gen3_vsc = (chip_id == NM_ADRENO750_CHIP_ID || NM_ADRENO_IS_A8XX(chip_id));
     const uint32_t min_bo_bytes = is_gen3_vsc ? NM_A750_VSC_MIN_BO_BYTES : NM_A740_VSC_MIN_BO_BYTES;
     if (plan.tile_count_x == 0u || plan.tile_count_y == 0u || plan.total_tiles < 2u ||
         vsc_bo_bytes < min_bo_bytes) {
@@ -3742,7 +3748,8 @@ static NmEmitStatus emit_gmem_pass_epilogue_for(IbWriter &writer) {
 
     // 3. Restore canonical SYSMEM bin/window/CCU state so any subsequent Sysmem pass or A2D blit
     //    never inherits stale GMEM tile offsets or BINW/BINH.
-    const auto ccu_sys = nm::pm4::rb_ccu_cache_cntl<CHIP>(false, 0x180000u, CCU_CACHE_SIZE_FULL);
+    const auto ccu_sys = nm::pm4::rb_ccu_cache_cntl<CHIP>(false, 0x180000u, CCU_CACHE_SIZE_FULL,
+                                                          writer.chip_id());
     const auto buf_sys = RB_BUFFER_CNTL(
         CHIP,
         .z_sysmem = true,

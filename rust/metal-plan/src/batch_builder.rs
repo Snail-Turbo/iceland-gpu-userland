@@ -9972,12 +9972,13 @@ fn single_draw_load_store_prefers_sysmem(
 ) -> bool {
     use native_metal_schema::{
         attachment_flags, ImageLayout, PixelFormat, ADRENO750_CHIP_ID, ADRENO830_CHIP_ID,
+        ADRENO840_CHIP_ID,
     };
     if samples != 1 {
         return false;
     }
     let is_a750 = chip_id == ADRENO750_CHIP_ID;
-    let is_a830 = chip_id == ADRENO830_CHIP_ID;
+    let is_a830 = chip_id == ADRENO830_CHIP_ID || chip_id == ADRENO840_CHIP_ID;
     // Mesa Turnip tu_autotune (BANDWIDTH): on Adreno 750 (3 MiB Color CCU) and Adreno 830
     // (6 x 128 KiB = 768 KiB Color CCU), a 1-draw multi-tile color-only pass (no DS, no MSAA,
     // no resolve, no FB-fetch, MRT 1..=4, StoreAction::Store, LoadAction::DontCare/Load) writes

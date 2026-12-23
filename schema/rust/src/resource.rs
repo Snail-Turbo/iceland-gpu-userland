@@ -5,22 +5,30 @@ pub const ADRENO740_CHIP_ID: u32 = 0x4305_0A01;
 pub const ADRENO750_CHIP_ID: u32 = 0x4305_1401;
 /// Adreno 830 (SM8750): Mesa `FD830`, `CHIP.A8XX`; the id KGSL and the UniXNU/erhai kernels report.
 pub const ADRENO830_CHIP_ID: u32 = 0x4405_0001;
+/// Adreno 840 (SM8850, `a8xx_gen2`): Mesa FD840 `0xffff44050A31`, the id our TB323FU kernel reports.
+pub const ADRENO840_CHIP_ID: u32 = 0x4405_0A31;
 
 /// Hardware generation (Mesa `fd_dev_info::chip`) of a chip this tree knows, or `None`.
 #[inline]
 pub const fn adreno_chip_generation(chip_id: u32) -> Option<u32> {
     match chip_id {
         ADRENO740_CHIP_ID | ADRENO750_CHIP_ID => Some(7),
-        ADRENO830_CHIP_ID => Some(8),
+        ADRENO830_CHIP_ID | ADRENO840_CHIP_ID => Some(8),
         _ => None,
     }
 }
 
 /// Chips the PM4 emitter drives end to end. Adreno 830 is known (`adreno_chip_generation`) but
-/// stays out until the A8XX register layout is emitted.
+/// stays out until the A8XX register layout is emitted; A840 is driven on TB323FU.
 #[inline]
 pub const fn is_supported_adreno_chip(chip_id: u32) -> bool {
-    chip_id == ADRENO740_CHIP_ID || chip_id == ADRENO750_CHIP_ID
+    chip_id == ADRENO740_CHIP_ID || chip_id == ADRENO750_CHIP_ID || chip_id == ADRENO840_CHIP_ID
+}
+
+/// Gen8 (A8XX) chips: A830 and A840 share the A8XX register/descriptor layout.
+#[inline]
+pub const fn is_a8xx_adreno_chip(chip_id: u32) -> bool {
+    chip_id == ADRENO830_CHIP_ID || chip_id == ADRENO840_CHIP_ID
 }
 pub const ADRENO740_GMEM_BASE: u64 = 0x0000_0000_0100_0000;
 pub const ADRENO740_GMEM_BYTES: u32 = 3_145_728;
@@ -36,6 +44,44 @@ pub const ADRENO740_MACROTILE_MODE: u32 = 1;
 pub const ADRENO740_LINEAR_ALIGN_BGRA8: u32 = 256;
 pub const ADRENO740_LINEAR_ALIGN_RGBA16F: u32 = 512;
 pub const ADRENO740_PAGE_BYTES: u32 = 4096;
+
+pub const ADRENO830_GMEM_BASE: u64 = 0x0000_0000_0400_0000;
+pub const ADRENO830_GMEM_BYTES: u32 = 12 * 1024 * 1024;
+pub const ADRENO830_GMEM_USABLE_BYTES: u32 = 0x009C_C000;
+pub const ADRENO830_UCHE_TRAP_BASE: u64 = 0x0001_FFFF_FFFF_F000;
+pub const ADRENO830_VA_START_DEFAULT: u64 = 0x0000_0001_0000_0000;
+pub const ADRENO830_VA_SIZE_DEFAULT: u64 = 0x0000_0001_0000_0000;
+pub const ADRENO830_NUM_CCU: u32 = 6;
+pub const ADRENO830_NUM_SLICES: u32 = 3;
+pub const ADRENO830_TILE_ALIGN_W: u32 = 96;
+pub const ADRENO830_TILE_ALIGN_H: u32 = 32;
+pub const ADRENO830_TILE_MAX_W: u32 = 16416;
+pub const ADRENO830_TILE_MAX_H: u32 = 16384;
+pub const ADRENO830_UBWC_VERSION: u32 = 5;
+pub const ADRENO830_HIGHEST_BANK_BIT: u32 = 16;
+pub const ADRENO830_UBWC_SWIZZLE: u32 = 6;
+pub const ADRENO830_MACROTILE_MODE: u32 = 1;
+pub const ADRENO830_REG_SIZE_VEC4: u32 = 96;
+pub const ADRENO830_PAGE_BYTES: u32 = 4096;
+
+pub const ADRENO840_GMEM_BASE: u64 = 0x0000_0000_0400_0000;
+pub const ADRENO840_GMEM_BYTES: u32 = 18 * 1024 * 1024;
+pub const ADRENO840_GMEM_USABLE_BYTES: u32 = 0x00FC_C000;
+pub const ADRENO840_UCHE_TRAP_BASE: u64 = 0x0001_FFFF_FFFF_F000;
+pub const ADRENO840_VA_START_DEFAULT: u64 = 0x0000_0001_0000_0000;
+pub const ADRENO840_VA_SIZE_DEFAULT: u64 = 0x0000_0001_0000_0000;
+pub const ADRENO840_NUM_CCU: u32 = 6;
+pub const ADRENO840_NUM_SLICES: u32 = 3;
+pub const ADRENO840_TILE_ALIGN_W: u32 = 96;
+pub const ADRENO840_TILE_ALIGN_H: u32 = 32;
+pub const ADRENO840_TILE_MAX_W: u32 = 16416;
+pub const ADRENO840_TILE_MAX_H: u32 = 16384;
+pub const ADRENO840_UBWC_VERSION: u32 = 6;
+pub const ADRENO840_HIGHEST_BANK_BIT: u32 = 16;
+pub const ADRENO840_UBWC_SWIZZLE: u32 = 6;
+pub const ADRENO840_MACROTILE_MODE: u32 = 1;
+pub const ADRENO840_REG_SIZE_VEC4: u32 = 128;
+pub const ADRENO840_PAGE_BYTES: u32 = 4096;
 
 pub const GOP_SCANOUT_WIDTH: u32 = 3048;
 pub const GOP_SCANOUT_HEIGHT: u32 = 2032;
@@ -323,12 +369,15 @@ mod tests {
         assert_eq!(adreno_chip_generation(ADRENO740_CHIP_ID), Some(7));
         assert_eq!(adreno_chip_generation(ADRENO750_CHIP_ID), Some(7));
         assert_eq!(adreno_chip_generation(ADRENO830_CHIP_ID), Some(8));
+        assert_eq!(adreno_chip_generation(ADRENO840_CHIP_ID), Some(8));
         assert_eq!(adreno_chip_generation(0), None);
         assert_eq!(adreno_chip_generation(0xffff_4405_0000u64 as u32), None);
 
         assert!(is_supported_adreno_chip(ADRENO740_CHIP_ID));
         assert!(is_supported_adreno_chip(ADRENO750_CHIP_ID));
         assert!(!is_supported_adreno_chip(ADRENO830_CHIP_ID));
+        assert!(is_supported_adreno_chip(ADRENO840_CHIP_ID));
+        assert!(is_a8xx_adreno_chip(ADRENO840_CHIP_ID));
         assert!(!is_supported_adreno_chip(0));
     }
 }

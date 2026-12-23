@@ -11172,7 +11172,8 @@ fn batch_commit_impl(
                     }
                 });
                 let is_gen3_vsc = d.chip_id == native_metal_schema::ADRENO750_CHIP_ID
-                    || d.chip_id == native_metal_schema::ADRENO830_CHIP_ID;
+                    || d.chip_id == native_metal_schema::ADRENO830_CHIP_ID
+                    || d.chip_id == native_metal_schema::ADRENO840_CHIP_ID;
                 let vsc_disabled = if vsc_override >= 0 {
                     vsc_override != 0
                 } else {
@@ -21219,6 +21220,7 @@ mod tests {
 pub(crate) const fn lrz_scratch_config_for_chip(chip_id: u32) -> (u64, usize) {
     if chip_id == native_metal_schema::ADRENO750_CHIP_ID
         || chip_id == native_metal_schema::ADRENO830_CHIP_ID
+        || chip_id == native_metal_schema::ADRENO840_CHIP_ID
     {
         (12 * 1024 * 1024, 8)
     } else {
