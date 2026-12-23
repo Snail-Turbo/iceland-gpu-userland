@@ -4977,7 +4977,8 @@ private:
         return (nc == 1) ? lanes[0] : nir_vec(&b_, lanes, nc);
     }
 
-    bool lower_load(const PointerRef &ptr, uint32_t res_tid, uint32_t align, AirVal &out, uint32_t load_val_id = 0u) {
+    bool lower_load(const PointerRef &ptr, uint32_t res_tid, uint32_t align, AirVal &out,
+                    uint32_t load_val_id = 0u, bool atomic_access = false) {
         if (!bf16_lowering_enabled() && type_uses_bfloat(res_tid)) {
             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat type (BF16 lowering not implemented)");
         }
@@ -5480,11 +5481,13 @@ private:
                 (!(ptr.access & NM_AIR_ACCESS_WRITE)) &&
                 (!module_has_device_writes_ ||
                  ((cfg_ro_direct_dev_mask_ & (1u << ptr.metal_index)) != 0u));
-            const enum gl_access_qualifier gacc = (ptr.is_constant_space || is_ro_direct_ga)
-                ? static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)
-                : (!(ptr.access & NM_AIR_ACCESS_WRITE)
-                       ? static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE)
-                       : static_cast<enum gl_access_qualifier>(0));
+            const enum gl_access_qualifier gacc = atomic_access
+                ? static_cast<enum gl_access_qualifier>(ACCESS_COHERENT | ACCESS_VOLATILE)
+                : ((ptr.is_constant_space || is_ro_direct_ga)
+                       ? static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)
+                       : (!(ptr.access & NM_AIR_ACCESS_WRITE)
+                              ? static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE)
+                              : static_cast<enum gl_access_qualifier>(0)));
             nir_def *v = nullptr;
             if (nc <= 4u) {
                 struct _nir_load_global_indices gidx{};
@@ -5592,7 +5595,11 @@ private:
                 !ptr.is_promoted_lsu_ssbo &&
                 ((ptr.address_space == 2u) || ptr.is_promoted_tp_argbuf ||
                  !module_has_device_writes_ || is_cfg_ro_direct);
-            if (ptr.is_promoted_lsu_ssbo) {
+            if (atomic_access) {
+                // Atomic memory participates in cross-invocation ordering. Do not route it
+                // through the reorderable TP path or allow a stale TP L1 value to satisfy it.
+                idx.access = static_cast<enum gl_access_qualifier>(ACCESS_COHERENT | ACCESS_VOLATILE);
+            } else if (ptr.is_promoted_lsu_ssbo) {
                 // TP-saturated Fragment shader promoted SSBO: omit ACCESS_CAN_REORDER and tag
                 // ACCESS_COHERENT so Mesa ir3 routes through LSU `ldib.b.untyped.1d.*` (hardware
                 // bounds-checked via t# SSBO descriptor, executing in parallel with saturated TP).
@@ -5699,6 +5706,9 @@ private:
             nir_def *sh_off = threadgroup_offset(ptr, off);
             struct _nir_load_shared_indices idx{};
             idx.base = 0;
+            if (atomic_access) {
+                idx.access = static_cast<enum gl_access_qualifier>(ACCESS_COHERENT | ACCESS_VOLATILE);
+            }
             idx.align_mul = eff_align;
             idx.align_offset = 0;
             nir_def *v = _nir_build_load_shared(&b_, nc, load_bs, sh_off, idx);
@@ -5712,7 +5722,7 @@ private:
             if (eval_const_bool(ptr.sel_cond, bv)) {
                 PointerRef chosen = bv ? *ptr.sel_true : *ptr.sel_false;
                 chosen.byte_offset = off;
-                return lower_load(chosen, res_tid, align, out);
+                return lower_load(chosen, res_tid, align, out, 0u, atomic_access);
             }
             const bool t_dead = ptr_tree_is_dead_or_null(*ptr.sel_true);
             const bool f_dead = ptr_tree_is_dead_or_null(*ptr.sel_false);
@@ -5728,21 +5738,21 @@ private:
                 // Fall through to honest failure below
             } else if (t_ok && !f_ok && !f_dead) {
                 tp.byte_offset = off;
-                return lower_load(tp, res_tid, align, out);
+                return lower_load(tp, res_tid, align, out, 0u, atomic_access);
             } else if (f_ok && !t_ok && !t_dead) {
                 fp_p.byte_offset = off;
-                return lower_load(fp_p, res_tid, align, out);
+                return lower_load(fp_p, res_tid, align, out, 0u, atomic_access);
             } else {
                 nir_variable *tmp = create_temp_var(glsl_type_for(res_tid), "sel_ld");
                 tp.byte_offset = off;
                 fp_p.byte_offset = off;
                 nir_if *nif = nir_push_if(&b_, ptr.sel_cond);
                 AirVal tv = t_ok ? AirVal{} : make_zero_val(res_tid);
-                if (t_ok && !lower_load(tp, res_tid, align, tv)) return false;
+                if (t_ok && !lower_load(tp, res_tid, align, tv, 0u, atomic_access)) return false;
                 if (tv.ssa) nir_store_var(&b_, tmp, tv.ssa, (1u << tv.ssa->num_components) - 1u);
                 nir_push_else(&b_, nif);
                 AirVal fv = f_ok ? AirVal{} : make_zero_val(res_tid);
-                if (f_ok && !lower_load(fp_p, res_tid, align, fv)) return false;
+                if (f_ok && !lower_load(fp_p, res_tid, align, fv, 0u, atomic_access)) return false;
                 if (fv.ssa) nir_store_var(&b_, tmp, fv.ssa, (1u << fv.ssa->num_components) - 1u);
                 nir_pop_if(&b_, nif);
                 out.ssa = nir_load_var(&b_, tmp);
@@ -5835,7 +5845,7 @@ private:
         }
     }
 
-    bool lower_store(const PointerRef &ptr, const AirVal &val, uint32_t align) {
+    bool lower_store(const PointerRef &ptr, const AirVal &val, uint32_t align, bool atomic_access = false) {
         if (!bf16_lowering_enabled() && type_uses_bfloat(val.type_id)) {
             return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat type (BF16 lowering not implemented)");
         }
@@ -6055,6 +6065,9 @@ private:
             if (nc <= 4u) {
                 struct _nir_store_global_indices gidx{};
                 gidx.write_mask = wrmask;
+                if (atomic_access) {
+                    gidx.access = static_cast<enum gl_access_qualifier>(ACCESS_COHERENT | ACCESS_VOLATILE);
+                }
                 gidx.align_mul = eff_align;
                 gidx.align_offset = 0;
                 _nir_build_store_global(&b_, sv, addr, gidx);
@@ -6067,6 +6080,9 @@ private:
                     nir_def *cv = (chunk == 1) ? clanes[0] : nir_vec(&b_, clanes, chunk);
                     struct _nir_store_global_indices gidx{};
                     gidx.write_mask = (1u << chunk) - 1u;
+                    if (atomic_access) {
+                        gidx.access = static_cast<enum gl_access_qualifier>(ACCESS_COHERENT | ACCESS_VOLATILE);
+                    }
                     gidx.align_mul = eff_align;
                     gidx.align_offset = 0;
                     _nir_build_store_global(&b_, cv, caddr, gidx);
@@ -6140,6 +6156,9 @@ private:
                                : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
             struct _nir_store_ssbo_indices idx{};
             idx.write_mask = wrmask;
+            if (atomic_access) {
+                idx.access = static_cast<enum gl_access_qualifier>(ACCESS_COHERENT | ACCESS_VOLATILE);
+            }
             idx.align_mul = eff_align;
             idx.align_offset = 0;
             _nir_build_store_ssbo(&b_, sv, buf, off, idx);
@@ -6150,6 +6169,9 @@ private:
             struct _nir_store_shared_indices idx{};
             idx.base = 0;
             idx.write_mask = wrmask;
+            if (atomic_access) {
+                idx.access = static_cast<enum gl_access_qualifier>(ACCESS_COHERENT | ACCESS_VOLATILE);
+            }
             idx.align_mul = eff_align;
             idx.align_offset = 0;
             _nir_build_store_shared(&b_, sv, sh_off, idx);
@@ -6160,7 +6182,7 @@ private:
             if (eval_const_bool(ptr.sel_cond, bv)) {
                 PointerRef chosen = bv ? *ptr.sel_true : *ptr.sel_false;
                 chosen.byte_offset = off;
-                return lower_store(chosen, val, align);
+                return lower_store(chosen, val, align, atomic_access);
             }
             const bool t_writable = ptr_tree_has_writable_leaf(*ptr.sel_true);
             const bool f_writable = ptr_tree_has_writable_leaf(*ptr.sel_false);
@@ -6178,10 +6200,10 @@ private:
             ++dynamic_cf_depth_;
             nir_if *nif = nir_push_if(&b_, ptr.sel_cond);
             bool ok = true;
-            if (t_writable) ok = lower_store(tp, val, align);
+            if (t_writable) ok = lower_store(tp, val, align, atomic_access);
             if (f_writable) {
                 nir_push_else(&b_, nif);
-                if (ok) ok = lower_store(fp_p, val, align);
+                if (ok) ok = lower_store(fp_p, val, align, atomic_access);
             }
             nir_pop_if(&b_, nif);
             --dynamic_cf_depth_;
@@ -8031,12 +8053,12 @@ private:
             return true;
         }
         if (starts_with(name, "air.store.device_coherent.") && args.size() >= 2) {
-            if (args[0].is_ptr) return lower_store(args[0].ptr, args[1], 4);
-            if (args[1].is_ptr) return lower_store(args[1].ptr, args[0], 4);
+            if (args[0].is_ptr) return lower_store(args[0].ptr, args[1], 4, true);
+            if (args[1].is_ptr) return lower_store(args[1].ptr, args[0], 4, true);
             return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing pointer");
         }
         if (starts_with(name, "air.load.device_coherent.") && !args.empty() && args[0].is_ptr) {
-            return lower_load(args[0].ptr, inst.type_id, 4, out);
+            return lower_load(args[0].ptr, inst.type_id, 4, out, 0u, true);
         }
         if ((starts_with(name, "llvm.fshl.") || starts_with(name, "llvm.fshr.")) &&
             args.size() >= 3 && args[0].ssa && args[1].ssa && args[2].ssa) {
@@ -8063,10 +8085,10 @@ private:
             }
             const PointerRef &ptr = args[0].ptr;
             if (contains(name, ".load.")) {
-                return lower_load(ptr, inst.type_id, 4, out);
+                return lower_load(ptr, inst.type_id, 4, out, 0u, true);
             }
             if (contains(name, ".store.") && args.size() >= 2) {
-                return lower_store(ptr, args[1], 4);
+                return lower_store(ptr, args[1], 4, true);
             }
             if (contains(name, ".cmpxchg.") && args.size() >= 3 && args[2].ssa) {
                 if (args[1].ssa) {
