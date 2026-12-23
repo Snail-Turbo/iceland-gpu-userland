@@ -21204,6 +21204,10 @@ mod tests {
             lrz_scratch_config_for_chip(native_metal_schema::ADRENO830_CHIP_ID),
             (12 * 1024 * 1024, 8)
         );
+        assert_eq!(
+            lrz_scratch_config_for_chip(native_metal_schema::ADRENO840_CHIP_ID),
+            (12 * 1024 * 1024, 8)
+        );
         // Verify per-slot capacity fits A830 3-slice LRZ for 4096x4096 (1,212,224 B < 1.5 MiB).
         let (total, slots) = lrz_scratch_config_for_chip(native_metal_schema::ADRENO830_CHIP_ID);
         assert!(total / (slots as u64) >= 1_212_224);

@@ -6328,15 +6328,18 @@ mod tests {
             decide_render_mode_for_pass_mrt_for_chip, gmem_usable_bytes_for_chip,
             tile_max_for_chip, RenderModeDecision, ADRENO740_GMEM_USABLE_BYTES,
             ADRENO750_GMEM_USABLE_BYTES, ADRENO830_GMEM_USABLE_BYTES, ADRENO830_TILE_MAX_H,
-            ADRENO830_TILE_MAX_W,
+            ADRENO830_TILE_MAX_W, ADRENO840_GMEM_USABLE_BYTES, ADRENO840_TILE_MAX_H,
+            ADRENO840_TILE_MAX_W,
         };
-        use native_metal_schema::{ADRENO750_CHIP_ID, ADRENO830_CHIP_ID};
+        use native_metal_schema::{ADRENO750_CHIP_ID, ADRENO830_CHIP_ID, ADRENO840_CHIP_ID};
 
         assert_eq!(gmem_usable_bytes_for_chip(ADRENO740_CHIP_ID), ADRENO740_GMEM_USABLE_BYTES);
         assert_eq!(gmem_usable_bytes_for_chip(ADRENO750_CHIP_ID), ADRENO750_GMEM_USABLE_BYTES);
         assert_eq!(gmem_usable_bytes_for_chip(ADRENO830_CHIP_ID), ADRENO830_GMEM_USABLE_BYTES);
+        assert_eq!(gmem_usable_bytes_for_chip(ADRENO840_CHIP_ID), ADRENO840_GMEM_USABLE_BYTES);
         assert_eq!(tile_max_for_chip(ADRENO740_CHIP_ID), (2016, 2032));
         assert_eq!(tile_max_for_chip(ADRENO830_CHIP_ID), (ADRENO830_TILE_MAX_W, ADRENO830_TILE_MAX_H));
+        assert_eq!(tile_max_for_chip(ADRENO840_CHIP_ID), (ADRENO840_TILE_MAX_W, ADRENO840_TILE_MAX_H));
 
         let mk_rt = |w: u32, h: u32| {
             let stride = ((w * 4) + 255) & !255;

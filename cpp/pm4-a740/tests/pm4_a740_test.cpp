@@ -10016,6 +10016,7 @@ void test_nm04a_unaligned_gmem_preload_sds_and_no_reloc_tables(const char *rd_sd
             assert(nm_pm4_a740_supports_chip(NM_ADRENO740_CHIP_ID) == 1u);
             assert(nm_pm4_a740_supports_chip(NM_ADRENO750_CHIP_ID) == 1u);
             assert(nm_pm4_a740_supports_chip(NM_ADRENO830_CHIP_ID) == (NM_PM4_ENABLE_A8XX ? 1u : 0u));
+            assert(nm_pm4_a740_supports_chip(NM_ADRENO840_CHIP_ID) == (NM_PM4_ENABLE_A8XX ? 1u : 0u));
             assert(nm_pm4_a740_supports_chip(0u) == 0u && nm_pm4_a740_supports_chip(0x12345678u) == 0u);
             assert((nm_pm4_a740_supports_chip(NM_ADRENO830_CHIP_ID) != 0u) == (st8 == NM_EMIT_OK));
         }
