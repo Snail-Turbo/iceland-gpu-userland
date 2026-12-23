@@ -1,0 +1,32 @@
+From: Elden NativeMetal Port <elden@local>
+Subject: [PATCH 2/4] ir3/array_to_ssa: follow chains of removed trivial PHIs
+
+A removed trivial PHI can resolve to another PHI that was subsequently
+removed. Follow the chain until a live definition is reached so IR3
+array-to-SSA conversion never leaves dangling references to dead PHIs.
+
+Reference: Elden Turnip r35b (turnip-r35b-a830-errata-and-fixes.patch)
+Pinned Mesa commit: 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+---
+ src/freedreno/ir3/ir3_array_to_ssa.c | 9 +++++----
+ 1 file changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/src/freedreno/ir3/ir3_array_to_ssa.c b/src/freedreno/ir3/ir3_array_to_ssa.c
+--- a/src/freedreno/ir3/ir3_array_to_ssa.c
++++ b/src/freedreno/ir3/ir3_array_to_ssa.c
+@@ -161,10 +161,11 @@ remove_trivial_phi(struct ir3_instruction *phi)
+ static struct ir3_register *
+ lookup_value(struct ir3_register *reg)
+ {
+-   if (!reg)
+-      return NULL;
+-   if (reg->instr->opc == OPC_META_PHI)
+-      return reg->instr->data;
++   /* A removed phi can resolve to another phi that was removed later, so
++    * follow the chain until we reach a definition that is kept.
++    */
++   while (reg && reg->instr->opc == OPC_META_PHI && reg->instr->data != reg)
++      reg = reg->instr->data;
+    return reg;
+ }
+ 
