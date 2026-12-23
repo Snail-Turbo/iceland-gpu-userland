@@ -2838,6 +2838,19 @@ static bool nm_v2_bootarg_set(const char *token) {
     return nm_v2_bootarg_token(args, token) != nullptr;
 }
 
+// S18 F-156 (opp 45b54b059e, PR 308, BSD-2-Clause-Patent, method only): on an out-of-memory failure of a Metal allocation
+// or an IOSurface import / create, reclaim everything idle (_oomReliefForSite:) and retry ONCE, but only when the reclaim
+// freed something (so a hopeless retry costs nothing). Built in (1); off: boot word nm-oomretry=0 or
+// NATIVE_METAL_DISABLE_OOMRETRY=1.
+static bool nm_v2_oomretry_on(void) {
+    static const bool on = []() {
+        const char *e = getenv("NATIVE_METAL_DISABLE_OOMRETRY");
+        if (e && e[0] == '1') return false;
+        return !nm_v2_bootarg_set("nm-oomretry=0");
+    }();
+    return on;
+}
+
 static std::atomic<uint64_t> gNmCaUpdateBeganNs{0};
 static std::atomic<uint64_t> gNmCaLastAskNs{0};
 static void (*gNmCaSetDebugOption)(unsigned, bool) = nullptr;
@@ -4124,6 +4137,7 @@ struct NMV2AirInFlightCompile {
 - (uint64_t)_trimExpiredOwnedTexBosAtNs:(uint64_t)nowNs;
 - (void)_purgeOwnedBoPoolForFault:(BOOL)faulted;
 - (void)_reclaimGpuMemoryForAllocFailure;
+- (BOOL)_oomReliefForSite:(const char *)site;
 - (void)_trackVolatileResource:(id)res;
 - (void)_untrackVolatileResource:(id)res;
 - (void)_untrackVolatileResource:(id)res expectedGen:(uint64_t)expectedGen;
@@ -5691,6 +5705,19 @@ static inline void nm_v2_pack_null_smp_desc(uint32_t chipId, uint32_t out[16]) {
                                               pageBase, effGpuAccess, &effGpuAccess, &rootInfo);
         }
     }
+    if (allocRc != NM_V2_OK && rootInfo.token_id == 0 &&
+        (allocRc == NM_V2_ERR_BACKEND || allocRc == NM_V2_ERR_PLAN) &&
+        [self _oomReliefForSite:"nocopy-import"]) {
+        // S18 F-156: one more retry after the full reclaim (see _oomReliefForSite:)
+        effGpuAccess = effectiveWantRo ? 1u : 3u;
+        rootInfo = NmV2ResourceInfo{};
+        allocRc = nm_v2_resource_alloc_ex(_dev, NM_RES_BUFFER, pinBytes, 4096,
+                                          NM_FMT_NONE, NM_LAYOUT_LINEAR,
+                                          (uint32_t)pinBytes, 1, (uint32_t)pinBytes,
+                                          pageBase, effGpuAccess, &effGpuAccess, &rootInfo);
+        os_log(nm_v2_os_log(), "nmv2-oomretry site=nocopy-import result=%{public}s",
+               allocRc == NM_V2_OK ? "ok" : "fail");
+    }
     [self _endNoCopyHostImportReservation:noCopyRes
                        failedRollbackInfo:(allocRc != NM_V2_OK && rootInfo.token_id != 0) ? &rootInfo : nullptr];
 
@@ -7148,6 +7175,26 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
     }
 }
 
+// S18 F-156: the one-shot relief for a failed allocation or import. YES = the caller should retry once (the switch is
+// on AND the reclaim lowered the device's allocated bytes or purged an idle IOSurface root); NO = do not retry, the
+// original failure stands. One census line per call (os_log "nmv2-oomretry"), so a run can count relief events and
+// whether the retry that followed worked.
+- (BOOL)_oomReliefForSite:(const char *)site {
+    if (!nm_v2_oomretry_on() || !_dev) return NO;
+    NmV2MemoryStats before{};
+    (void)nm_v2_device_memory_stats(_dev, &before);
+    const BOOL rootsPurged = [self _purgeIdleIoSurfaceRootsForFault:NO bumpEpoch:YES];
+    [self _reclaimGpuMemoryForAllocFailure];
+    NmV2MemoryStats after{};
+    (void)nm_v2_device_memory_stats(_dev, &after);
+    const uint64_t freedBytes = (before.allocated_bytes > after.allocated_bytes)
+                                    ? (before.allocated_bytes - after.allocated_bytes) : 0ULL;
+    const BOOL worthRetry = (freedBytes != 0ULL) || rootsPurged;
+    os_log(nm_v2_os_log(), "nmv2-oomretry site=%{public}s freed_kb=%llu roots_purged=%u retry=%u",
+           site ? site : "?", (unsigned long long)(freedBytes >> 10), (unsigned)rootsPurged, (unsigned)worthRetry);
+    return worthRetry;
+}
+
 - (NMV2IoSurfaceRoot *)_acquireIoSurfaceRootForDevice:(id<MTLDevice>)device
                                             iosurface:(IOSurfaceRef)iosurface
                                       pageAlignedBase:(uint64_t)pageAlignedBase
@@ -7635,6 +7682,21 @@ nmv2_ios_root_unlocked:
                 _dev, NM_RES_EXTERNAL_IOSURFACE, totalPinBytes, 4096, fmt, rootLayout,
                 width, height, bpr, pageAlignedBase, effGpuAccess, &effGpuAccess, &rootInfo);
         }
+    }
+    if (rc != NM_V2_OK && rootInfo.token_id == 0 &&
+        (rc == NM_V2_ERR_BACKEND || rc == NM_V2_ERR_PLAN) &&
+        [self _oomReliefForSite:"iosurface-import"]) {
+        // S18 F-156: the idle-root purge above was not enough; reclaim the pools too and retry ONCE more.
+        [_ioSurfaceRootCond lock];
+        importEpoch = _ioSurfaceCacheEpoch;
+        [_ioSurfaceRootCond unlock];
+        effGpuAccess = effWantRo ? 1u : 3u;
+        rootInfo = NmV2ResourceInfo{};
+        rc = nm_v2_resource_alloc_ex(
+            _dev, NM_RES_EXTERNAL_IOSURFACE, totalPinBytes, 4096, fmt, rootLayout,
+            width, height, bpr, pageAlignedBase, effGpuAccess, &effGpuAccess, &rootInfo);
+        os_log(nm_v2_os_log(), "nmv2-oomretry site=iosurface-import result=%{public}s",
+               rc == NM_V2_OK ? "ok" : "fail");
     }
     if (rc != NM_V2_OK) {
         if (rootInfo.token_id != 0) {
@@ -10498,6 +10560,11 @@ static io_connect_t nm_v2_device_gl_connect(NMV2DeviceState *st) {
         newSurfs[i] = IOSurfaceCreate((__bridge CFDictionaryRef)wcProps);
         if (!newSurfs[i]) {
             newSurfs[i] = IOSurfaceCreate((__bridge CFDictionaryRef)baseProps);
+        }
+        if (!newSurfs[i] && _st && [_st _oomReliefForSite:"gl-drawable-iosurface"]) {
+            // S18 F-156: one retry after the reclaim freed something
+            newSurfs[i] = IOSurfaceCreate((__bridge CFDictionaryRef)wcProps);
+            if (!newSurfs[i]) newSurfs[i] = IOSurfaceCreate((__bridge CFDictionaryRef)baseProps);
         }
         if (!newSurfs[i]) {
             dropNew();
@@ -41226,10 +41293,18 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         }();
         const BOOL isPriv3d = (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless);
         const uint32_t tex3dGpuMask = (isPriv3d && sPrivNonCohTex3d) ? 0x13u : 3u;
-        const int32_t arc = nm_v2_resource_alloc_ex(
+        int32_t arc = nm_v2_resource_alloc_ex(
             st->_dev, NM_RES_TEXTURE_2D, mipLayout.total_bo_bytes, 4096, fmt,
             chosen3dLayout, (uint32_t)desc.width, (uint32_t)desc.height, mipLayout.level_pitch[0],
             0, tex3dGpuMask, nullptr, &info);
+        if (arc != NM_V2_OK && [st _oomReliefForSite:"new-texture-3d-mips"]) {
+            // S18 F-156: this site had no reclaim at all; one retry when the relief freed something
+            info = NmV2ResourceInfo{};
+            arc = nm_v2_resource_alloc_ex(
+                st->_dev, NM_RES_TEXTURE_2D, mipLayout.total_bo_bytes, 4096, fmt,
+                chosen3dLayout, (uint32_t)desc.width, (uint32_t)desc.height, mipLayout.level_pitch[0],
+                0, tex3dGpuMask, nullptr, &info);
+        }
         if (arc != NM_V2_OK) {
             nm_v2_log_nil_tex("newTextureWithDescriptor:", "3d_mips_alloc_err", desc, fmt, arc, st->_dev);
             return nil;
