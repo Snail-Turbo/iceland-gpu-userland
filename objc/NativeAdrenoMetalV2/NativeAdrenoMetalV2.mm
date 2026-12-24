@@ -2971,12 +2971,10 @@ static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs) {
             prev, nowNs, std::memory_order_relaxed)) {
         return;
     }
-    const bool wantTriple = (access("/tmp/nm_disable_triple_buf", F_OK) != 0);
-    if (gNmCaSetDebugOption && gNmCaTripleBufOptIdx != ~0u &&
-        wantTriple != gNmCaTripleBufCur.load(std::memory_order_relaxed)) {
-        gNmCaSetDebugOption(gNmCaTripleBufOptIdx, wantTriple);
-        gNmCaTripleBufCur.store(wantTriple, std::memory_order_relaxed);
-    }
+    // Do NOT call CASetDebugOption from this hook: nextWakeupTime runs on the WindowServer main
+    // thread while it holds the CA WindowServer::Server mutex; CASetDebugOption posts a
+    // notification and the observer (CA::WindowServer::Server::debug_changed) takes the same
+    // non-recursive mutex, deadlocking WindowServer. Triple buffering is set once at startup.
     const bool disableFree = (access("/tmp/nm_disable_free_wakeup", F_OK) == 0);
     gNmCaFreeWakeupDisabled.store(disableFree, std::memory_order_relaxed);
 }
@@ -30148,14 +30146,35 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     // Phase 3 Layer 2: default to GMEM Binning & Resolve (breaking m2v's 0% GMEM wall).
     // Rust metal-plan safely auto-downgrades individual passes to SYSMEM ONLY when genuinely
     // ineligible (real self-feedback loop, unpadded external IOSurface, or missing approval).
-    // Diagnostic override: NATIVE_METAL_FORCE_SYSMEM=1.
-    static BOOL sForceSysmem = NO;
+    // Diagnostic override: NATIVE_METAL_FORCE_SYSMEM=1 (process env), or in
+    // WindowServer a live file toggle /tmp/nm_force_sysmem for drag/GPU A/B.
+    static std::atomic<BOOL> sEnvForceSysmem{NO};
     static dispatch_once_t sForceSysmemOnce;
     dispatch_once(&sForceSysmemOnce, ^{
         const char *env = getenv("NATIVE_METAL_FORCE_SYSMEM");
-        sForceSysmem = (env != nullptr && env[0] == '1');
+        sEnvForceSysmem.store((env != nullptr && env[0] == '1') ? YES : NO,
+                              std::memory_order_relaxed);
     });
-    rp.render_mode = sForceSysmem ? NM_RENDER_MODE_SYSMEM : NM_RENDER_MODE_GMEM;
+    static std::atomic<uint64_t> sForceSysmemCheckNs{0};
+    static std::atomic<BOOL> sForceSysmemFile{NO};
+    BOOL forceSysmem = sEnvForceSysmem.load(std::memory_order_relaxed);
+    if (!forceSysmem && nm_v2_is_window_server_proc()) {
+        const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        uint64_t next = sForceSysmemCheckNs.load(std::memory_order_relaxed);
+        if (nowNs >= next &&
+            sForceSysmemCheckNs.compare_exchange_strong(next, nowNs + 200000000ULL,
+                                                        std::memory_order_relaxed)) {
+            const BOOL on = (access("/tmp/nm_force_sysmem", F_OK) == 0) ? YES : NO;
+            if (on != sForceSysmemFile.load(std::memory_order_relaxed)) {
+                sForceSysmemFile.store(on, std::memory_order_relaxed);
+                os_log(nm_v2_os_log(),
+                       "nmv2-ws-force-sysmem %{public}s via /tmp/nm_force_sysmem",
+                       on ? "on" : "off");
+            }
+        }
+        forceSysmem = sForceSysmemFile.load(std::memory_order_relaxed);
+    }
+    rp.render_mode = forceSysmem ? NM_RENDER_MODE_SYSMEM : NM_RENDER_MODE_GMEM;
     rp.sample_count = 1;
     uint32_t passSampleCount = 0;
     uint32_t passApiSampleCount = 0;
