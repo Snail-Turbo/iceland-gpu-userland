@@ -11223,6 +11223,206 @@ static void nm_v2_register_spi_protocols(void);
 - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords;
 - (BOOL)_packA740DescriptorForMipLevel:(uint32_t)mipLevel outDwords:(uint32_t[16])outDwords;
 @end
+@interface NMV2DeviceState (IosTexCachePrivate)
+- (BOOL)_iosurfaceTexCacheKeyableDescriptor:(MTLTextureDescriptor *)desc
+                                     plane:(NSUInteger)plane
+                                    rawRot:(NSUInteger)rawRot;
+@end
+
+@implementation NMV2DeviceState (IosTexCache)
+- (BOOL)_iosurfaceTexCacheKeyableDescriptor:(MTLTextureDescriptor *)desc
+                                     plane:(NSUInteger)plane
+                                    rawRot:(NSUInteger)rawRot {
+    if (!nm_v2_iosurface_tex_cache_enabled()) return NO;
+    if (plane != 0u || rawRot != 0u) return NO;
+    if (desc.textureType != MTLTextureType2D) return NO;
+    if (desc.sampleCount > 1 || desc.depth > 1 || desc.mipmapLevelCount > 1 || desc.arrayLength > 1) return NO;
+    if (desc.pixelFormat == MTLPixelFormatInvalid) return NO;
+    return YES;
+}
+
+- (id)_lookupCachedIosurfaceTextureForDescriptor:(MTLTextureDescriptor *)desc
+                                       iosurface:(IOSurfaceRef)iosurface
+                                           plane:(NSUInteger)plane {
+    if (!_iosTexCache || !desc || !iosurface) return nil;
+    if (!nm_v2_iosurface_tex_cache_enabled()) return nil;
+    const NSUInteger rawRot = nm_v2_desc_rotation(desc);
+    if (![self _iosurfaceTexCacheKeyableDescriptor:desc plane:plane rawRot:rawRot]) return nil;
+    const uint32_t surfId = (uint32_t)IOSurfaceGetID(iosurface);
+    if (surfId == 0u) return nil;
+    const MTLTextureSwizzleChannels sw = desc.swizzle;
+    const uint64_t swz = (uint64_t)(uint32_t)sw.red | ((uint64_t)(uint32_t)sw.green << 8) |
+                         ((uint64_t)(uint32_t)sw.blue << 16) | ((uint64_t)(uint32_t)sw.alpha << 24);
+    const uint64_t w = (uint64_t)desc.width, h = (uint64_t)desc.height, depth = (uint64_t)desc.depth;
+    const uint64_t mips = (uint64_t)desc.mipmapLevelCount, arr = (uint64_t)desc.arrayLength;
+    const uint64_t sc = (uint64_t)desc.sampleCount, tt = (uint64_t)desc.textureType;
+    const uint64_t pf = (uint64_t)desc.pixelFormat, usage = (uint64_t)desc.usage;
+    const uint64_t sm = (uint64_t)desc.storageMode;
+    id found = nil;
+    NMV2_LOCK_RAW(_iosTexCacheLock) {
+        if (!_ioSurfaceCacheClosing && !_ioSurfaceCacheFaulted) {
+            const uint64_t nowNs = nm_v2_uptime_ns();
+            for (NSInteger i = (NSInteger)_iosTexCache.count - 1; i >= 0; --i) {
+                NMV2IosTexCacheEntry *e = _iosTexCache[(NSUInteger)i];
+                if (!e || !e->_tex) continue;
+                if (e->_surfId == surfId && e->_plane == (uint32_t)plane &&
+                    e->_width == w && e->_height == h && e->_depth == depth &&
+                    e->_mips == mips && e->_arrayLength == arr && e->_sampleCount == sc &&
+                    e->_textureType == tt && e->_pixelFormat == pf && e->_usage == usage &&
+                    e->_storageMode == sm && e->_swizzle == swz && e->_rotation == (uint64_t)rawRot) {
+                    e->_lastUseNs = nowNs;
+                    if (i != (NSInteger)_iosTexCache.count - 1) {
+                        [_iosTexCache removeObjectAtIndex:(NSUInteger)i];
+                        [_iosTexCache addObject:e];
+                    }
+                    found = e->_tex;
+                    _diagIosTexCacheHits.fetch_add(1ULL, std::memory_order_relaxed);
+                    break;
+                }
+            }
+        }
+    }
+    return found;
+}
+
+- (void)_cacheIosurfaceTexture:(id)tex
+                    descriptor:(MTLTextureDescriptor *)desc
+                     iosurface:(IOSurfaceRef)iosurface
+                         plane:(NSUInteger)plane {
+    if (!tex || !desc || !iosurface || !_iosTexCache) return;
+    if (!nm_v2_iosurface_tex_cache_enabled()) return;
+    NMV2Texture *t = (NMV2Texture *)tex;
+    if (!t->_iosurfaceRoot || t->_wsUbwcCandidate || t->_rotation != 0u) return;
+    if (t->_layout == NM_LAYOUT_UBWC_4) return;
+    if (t->_iosurface != iosurface) return;
+    const NSUInteger rawRot = nm_v2_desc_rotation(desc);
+    if (![self _iosurfaceTexCacheKeyableDescriptor:desc plane:plane rawRot:rawRot]) return;
+    const uint32_t surfId = (uint32_t)IOSurfaceGetID(iosurface);
+    if (surfId == 0u) return;
+    const uint64_t pinBytes = t->_iosurfaceRoot->_totalPinBytes;
+    if (pinBytes == 0ULL) return;
+    const MTLTextureSwizzleChannels sw = desc.swizzle;
+    const uint64_t swz = (uint64_t)(uint32_t)sw.red | ((uint64_t)(uint32_t)sw.green << 8) |
+                         ((uint64_t)(uint32_t)sw.blue << 16) | ((uint64_t)(uint32_t)sw.alpha << 24);
+    const uint64_t w = (uint64_t)desc.width, h = (uint64_t)desc.height, depth = (uint64_t)desc.depth;
+    const uint64_t mips = (uint64_t)desc.mipmapLevelCount, arr = (uint64_t)desc.arrayLength;
+    const uint64_t sc = (uint64_t)desc.sampleCount, tt = (uint64_t)desc.textureType;
+    const uint64_t pf = (uint64_t)desc.pixelFormat, usage = (uint64_t)desc.usage;
+    const uint64_t sm = (uint64_t)desc.storageMode;
+    const uint64_t nowNs = nm_v2_uptime_ns();
+    const uint64_t ttlNs = nm_v2_iosurface_tex_cache_ttl_ns();
+    const NSUInteger maxCount = nm_v2_iosurface_tex_cache_max_entries();
+    const uint64_t maxBytes = nm_v2_iosurface_tex_cache_max_bytes();
+    __attribute__((objc_precise_lifetime)) NSMutableArray<NMV2IosTexCacheEntry *> *evicted = nil;
+    BOOL inserted = NO;
+    NMV2_LOCK_RAW(_iosTexCacheLock) {
+        if (!_ioSurfaceCacheClosing && !_ioSurfaceCacheFaulted) {
+            // 1. Expire stale entries from the MRU tail (oldest at index 0).
+            while (_iosTexCache.count > 0) {
+                NMV2IosTexCacheEntry *front = _iosTexCache.firstObject;
+                if (!front) { [_iosTexCache removeObjectAtIndex:0]; continue; }
+                const uint64_t age = (nowNs >= front->_lastUseNs) ? (nowNs - front->_lastUseNs) : 0ULL;
+                if (age < ttlNs) break;
+                [_iosTexCache removeObjectAtIndex:0];
+                if (_iosTexCacheBytes >= front->_pinBytes) _iosTexCacheBytes -= front->_pinBytes;
+                else _iosTexCacheBytes = 0ULL;
+                if (!evicted) evicted = [[NSMutableArray alloc] init];
+                [evicted addObject:front];
+                _diagIosTexCacheEvictions.fetch_add(1ULL, std::memory_order_relaxed);
+            }
+            // 2. Drop any duplicate key (concurrent miss race).
+            for (NSInteger i = (NSInteger)_iosTexCache.count - 1; i >= 0; --i) {
+                NMV2IosTexCacheEntry *e = _iosTexCache[(NSUInteger)i];
+                if (!e) continue;
+                if (e->_surfId == surfId && e->_plane == (uint32_t)plane &&
+                    e->_width == w && e->_height == h && e->_depth == depth &&
+                    e->_mips == mips && e->_arrayLength == arr && e->_sampleCount == sc &&
+                    e->_textureType == tt && e->_pixelFormat == pf && e->_usage == usage &&
+                    e->_storageMode == sm && e->_swizzle == swz && e->_rotation == (uint64_t)rawRot) {
+                    [_iosTexCache removeObjectAtIndex:(NSUInteger)i];
+                    if (_iosTexCacheBytes >= e->_pinBytes) _iosTexCacheBytes -= e->_pinBytes;
+                    else _iosTexCacheBytes = 0ULL;
+                    if (!evicted) evicted = [[NSMutableArray alloc] init];
+                    [evicted addObject:e];
+                    _diagIosTexCacheEvictions.fetch_add(1ULL, std::memory_order_relaxed);
+                }
+            }
+            // 3. Make room by evicting least-recently-used entries.
+            while (_iosTexCache.count > 0 &&
+                   (_iosTexCache.count >= maxCount ||
+                    _iosTexCacheBytes > maxBytes - (pinBytes <= maxBytes ? pinBytes : maxBytes))) {
+                NMV2IosTexCacheEntry *victim = _iosTexCache.firstObject;
+                [_iosTexCache removeObjectAtIndex:0];
+                if (!victim) continue;
+                if (_iosTexCacheBytes >= victim->_pinBytes) _iosTexCacheBytes -= victim->_pinBytes;
+                else _iosTexCacheBytes = 0ULL;
+                if (!evicted) evicted = [[NSMutableArray alloc] init];
+                [evicted addObject:victim];
+                _diagIosTexCacheEvictions.fetch_add(1ULL, std::memory_order_relaxed);
+            }
+            if (_iosTexCache.count < maxCount && pinBytes <= maxBytes && _iosTexCacheBytes <= maxBytes - pinBytes) {
+                NMV2IosTexCacheEntry *e = [[NMV2IosTexCacheEntry alloc] init];
+                e->_tex = tex;
+                e->_surfId = surfId;
+                e->_plane = (uint32_t)plane;
+                e->_width = w; e->_height = h; e->_depth = depth;
+                e->_mips = mips; e->_arrayLength = arr; e->_sampleCount = sc; e->_textureType = tt;
+                e->_pixelFormat = pf; e->_usage = usage; e->_storageMode = sm;
+                e->_swizzle = swz; e->_rotation = (uint64_t)rawRot;
+                e->_pinBytes = pinBytes;
+                e->_lastUseNs = nowNs;
+                [_iosTexCache addObject:e];
+                _iosTexCacheBytes += pinBytes;
+                inserted = YES;
+            }
+        }
+    }
+    evicted = nil;
+    if (inserted && nowNs <= UINT64_MAX - ttlNs) {
+        [self _scheduleIoSurfaceSweepForDeadlineNs:(nowNs + ttlNs)];
+    }
+}
+
+- (void)_clearIoSurfaceTexCache {
+    __attribute__((objc_precise_lifetime)) NSArray<NMV2IosTexCacheEntry *> *drop = nil;
+    if (!_iosTexCache) return;
+    NMV2_LOCK_RAW(_iosTexCacheLock) {
+        if (_iosTexCache.count > 0) drop = [_iosTexCache copy];
+        [_iosTexCache removeAllObjects];
+        _iosTexCacheBytes = 0ULL;
+    }
+    drop = nil;
+}
+
+- (uint64_t)_sweepIoSurfaceTexCacheForNs:(uint64_t)nowNs {
+    if (!_iosTexCache) return UINT64_MAX;
+    const uint64_t ttlNs = nm_v2_iosurface_tex_cache_ttl_ns();
+    __attribute__((objc_precise_lifetime)) NSMutableArray<NMV2IosTexCacheEntry *> *evicted = nil;
+    uint64_t nextDeadline = UINT64_MAX;
+    NMV2_LOCK_RAW(_iosTexCacheLock) {
+        for (NSInteger i = (NSInteger)_iosTexCache.count - 1; i >= 0; --i) {
+            NMV2IosTexCacheEntry *e = _iosTexCache[(NSUInteger)i];
+            if (!e) { [_iosTexCache removeObjectAtIndex:(NSUInteger)i]; continue; }
+            const uint64_t age = (nowNs >= e->_lastUseNs) ? (nowNs - e->_lastUseNs) : 0ULL;
+            if (age >= ttlNs) {
+                [_iosTexCache removeObjectAtIndex:(NSUInteger)i];
+                if (_iosTexCacheBytes >= e->_pinBytes) _iosTexCacheBytes -= e->_pinBytes;
+                else _iosTexCacheBytes = 0ULL;
+                if (!evicted) evicted = [[NSMutableArray alloc] init];
+                [evicted addObject:e];
+                _diagIosTexCacheEvictions.fetch_add(1ULL, std::memory_order_relaxed);
+            }
+        }
+        if (_iosTexCache.count > 0) {
+            NMV2IosTexCacheEntry *front = _iosTexCache.firstObject;
+            if (front && front->_lastUseNs <= UINT64_MAX - ttlNs) nextDeadline = front->_lastUseNs + ttlNs;
+        }
+    }
+    evicted = nil;
+    return nextDeadline;
+}
+@end
+
 
 static inline uint32_t nm_v2_tex_hw_sample_count(NMV2Texture *tex) {
     if (!tex) return 1u;
@@ -42331,198 +42531,6 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
         props[(id)kIOSurfaceCacheMode] = @(kIOMapWriteCombineCache);
     }
     return props;
-}
-
-- (BOOL)_iosurfaceTexCacheKeyableDescriptor:(MTLTextureDescriptor *)desc
-                                     plane:(NSUInteger)plane
-                                    rawRot:(NSUInteger)rawRot {
-    if (!nm_v2_iosurface_tex_cache_enabled()) return NO;
-    if (plane != 0u || rawRot != 0u) return NO;
-    if (desc.textureType != MTLTextureType2D) return NO;
-    if (desc.sampleCount > 1 || desc.depth > 1 || desc.mipmapLevelCount > 1 || desc.arrayLength > 1) return NO;
-    if (desc.pixelFormat == MTLPixelFormatInvalid) return NO;
-    return YES;
-}
-
-- (id)_lookupCachedIosurfaceTextureForDescriptor:(MTLTextureDescriptor *)desc
-                                       iosurface:(IOSurfaceRef)iosurface
-                                           plane:(NSUInteger)plane {
-    if (!_iosTexCache || !desc || !iosurface) return nil;
-    if (!nm_v2_iosurface_tex_cache_enabled()) return nil;
-    const NSUInteger rawRot = nm_v2_desc_rotation(desc);
-    if (![self _iosurfaceTexCacheKeyableDescriptor:desc plane:plane rawRot:rawRot]) return nil;
-    const uint32_t surfId = (uint32_t)IOSurfaceGetID(iosurface);
-    if (surfId == 0u) return nil;
-    const MTLTextureSwizzleChannels sw = desc.swizzle;
-    const uint64_t swz = (uint64_t)(uint32_t)sw.red | ((uint64_t)(uint32_t)sw.green << 8) |
-                         ((uint64_t)(uint32_t)sw.blue << 16) | ((uint64_t)(uint32_t)sw.alpha << 24);
-    const uint64_t w = (uint64_t)desc.width, h = (uint64_t)desc.height, depth = (uint64_t)desc.depth;
-    const uint64_t mips = (uint64_t)desc.mipmapLevelCount, arr = (uint64_t)desc.arrayLength;
-    const uint64_t sc = (uint64_t)desc.sampleCount, tt = (uint64_t)desc.textureType;
-    const uint64_t pf = (uint64_t)desc.pixelFormat, usage = (uint64_t)desc.usage;
-    const uint64_t sm = (uint64_t)desc.storageMode;
-    id found = nil;
-    NMV2_LOCK_RAW(_iosTexCacheLock) {
-        if (!_ioSurfaceCacheClosing && !_ioSurfaceCacheFaulted) {
-            const uint64_t nowNs = nm_v2_uptime_ns();
-            for (NSInteger i = (NSInteger)_iosTexCache.count - 1; i >= 0; --i) {
-                NMV2IosTexCacheEntry *e = _iosTexCache[(NSUInteger)i];
-                if (!e || !e->_tex) continue;
-                if (e->_surfId == surfId && e->_plane == (uint32_t)plane &&
-                    e->_width == w && e->_height == h && e->_depth == depth &&
-                    e->_mips == mips && e->_arrayLength == arr && e->_sampleCount == sc &&
-                    e->_textureType == tt && e->_pixelFormat == pf && e->_usage == usage &&
-                    e->_storageMode == sm && e->_swizzle == swz && e->_rotation == (uint64_t)rawRot) {
-                    e->_lastUseNs = nowNs;
-                    if (i != (NSInteger)_iosTexCache.count - 1) {
-                        [_iosTexCache removeObjectAtIndex:(NSUInteger)i];
-                        [_iosTexCache addObject:e];
-                    }
-                    found = e->_tex;
-                    _diagIosTexCacheHits.fetch_add(1ULL, std::memory_order_relaxed);
-                    break;
-                }
-            }
-        }
-    }
-    return found;
-}
-
-- (void)_cacheIosurfaceTexture:(id)tex
-                    descriptor:(MTLTextureDescriptor *)desc
-                     iosurface:(IOSurfaceRef)iosurface
-                         plane:(NSUInteger)plane {
-    if (!tex || !desc || !iosurface || !_iosTexCache) return;
-    if (!nm_v2_iosurface_tex_cache_enabled()) return;
-    NMV2Texture *t = (NMV2Texture *)tex;
-    if (!t->_iosurfaceRoot || t->_wsUbwcCandidate || t->_rotation != 0u) return;
-    if (t->_layout == NM_LAYOUT_UBWC_4) return;
-    if (t->_iosurface != iosurface) return;
-    const NSUInteger rawRot = nm_v2_desc_rotation(desc);
-    if (![self _iosurfaceTexCacheKeyableDescriptor:desc plane:plane rawRot:rawRot]) return;
-    const uint32_t surfId = (uint32_t)IOSurfaceGetID(iosurface);
-    if (surfId == 0u) return;
-    const uint64_t pinBytes = t->_iosurfaceRoot->_totalPinBytes;
-    if (pinBytes == 0ULL) return;
-    const MTLTextureSwizzleChannels sw = desc.swizzle;
-    const uint64_t swz = (uint64_t)(uint32_t)sw.red | ((uint64_t)(uint32_t)sw.green << 8) |
-                         ((uint64_t)(uint32_t)sw.blue << 16) | ((uint64_t)(uint32_t)sw.alpha << 24);
-    const uint64_t w = (uint64_t)desc.width, h = (uint64_t)desc.height, depth = (uint64_t)desc.depth;
-    const uint64_t mips = (uint64_t)desc.mipmapLevelCount, arr = (uint64_t)desc.arrayLength;
-    const uint64_t sc = (uint64_t)desc.sampleCount, tt = (uint64_t)desc.textureType;
-    const uint64_t pf = (uint64_t)desc.pixelFormat, usage = (uint64_t)desc.usage;
-    const uint64_t sm = (uint64_t)desc.storageMode;
-    const uint64_t nowNs = nm_v2_uptime_ns();
-    const uint64_t ttlNs = nm_v2_iosurface_tex_cache_ttl_ns();
-    const NSUInteger maxCount = nm_v2_iosurface_tex_cache_max_entries();
-    const uint64_t maxBytes = nm_v2_iosurface_tex_cache_max_bytes();
-    __attribute__((objc_precise_lifetime)) NSMutableArray<NMV2IosTexCacheEntry *> *evicted = nil;
-    BOOL inserted = NO;
-    NMV2_LOCK_RAW(_iosTexCacheLock) {
-        if (!_ioSurfaceCacheClosing && !_ioSurfaceCacheFaulted) {
-            // 1. Expire stale entries from the MRU tail (oldest at index 0).
-            while (_iosTexCache.count > 0) {
-                NMV2IosTexCacheEntry *front = _iosTexCache.firstObject;
-                if (!front) { [_iosTexCache removeObjectAtIndex:0]; continue; }
-                const uint64_t age = (nowNs >= front->_lastUseNs) ? (nowNs - front->_lastUseNs) : 0ULL;
-                if (age < ttlNs) break;
-                [_iosTexCache removeObjectAtIndex:0];
-                if (_iosTexCacheBytes >= front->_pinBytes) _iosTexCacheBytes -= front->_pinBytes;
-                else _iosTexCacheBytes = 0ULL;
-                if (!evicted) evicted = [[NSMutableArray alloc] init];
-                [evicted addObject:front];
-                _diagIosTexCacheEvictions.fetch_add(1ULL, std::memory_order_relaxed);
-            }
-            // 2. Drop any duplicate key (concurrent miss race).
-            for (NSInteger i = (NSInteger)_iosTexCache.count - 1; i >= 0; --i) {
-                NMV2IosTexCacheEntry *e = _iosTexCache[(NSUInteger)i];
-                if (!e) continue;
-                if (e->_surfId == surfId && e->_plane == (uint32_t)plane &&
-                    e->_width == w && e->_height == h && e->_depth == depth &&
-                    e->_mips == mips && e->_arrayLength == arr && e->_sampleCount == sc &&
-                    e->_textureType == tt && e->_pixelFormat == pf && e->_usage == usage &&
-                    e->_storageMode == sm && e->_swizzle == swz && e->_rotation == (uint64_t)rawRot) {
-                    [_iosTexCache removeObjectAtIndex:(NSUInteger)i];
-                    if (_iosTexCacheBytes >= e->_pinBytes) _iosTexCacheBytes -= e->_pinBytes;
-                    else _iosTexCacheBytes = 0ULL;
-                    if (!evicted) evicted = [[NSMutableArray alloc] init];
-                    [evicted addObject:e];
-                    _diagIosTexCacheEvictions.fetch_add(1ULL, std::memory_order_relaxed);
-                }
-            }
-            // 3. Make room by evicting least-recently-used entries.
-            while (_iosTexCache.count > 0 &&
-                   (_iosTexCache.count >= maxCount ||
-                    _iosTexCacheBytes > maxBytes - (pinBytes <= maxBytes ? pinBytes : maxBytes))) {
-                NMV2IosTexCacheEntry *victim = _iosTexCache.firstObject;
-                [_iosTexCache removeObjectAtIndex:0];
-                if (!victim) continue;
-                if (_iosTexCacheBytes >= victim->_pinBytes) _iosTexCacheBytes -= victim->_pinBytes;
-                else _iosTexCacheBytes = 0ULL;
-                if (!evicted) evicted = [[NSMutableArray alloc] init];
-                [evicted addObject:victim];
-                _diagIosTexCacheEvictions.fetch_add(1ULL, std::memory_order_relaxed);
-            }
-            if (_iosTexCache.count < maxCount && pinBytes <= maxBytes && _iosTexCacheBytes <= maxBytes - pinBytes) {
-                NMV2IosTexCacheEntry *e = [[NMV2IosTexCacheEntry alloc] init];
-                e->_tex = tex;
-                e->_surfId = surfId;
-                e->_plane = (uint32_t)plane;
-                e->_width = w; e->_height = h; e->_depth = depth;
-                e->_mips = mips; e->_arrayLength = arr; e->_sampleCount = sc; e->_textureType = tt;
-                e->_pixelFormat = pf; e->_usage = usage; e->_storageMode = sm;
-                e->_swizzle = swz; e->_rotation = (uint64_t)rawRot;
-                e->_pinBytes = pinBytes;
-                e->_lastUseNs = nowNs;
-                [_iosTexCache addObject:e];
-                _iosTexCacheBytes += pinBytes;
-                inserted = YES;
-            }
-        }
-    }
-    evicted = nil;
-    if (inserted && nowNs <= UINT64_MAX - ttlNs) {
-        [self _scheduleIoSurfaceSweepForDeadlineNs:(nowNs + ttlNs)];
-    }
-}
-
-- (void)_clearIoSurfaceTexCache {
-    __attribute__((objc_precise_lifetime)) NSArray<NMV2IosTexCacheEntry *> *drop = nil;
-    if (!_iosTexCache) return;
-    NMV2_LOCK_RAW(_iosTexCacheLock) {
-        if (_iosTexCache.count > 0) drop = [_iosTexCache copy];
-        [_iosTexCache removeAllObjects];
-        _iosTexCacheBytes = 0ULL;
-    }
-    drop = nil;
-}
-
-- (uint64_t)_sweepIoSurfaceTexCacheForNs:(uint64_t)nowNs {
-    if (!_iosTexCache) return UINT64_MAX;
-    const uint64_t ttlNs = nm_v2_iosurface_tex_cache_ttl_ns();
-    __attribute__((objc_precise_lifetime)) NSMutableArray<NMV2IosTexCacheEntry *> *evicted = nil;
-    uint64_t nextDeadline = UINT64_MAX;
-    NMV2_LOCK_RAW(_iosTexCacheLock) {
-        for (NSInteger i = (NSInteger)_iosTexCache.count - 1; i >= 0; --i) {
-            NMV2IosTexCacheEntry *e = _iosTexCache[(NSUInteger)i];
-            if (!e) { [_iosTexCache removeObjectAtIndex:(NSUInteger)i]; continue; }
-            const uint64_t age = (nowNs >= e->_lastUseNs) ? (nowNs - e->_lastUseNs) : 0ULL;
-            if (age >= ttlNs) {
-                [_iosTexCache removeObjectAtIndex:(NSUInteger)i];
-                if (_iosTexCacheBytes >= e->_pinBytes) _iosTexCacheBytes -= e->_pinBytes;
-                else _iosTexCacheBytes = 0ULL;
-                if (!evicted) evicted = [[NSMutableArray alloc] init];
-                [evicted addObject:e];
-                _diagIosTexCacheEvictions.fetch_add(1ULL, std::memory_order_relaxed);
-            }
-        }
-        if (_iosTexCache.count > 0) {
-            NMV2IosTexCacheEntry *front = _iosTexCache.firstObject;
-            if (front && front->_lastUseNs <= UINT64_MAX - ttlNs) nextDeadline = front->_lastUseNs + ttlNs;
-        }
-    }
-    evicted = nil;
-    return nextDeadline;
 }
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc
