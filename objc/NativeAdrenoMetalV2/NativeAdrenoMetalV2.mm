@@ -2912,7 +2912,7 @@ static std::atomic<uint64_t> gNmCaLastAskNs{0};
 static void (*gNmCaSetDebugOption)(unsigned, bool) = nullptr;
 static unsigned gNmCaTripleBufOptIdx = ~0u;
 static std::atomic<bool> gNmCaTripleBufCur{false};
-static std::atomic<bool> gNmCaFreeWakeupDisabled{false};
+static std::atomic<bool> gNmCaFreeWakeupOn{false};
 static std::atomic<uint64_t> gNmCaToggleLastCheckNs{0};
 static std::atomic<uint64_t> gNmCaPanelSampleNs{0};
 static std::atomic<uint32_t> gNmCaPanelHz{0};
@@ -2988,7 +2988,7 @@ static uint32_t nm_v2_ca_panel_hz(uint64_t nowNs) {
 
 static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs) {
     uint64_t prev = gNmCaToggleLastCheckNs.load(std::memory_order_relaxed);
-    if (nowNs - prev < 1000000000ULL) return;
+    if (nowNs - prev < 200000000ULL) return;
     if (!gNmCaToggleLastCheckNs.compare_exchange_strong(
             prev, nowNs, std::memory_order_relaxed)) {
         return;
@@ -2997,8 +2997,14 @@ static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs) {
     // thread while it holds the CA WindowServer::Server mutex; CASetDebugOption posts a
     // notification and the observer (CA::WindowServer::Server::debug_changed) takes the same
     // non-recursive mutex, deadlocking WindowServer. Triple buffering is set once at startup.
-    const bool disableFree = (access("/tmp/nm_disable_free_wakeup", F_OK) == 0);
-    gNmCaFreeWakeupDisabled.store(disableFree, std::memory_order_relaxed);
+    static const bool sBootOn = nm_v2_bootarg_set("ca-free-wakeup=1");
+    bool on = sBootOn || (access("/tmp/nm_enable_free_wakeup", F_OK) == 0);
+    if (access("/tmp/nm_disable_free_wakeup", F_OK) == 0) on = false;
+    if (on != gNmCaFreeWakeupOn.load(std::memory_order_relaxed)) {
+        gNmCaFreeWakeupOn.store(on, std::memory_order_relaxed);
+        os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: ca-free-wakeup %{public}s via live toggle",
+               on ? "on" : "off");
+    }
 }
 
 static std::atomic<bool> gNmWsFinishHooked{false};
@@ -3115,8 +3121,11 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
         os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: hooked CAWindowServerDisplay finishExternalUpdate:withFlags:debugInfo:");
     }
 
-    // 3. ca-free-wakeup=1 -> CAWindowServerDisplay nextWakeupTime early-wakeup phase hook
-    if (nm_v2_bootarg_set("ca-free-wakeup=1")) {
+    // 3. CAWindowServerDisplay nextWakeupTime early-wakeup phase hook (runtime-gated by
+    //    ca-free-wakeup=1 boot arg or /tmp/nm_enable_free_wakeup, disabled by
+    //    /tmp/nm_disable_free_wakeup). Installed unconditionally so we can A/B without a reboot;
+    //    when off the hook returns the original grid unchanged.
+    {
         char args[2048] = {};
         size_t sz = sizeof(args) - 1;
         unsigned hz = 120u;
@@ -3134,14 +3143,13 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
                    !wake ? "nextWakeupTime" : "beginExternalUpdate:usingSoftwareRenderer:");
             return;
         }
-        gNmCaFreeWakeupDisabled.store(access("/tmp/nm_disable_free_wakeup", F_OK) == 0, std::memory_order_relaxed);
         static auto wakeGrid = reinterpret_cast<double (*)(id, SEL)>(method_getImplementation(wake));
         method_setImplementation(wake, imp_implementationWithBlock(^double(id selfObj) {
             const double grid = wakeGrid(selfObj, wakeSel);
             const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-            gNmCaLastAskNs.store(nowNs, std::memory_order_relaxed);
             nm_v2_ca_refresh_live_toggles(nowNs);
-            if (gNmCaFreeWakeupDisabled.load(std::memory_order_relaxed)) return grid;
+            if (!gNmCaFreeWakeupOn.load(std::memory_order_relaxed)) return grid;
+            gNmCaLastAskNs.store(nowNs, std::memory_order_relaxed);
             // TB323FU: track the live display refresh period from the kernel panel sysctl when one
             // exists, otherwise from the nextWakeupTime grid step (our TB323FU kernel exports neither
             // hw.unixnu_panel_hz nor hw.opd2404_panel_hz, so the grid measurement is the working
