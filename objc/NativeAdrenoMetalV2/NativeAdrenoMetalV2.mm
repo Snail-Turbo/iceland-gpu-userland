@@ -2445,6 +2445,11 @@ struct NMV2CpuProfState {
     std::atomic<uint64_t> wsUpdNs{0};
     std::atomic<uint64_t> wsUpdCalls{0};
     std::atomic<uint64_t> wsLastFinishEndNs{0};
+    static constexpr uint32_t kFrameTraceMax = 256u;
+    uint64_t frameBeginNs[kFrameTraceMax];
+    uint64_t frameUpdNs[kFrameTraceMax];
+    uint64_t frameDrainNs[kFrameTraceMax];
+    std::atomic<uint32_t> frameTraceCount{0};
     std::atomic<uint64_t> capWaitCount{0};
     std::atomic<uint64_t> capWaitNs{0};
     std::atomic<uint32_t> lastCapW{0};
@@ -2709,6 +2714,12 @@ static void nm_v2_cpuprof_on_commit(void) {
             }
             gNmCpuProf.commits.store(0, std::memory_order_relaxed);
             gNmCpuProf.wsFrames.store(0, std::memory_order_relaxed);
+            gNmCpuProf.frameTraceCount.store(0u, std::memory_order_relaxed);
+            for (uint32_t fi = 0; fi < NMV2CpuProfState::kFrameTraceMax; ++fi) {
+                gNmCpuProf.frameBeginNs[fi] = 0ULL;
+                gNmCpuProf.frameUpdNs[fi] = 0ULL;
+                gNmCpuProf.frameDrainNs[fi] = 0ULL;
+            }
             gNmCpuProf.commitSeedsNs.store(0, std::memory_order_relaxed);
             gNmCpuProf.commitSeedsTotal.store(0, std::memory_order_relaxed);
             gNmCpuProf.commitFfiNs.store(0, std::memory_order_relaxed);
@@ -2807,6 +2818,17 @@ static void nm_v2_cpuprof_on_commit(void) {
                 (unsigned long long)gNmCpuProf.wsWakeEarlyDue.load(std::memory_order_relaxed),
                 (unsigned long long)gNmCpuProf.wsWakeEarlyGrid.load(std::memory_order_relaxed),
                 (unsigned long long)gNmCpuProf.wsWakeLate.load(std::memory_order_relaxed));
+        const uint32_t ftraceCount = gNmCpuProf.frameTraceCount.load(std::memory_order_relaxed);
+        if (ftraceCount > 1u) {
+            fprintf(fp, "  FRAME_TRACE (i: begin_dt_us upd_us drain_us)\n");
+            for (uint32_t fi = 1u; fi < ftraceCount && fi < NMV2CpuProfState::kFrameTraceMax; ++fi) {
+                const uint64_t b0 = gNmCpuProf.frameBeginNs[fi - 1u];
+                const uint64_t b1 = gNmCpuProf.frameBeginNs[fi];
+                const double dt = (b1 >= b0) ? ((double)(b1 - b0) / 1e3) : 0.0;
+                fprintf(fp, "    F%u dt=%.1f upd=%.1f drain=%.1f\n", fi, dt,
+                        gNmCpuProf.frameUpdNs[fi] / 1e3, gNmCpuProf.frameDrainNs[fi] / 1e3);
+            }
+        }
         const uint32_t capBtLen = gNmCpuProf.lastCapBtLen.load(std::memory_order_relaxed);
         if (capBtLen > 0) {
             fprintf(fp, "  CAP_INFO: %ux%u fourcc=0x%08x useCount=%u\n",
@@ -3040,7 +3062,11 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
             gNmWsExternalUpdateStartNs.store(nowNs, std::memory_order_relaxed);
             gNmWsInExternalUpdate.store(true, std::memory_order_release);
             if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
-                gNmCpuProf.wsFrames.fetch_add(1u, std::memory_order_relaxed);
+                const uint32_t fi = (uint32_t)gNmCpuProf.wsFrames.fetch_add(1u, std::memory_order_relaxed);
+                if (fi < NMV2CpuProfState::kFrameTraceMax) {
+                    gNmCpuProf.frameBeginNs[fi] = nowNs;
+                    gNmCpuProf.frameTraceCount.store(fi + 1u, std::memory_order_relaxed);
+                }
                 const uint64_t prevEnd = gNmCpuProf.wsLastFinishEndNs.load(std::memory_order_relaxed);
                 if (prevEnd && nowNs > prevEnd) {
                     gNmCpuProf.wsBetweenNs.fetch_add(nowNs - prevEnd, std::memory_order_relaxed);
@@ -3060,10 +3086,15 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
             const uint64_t t0 = prof ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
             const uint64_t updStartNs = prof ? gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed) : 0ULL;
             nm_v2_ws_drain_pending_submits();
+            const uint64_t drainEndNs = prof ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
             gNmWsInExternalUpdate.store(false, std::memory_order_release);
             if (prof) {
-                gNmCpuProf.wsFinishCalls.fetch_add(1u, std::memory_order_relaxed);
-                gNmCpuProf.wsFinishDrainNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_relaxed);
+                const uint64_t fcall = gNmCpuProf.wsFinishCalls.fetch_add(1u, std::memory_order_relaxed);
+                const uint64_t drainNs = (drainEndNs >= t0) ? (drainEndNs - t0) : 0ULL;
+                gNmCpuProf.wsFinishDrainNs.fetch_add(drainNs, std::memory_order_relaxed);
+                if (fcall < NMV2CpuProfState::kFrameTraceMax) {
+                    gNmCpuProf.frameDrainNs[fcall] = drainNs;
+                }
             }
             const BOOL finRc = finishOriginal(selfObj, finishSel, update, flags, debugInfo);
             if (prof) {
@@ -3071,6 +3102,10 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
                 gNmCpuProf.wsLastFinishEndNs.store(endNs, std::memory_order_relaxed);
                 if (updStartNs && endNs > updStartNs) {
                     gNmCpuProf.wsUpdNs.fetch_add(endNs - updStartNs, std::memory_order_relaxed);
+                    const uint64_t fcall = gNmCpuProf.wsFinishCalls.load(std::memory_order_relaxed);
+                    if (fcall > 0u && (fcall - 1u) < NMV2CpuProfState::kFrameTraceMax) {
+                        gNmCpuProf.frameUpdNs[fcall - 1u] = endNs - updStartNs;
+                    }
                     gNmCpuProf.wsUpdCalls.fetch_add(1u, std::memory_order_relaxed);
                 }
             }
