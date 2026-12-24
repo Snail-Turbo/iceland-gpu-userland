@@ -2434,6 +2434,17 @@ struct NMV2CpuProfState {
     std::atomic<uint64_t> wsCommitAndWait{0};
     std::atomic<uint64_t> wsFinishDrainNs{0};
     std::atomic<uint64_t> wsFinishCalls{0};
+    std::atomic<uint64_t> wsWakeCalls{0};
+    std::atomic<uint64_t> wsWakeAskNs{0};
+    std::atomic<uint64_t> wsWakeMaxNs{0};
+    std::atomic<uint64_t> wsWakeEarlyDue{0};
+    std::atomic<uint64_t> wsWakeEarlyGrid{0};
+    std::atomic<uint64_t> wsWakeLate{0};
+    std::atomic<uint64_t> wsBetweenNs{0};
+    std::atomic<uint64_t> wsBetweenCalls{0};
+    std::atomic<uint64_t> wsUpdNs{0};
+    std::atomic<uint64_t> wsUpdCalls{0};
+    std::atomic<uint64_t> wsLastFinishEndNs{0};
     std::atomic<uint64_t> capWaitCount{0};
     std::atomic<uint64_t> capWaitNs{0};
     std::atomic<uint32_t> lastCapW{0};
@@ -2706,6 +2717,17 @@ static void nm_v2_cpuprof_on_commit(void) {
             gNmCpuProf.wsCommitAndWait.store(0, std::memory_order_relaxed);
             gNmCpuProf.wsFinishDrainNs.store(0, std::memory_order_relaxed);
             gNmCpuProf.wsFinishCalls.store(0, std::memory_order_relaxed);
+            gNmCpuProf.wsWakeCalls.store(0, std::memory_order_relaxed);
+            gNmCpuProf.wsWakeAskNs.store(0, std::memory_order_relaxed);
+            gNmCpuProf.wsWakeMaxNs.store(0, std::memory_order_relaxed);
+            gNmCpuProf.wsWakeEarlyDue.store(0, std::memory_order_relaxed);
+            gNmCpuProf.wsWakeEarlyGrid.store(0, std::memory_order_relaxed);
+            gNmCpuProf.wsWakeLate.store(0, std::memory_order_relaxed);
+            gNmCpuProf.wsBetweenNs.store(0, std::memory_order_relaxed);
+            gNmCpuProf.wsBetweenCalls.store(0, std::memory_order_relaxed);
+            gNmCpuProf.wsUpdNs.store(0, std::memory_order_relaxed);
+            gNmCpuProf.wsUpdCalls.store(0, std::memory_order_relaxed);
+            gNmCpuProf.wsLastFinishEndNs.store(0, std::memory_order_relaxed);
             gNmCpuProf.capWaitCount.store(0, std::memory_order_relaxed);
             gNmCpuProf.capWaitNs.store(0, std::memory_order_relaxed);
             gNmCpuProf.lastCapBtLen.store(0, std::memory_order_relaxed);
@@ -2773,6 +2795,18 @@ static void nm_v2_cpuprof_on_commit(void) {
                 (gNmCpuProf.wsFinishDrainNs.load(std::memory_order_relaxed) / 1e3) / denom,
                 (unsigned long long)gNmCpuProf.capWaitCount.load(std::memory_order_relaxed),
                 (gNmCpuProf.capWaitNs.load(std::memory_order_relaxed) / 1e3) / denom);
+        const uint64_t wakeCalls = gNmCpuProf.wsWakeCalls.load(std::memory_order_relaxed);
+        const double wakeDenom = wakeCalls > 0 ? (double)wakeCalls : 1.0;
+        fprintf(fp, "  WS_WAKE: calls=%llu ask_us=%.1f(max %.1f) between_us/f=%.1f upd_us/f=%.1f upd_calls/f=%.1f modes due=%llu grid=%llu late=%llu\n",
+                (unsigned long long)wakeCalls,
+                (gNmCpuProf.wsWakeAskNs.load(std::memory_order_relaxed) / 1e3) / wakeDenom,
+                (gNmCpuProf.wsWakeMaxNs.load(std::memory_order_relaxed) / 1e3),
+                (gNmCpuProf.wsBetweenNs.load(std::memory_order_relaxed) / 1e3) / denom,
+                (gNmCpuProf.wsUpdNs.load(std::memory_order_relaxed) / 1e3) / denom,
+                gNmCpuProf.wsUpdCalls.load(std::memory_order_relaxed) / denom,
+                (unsigned long long)gNmCpuProf.wsWakeEarlyDue.load(std::memory_order_relaxed),
+                (unsigned long long)gNmCpuProf.wsWakeEarlyGrid.load(std::memory_order_relaxed),
+                (unsigned long long)gNmCpuProf.wsWakeLate.load(std::memory_order_relaxed));
         const uint32_t capBtLen = gNmCpuProf.lastCapBtLen.load(std::memory_order_relaxed);
         if (capBtLen > 0) {
             fprintf(fp, "  CAP_INFO: %ux%u fourcc=0x%08x useCount=%u\n",
@@ -3009,6 +3043,11 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
             gNmWsInExternalUpdate.store(true, std::memory_order_release);
             if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
                 gNmCpuProf.wsFrames.fetch_add(1u, std::memory_order_relaxed);
+                const uint64_t prevEnd = gNmCpuProf.wsLastFinishEndNs.load(std::memory_order_relaxed);
+                if (prevEnd && nowNs > prevEnd) {
+                    gNmCpuProf.wsBetweenNs.fetch_add(nowNs - prevEnd, std::memory_order_relaxed);
+                    gNmCpuProf.wsBetweenCalls.fetch_add(1u, std::memory_order_relaxed);
+                }
             }
             return beginOriginal(selfObj, beginSel, update, software);
         }));
@@ -3021,13 +3060,23 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
         method_setImplementation(finishM, imp_implementationWithBlock(^BOOL(id selfObj, void *update, uint32_t flags, uint64_t debugInfo) {
             const bool prof = __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0);
             const uint64_t t0 = prof ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0ULL;
+            const uint64_t updStartNs = prof ? gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed) : 0ULL;
             nm_v2_ws_drain_pending_submits();
             gNmWsInExternalUpdate.store(false, std::memory_order_release);
             if (prof) {
                 gNmCpuProf.wsFinishCalls.fetch_add(1u, std::memory_order_relaxed);
                 gNmCpuProf.wsFinishDrainNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, std::memory_order_relaxed);
             }
-            return finishOriginal(selfObj, finishSel, update, flags, debugInfo);
+            const BOOL finRc = finishOriginal(selfObj, finishSel, update, flags, debugInfo);
+            if (prof) {
+                const uint64_t endNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                gNmCpuProf.wsLastFinishEndNs.store(endNs, std::memory_order_relaxed);
+                if (updStartNs && endNs > updStartNs) {
+                    gNmCpuProf.wsUpdNs.fetch_add(endNs - updStartNs, std::memory_order_relaxed);
+                    gNmCpuProf.wsUpdCalls.fetch_add(1u, std::memory_order_relaxed);
+                }
+            }
+            return finRc;
         }));
         gNmWsFinishHooked.store(true, std::memory_order_release);
         os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: hooked CAWindowServerDisplay finishExternalUpdate:withFlags:debugInfo:");
@@ -3104,8 +3153,28 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
             }
             const double due = start + effRefresh - 0.0005;
             const double ahead = start + 1.25 * effRefresh + 0.001;
-            if (now < due) return due < grid ? due : grid;
-            return now > ahead ? now : ahead;
+            double ret;
+            uint32_t mode;
+            if (now < due) {
+                if (due < grid) { ret = due; mode = 0u; }
+                else { ret = grid; mode = 1u; }
+            } else {
+                ret = now > ahead ? now : ahead;
+                mode = 2u;
+            }
+            if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
+                const uint64_t askRel = (beganNs && nowNs > beganNs) ? (nowNs - beganNs) : 0ULL;
+                gNmCpuProf.wsWakeCalls.fetch_add(1u, std::memory_order_relaxed);
+                gNmCpuProf.wsWakeAskNs.fetch_add(askRel, std::memory_order_relaxed);
+                uint64_t curMax = gNmCpuProf.wsWakeMaxNs.load(std::memory_order_relaxed);
+                while (askRel > curMax &&
+                       !gNmCpuProf.wsWakeMaxNs.compare_exchange_weak(curMax, askRel, std::memory_order_relaxed)) {
+                }
+                if (mode == 0u) gNmCpuProf.wsWakeEarlyDue.fetch_add(1u, std::memory_order_relaxed);
+                else if (mode == 1u) gNmCpuProf.wsWakeEarlyGrid.fetch_add(1u, std::memory_order_relaxed);
+                else gNmCpuProf.wsWakeLate.fetch_add(1u, std::memory_order_relaxed);
+            }
+            return ret;
         }));
         os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: ca-free-wakeup on (%.2f ms, hz=%u)", refresh * 1e3, hz);
     }
