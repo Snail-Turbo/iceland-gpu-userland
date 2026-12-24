@@ -2380,6 +2380,10 @@ static bool nm_v2_trace_dpu_ios() {
 // Trigger-gated per-API CPU breakdown profiler (`/tmp/nm_cpuprof_trigger_<pid>`)
 // Zero overhead when inactive (single relaxed atomic check).
 // ============================================================================
+static std::atomic<int> gNmCaFreeWakeupMode{0};
+static std::atomic<uint32_t> gNmCaRefreshOverrideNs{0};
+static std::atomic<uint32_t> gNmCaLastEffRefreshNs{0};
+static std::atomic<uint32_t> gNmCaLastEffSource{0};
 enum NMV2CpuProfBucket : uint32_t {
     kNmProfNewTex = 0,
     kNmProfNewTexIOS,
@@ -2818,6 +2822,10 @@ static void nm_v2_cpuprof_on_commit(void) {
                 (unsigned long long)gNmCpuProf.wsWakeEarlyDue.load(std::memory_order_relaxed),
                 (unsigned long long)gNmCpuProf.wsWakeEarlyGrid.load(std::memory_order_relaxed),
                 (unsigned long long)gNmCpuProf.wsWakeLate.load(std::memory_order_relaxed));
+        fprintf(fp, "  CA_PACE: mode=%d refresh_us=%.1f source=%u\n",
+                gNmCaFreeWakeupMode.load(std::memory_order_relaxed),
+                gNmCaLastEffRefreshNs.load(std::memory_order_relaxed) / 1e3,
+                (unsigned)gNmCaLastEffSource.load(std::memory_order_relaxed));
         const uint32_t ftraceCount = gNmCpuProf.frameTraceCount.load(std::memory_order_relaxed);
         if (ftraceCount > 1u) {
             fprintf(fp, "  FRAME_TRACE (i: begin_dt_us upd_us drain_us)\n");
@@ -3005,6 +3013,24 @@ static void nm_v2_ca_refresh_live_toggles(uint64_t nowNs) {
         os_log(OS_LOG_DEFAULT, "NativeAdrenoMetalV2: ca-free-wakeup %{public}s via live toggle",
                on ? "on" : "off");
     }
+    int mode = 0;
+    FILE *modeFp = fopen("/tmp/nm_free_wakeup_mode", "r");
+    if (modeFp) {
+        int v = -1;
+        if (fscanf(modeFp, "%d", &v) == 1 && v >= 0 && v <= 9) mode = v;
+        fclose(modeFp);
+    }
+    gNmCaFreeWakeupMode.store(mode, std::memory_order_relaxed);
+    uint32_t ovNs = 0;
+    FILE *ovFp = fopen("/tmp/nm_free_wakeup_refresh_us", "r");
+    if (ovFp) {
+        double us = 0.0;
+        if (fscanf(ovFp, "%lf", &us) == 1 && us > 1000.0 && us < 100000.0) {
+            ovNs = (uint32_t)(us * 1000.0 + 0.5);
+        }
+        fclose(ovFp);
+    }
+    gNmCaRefreshOverrideNs.store(ovNs, std::memory_order_relaxed);
 }
 
 static std::atomic<bool> gNmWsFinishHooked{false};
@@ -3183,6 +3209,19 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
                 if (effRefresh > 0.0) effHz = (uint32_t)(1.0 / effRefresh + 0.5);
             }
             if (effRefresh <= 0.0) return grid;
+            uint32_t sourceId = 0u;
+            if (strcmp(source, "panel-hz-sysctl") == 0) sourceId = 1u;
+            else if (strcmp(source, "grid-step") == 0) sourceId = 2u;
+            else if (strcmp(source, "grid-delay") == 0) sourceId = 3u;
+            const uint32_t ovNs = gNmCaRefreshOverrideNs.load(std::memory_order_relaxed);
+            if (ovNs != 0u) {
+                effRefresh = (double)ovNs * 1e-9;
+                effHz = (uint32_t)(1.0 / effRefresh + 0.5);
+                source = "override";
+                sourceId = 4u;
+            }
+            gNmCaLastEffRefreshNs.store((uint32_t)(effRefresh * 1e9 + 0.5), std::memory_order_relaxed);
+            gNmCaLastEffSource.store(sourceId, std::memory_order_relaxed);
             if (source != nullptr && strcmp(source, "panel-hz-sysctl") != 0 &&
                 (gNmCaLastLoggedPanelHz != effHz ||
                  std::fabs(effRefresh - gNmCaLastLoggedPeriodSec) > gNmCaLastLoggedPeriodSec * 0.02)) {
@@ -3194,14 +3233,28 @@ __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void
             }
             const double due = start + effRefresh - 0.0005;
             const double ahead = start + 1.25 * effRefresh + 0.001;
+            const int fmode = gNmCaFreeWakeupMode.load(std::memory_order_relaxed);
             double ret;
             uint32_t mode;
             if (now < due) {
-                if (due < grid) { ret = due; mode = 0u; }
+                if (fmode == 3) { ret = due; mode = 0u; }
+                else if (due < grid) { ret = due; mode = 0u; }
                 else { ret = grid; mode = 1u; }
             } else {
-                ret = now > ahead ? now : ahead;
                 mode = 2u;
+                if (fmode == 1) {
+                    const double nextStart = start + effRefresh;
+                    if (nextStart > now) ret = nextStart;
+                    else if (grid > now) ret = grid;
+                    else ret = now + 0.0001;
+                } else if (fmode == 2) {
+                    ret = (grid > now) ? grid : (now + 0.0001);
+                } else if (fmode == 3) {
+                    const double nextStart = start + effRefresh;
+                    ret = (nextStart > now) ? nextStart : (now + 0.0001);
+                } else {
+                    ret = now > ahead ? now : ahead;
+                }
             }
             if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
                 const uint64_t askRel = (beganNs && nowNs > beganNs) ? (nowNs - beganNs) : 0ULL;
