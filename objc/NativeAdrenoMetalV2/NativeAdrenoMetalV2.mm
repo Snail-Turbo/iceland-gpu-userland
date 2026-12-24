@@ -42396,6 +42396,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     if (!nm_v2_iosurface_tex_cache_enabled()) return;
     NMV2Texture *t = (NMV2Texture *)tex;
     if (!t->_iosurfaceRoot || t->_wsUbwcCandidate || t->_rotation != 0u) return;
+    if (t->_layout == NM_LAYOUT_UBWC_4) return;
     if (t->_iosurface != iosurface) return;
     const NSUInteger rawRot = nm_v2_desc_rotation(desc);
     if (![self _iosurfaceTexCacheKeyableDescriptor:desc plane:plane rawRot:rawRot]) return;
