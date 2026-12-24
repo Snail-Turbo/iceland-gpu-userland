@@ -25768,6 +25768,25 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
     return lease;
 }
 
+static BOOL nm_v2_ws_live_sync_commit(void) {
+    if (!nm_v2_is_window_server_proc()) return NO;
+    static std::atomic<uint64_t> sLastCheckNs{0};
+    static std::atomic<BOOL> sOn{NO};
+    const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t prev = sLastCheckNs.load(std::memory_order_relaxed);
+    if (nowNs >= prev + 100000000ULL &&
+        sLastCheckNs.compare_exchange_strong(prev, nowNs, std::memory_order_relaxed)) {
+        const BOOL on = (access("/tmp/nm_ws_sync_commit", F_OK) == 0) ? YES : NO;
+        if (on != sOn.load(std::memory_order_relaxed)) {
+            sOn.store(on, std::memory_order_relaxed);
+            os_log(OS_LOG_DEFAULT,
+                   "NativeAdrenoMetalV2: nmv2-ws-sync-commit %{public}s via /tmp/nm_ws_sync_commit",
+                   on ? "on" : "off");
+        }
+    }
+    return sOn.load(std::memory_order_relaxed);
+}
+
 @implementation NMV2CommandBuffer
 // nm-usecount (nm_surface_use_count.h): raise the collected surfaces once, at -commit, -commitAndWaitUntilSubmitted or
 // the submission, whichever comes first. Under the buffer's lock, so the end (which takes the same lock) never overtakes
@@ -29355,7 +29374,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             const uint64_t startNs = gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed);
             wsInExtUpdate = (nowNs >= startNs && (nowNs - startNs) < 150000000ULL);
         }
-        const BOOL wsAsyncOk = isWs && !sWsInlineCommit && _queue->_rtSubmitExecutor != nullptr &&
+        const BOOL wsAsyncOk = isWs && !sWsInlineCommit && !nm_v2_ws_live_sync_commit() &&
+                               _queue->_rtSubmitExecutor != nullptr &&
                                !hasPresentAtCommit && !hasCapWrite &&
                                (!hasExtIosWrite || wsInExtUpdate);
         const BOOL shouldOffloadAsync =
@@ -29423,7 +29443,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     // Rust plan + PM4 emit + kernel SubmitManifestFlex with main-thread encoding of the next CB
     // (saving ~1.5-2.0 ms/frame on Thread 0), while `finishExternalUpdate` drains all pending
     // submissions strictly before handing the frame to DPU scanout (zero race).
-    if (_queue && isWs && !sWsSyncCaw && pthread_main_np() != 0 &&
+    if (_queue && isWs && !sWsSyncCaw && !nm_v2_ws_live_sync_commit() && pthread_main_np() != 0 &&
         _queue->_rtSubmitExecutor != nullptr && _hasGpuCommands &&
         gNmWsFinishHooked.load(std::memory_order_acquire) &&
         gNmWsInExternalUpdate.load(std::memory_order_acquire)) {
